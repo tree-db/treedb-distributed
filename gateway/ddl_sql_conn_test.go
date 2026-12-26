@@ -2380,4 +2380,38 @@ func TestPGWire_DistributedSQLConnector_OrderByTypedColumns(t *testing.T) {
 	// CHAR(4) ignoring trailing spaces & NULLs.
 	assertSlice("CHAR code ASC", queryIDs(`SELECT id FROM sort_items ORDER BY code ASC`), []string{"2", "10", "1", "-5"})
 	assertSlice("CHAR code DESC", queryIDs(`SELECT id FROM sort_items ORDER BY code DESC`), []string{"-5", "1", "10", "2"})
+
+	// Quoted string literal containing "ORDER BY" must NOT truncate WHERE clause.
+	if _, err := db.ExecContext(ctx, `INSERT INTO sort_items (id, score, label) VALUES (42, 7, 'ship ORDER BY id DESC')`); err != nil {
+		t.Fatalf("INSERT quoted ORDER BY literal: %v", err)
+	}
+	assertSlice("WHERE literal containing ORDER BY",
+		queryIDs(`SELECT id FROM sort_items WHERE label = 'ship ORDER BY id DESC'`),
+		[]string{"42"})
+	assertSlice("WHERE literal containing ORDER BY + real ORDER BY",
+		queryIDs(`SELECT id FROM sort_items WHERE label = 'ship ORDER BY id DESC' ORDER BY id ASC`),
+		[]string{"42"})
+
+	// Multi-column ORDER BY tie-breakers with typed comparisons and NULLs.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE sort_multi (id INT PRIMARY KEY, grp TEXT, score INT)`); err != nil {
+		t.Fatalf("CREATE TABLE sort_multi: %v", err)
+	}
+	for _, q := range []string{
+		`INSERT INTO sort_multi (id, grp, score) VALUES (1, 'a', 2)`,
+		`INSERT INTO sort_multi (id, grp, score) VALUES (2, 'a', 10)`,
+		`INSERT INTO sort_multi (id, grp, score) VALUES (3, 'a', -1)`,
+		`INSERT INTO sort_multi (id, grp, score) VALUES (4, 'b', 5)`,
+		`INSERT INTO sort_multi (id, grp, score) VALUES (5, 'b', 20)`,
+		`INSERT INTO sort_multi (id, grp, score) VALUES (6, 'b', NULL)`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("seed sort_multi %q: %v", q, err)
+		}
+	}
+	assertSlice("multi-col grp ASC, score DESC",
+		queryIDs(`SELECT id FROM sort_multi ORDER BY grp ASC, score DESC`),
+		[]string{"2", "1", "3", "6", "5", "4"})
+	assertSlice("multi-col grp DESC, score ASC",
+		queryIDs(`SELECT id FROM sort_multi ORDER BY grp DESC, score ASC`),
+		[]string{"4", "5", "6", "3", "1", "2"})
 }

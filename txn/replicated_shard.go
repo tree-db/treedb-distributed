@@ -31,6 +31,16 @@ const (
 	// strictly idempotent without accumulating per-txn keys.
 	ReplicatedTxnAppliedKeyPrefix = "\x00sys/txn_applied/"
 
+	// ReplicatedTxn1PCKeyPrefix stores bounded deterministic per-(partition,
+	// txnID) committed 1PC outcomes ("\x00sys/txn_1pc/<partitionID>/t/<txnID>")
+	// managed by a fixed-size per-partition ring ("\x00sys/txn_1pc_ring/...") so
+	// lost-reply HTTP retries and post-failover retries of CommitSingleRange
+	// return the original CommitTS idempotently instead of colliding with their
+	// own committed MVCC writes.
+	ReplicatedTxn1PCKeyPrefix     = "\x00sys/txn_1pc/"
+	replicatedTxn1PCRingKeyPrefix = "\x00sys/txn_1pc_ring/"
+	replicatedTxn1PCRetention     = uint64(4096)
+
 	replicatedTxnAppliedRecordLen = 1 + 8 + 8 + 16 + hlc.EncodedBytesLen
 	replicatedTxnAppliedVersionV1 = byte(1)
 )
@@ -897,6 +907,99 @@ func decodeSingleRangeAppliedVal(raw []byte) (epoch, index uint64, txnID TxnID, 
 	return epoch, index, txnID, ts, true
 }
 
+func encodeSingleRange1PCKey(partitionID string, txnID TxnID) []byte {
+	out := make([]byte, 0, len(ReplicatedTxn1PCKeyPrefix)+len(partitionID)+3+len(txnID))
+	out = append(out, ReplicatedTxn1PCKeyPrefix...)
+	out = append(out, partitionID...)
+	out = append(out, '/', 't', '/')
+	out = append(out, txnID[:]...)
+	return out
+}
+
+func encodeSingleRange1PCRingSeqKey(partitionID string) []byte {
+	out := make([]byte, 0, len(replicatedTxn1PCRingKeyPrefix)+len(partitionID)+4)
+	out = append(out, replicatedTxn1PCRingKeyPrefix...)
+	out = append(out, partitionID...)
+	out = append(out, '/', 's', 'e', 'q')
+	return out
+}
+
+func encodeSingleRange1PCRingSlotKey(partitionID string, slot uint64) []byte {
+	out := make([]byte, 0, len(replicatedTxn1PCRingKeyPrefix)+len(partitionID)+3+8)
+	out = append(out, replicatedTxn1PCRingKeyPrefix...)
+	out = append(out, partitionID...)
+	out = append(out, '/', 'i', '/')
+	out = binary.BigEndian.AppendUint64(out, slot)
+	return out
+}
+
+func (rs *ReplicatedTxnStore) lookupCommitted1PC(partitionID string, txnID TxnID) (hlc.Timestamp, bool, error) {
+	if partitionID == "" || txnID.IsZero() {
+		return hlc.Timestamp{}, false, nil
+	}
+	raw, err := rs.store.db.Get(encodeSingleRange1PCKey(partitionID, txnID))
+	if err != nil {
+		if errors.Is(err, treedb.ErrKeyNotFound) {
+			return hlc.Timestamp{}, false, nil
+		}
+		return hlc.Timestamp{}, false, err
+	}
+	if len(raw) == 0 {
+		return hlc.Timestamp{}, false, nil
+	}
+	ts, derr := hlc.DecodeBytes(raw)
+	if derr != nil {
+		return hlc.Timestamp{}, false, derr
+	}
+	return ts, true, nil
+}
+
+func (rs *ReplicatedTxnStore) persistCommitted1PC(partitionID string, txnID TxnID, commitTS hlc.Timestamp, markerKey, markerVal []byte) error {
+	ops := make([]intentKVOp, 0, 5)
+	if len(markerKey) > 0 {
+		ops = append(ops, intentKVOp{key: markerKey, val: markerVal})
+	}
+	if partitionID != "" && !txnID.IsZero() {
+		seqKey := encodeSingleRange1PCRingSeqKey(partitionID)
+		rawSeq, err := rs.store.db.Get(seqKey)
+		if err != nil && !errors.Is(err, treedb.ErrKeyNotFound) {
+			return err
+		}
+		var seq uint64
+		if len(rawSeq) == 8 {
+			seq = binary.BigEndian.Uint64(rawSeq)
+		}
+		slot := seq % replicatedTxn1PCRetention
+		slotKey := encodeSingleRange1PCRingSlotKey(partitionID, slot)
+		oldSlot, err := rs.store.db.Get(slotKey)
+		if err != nil && !errors.Is(err, treedb.ErrKeyNotFound) {
+			return err
+		}
+		if len(oldSlot) == len(TxnID{}) {
+			var evictedID TxnID
+			copy(evictedID[:], oldSlot)
+			if evictedID != txnID && !evictedID.IsZero() {
+				ops = append(ops, intentKVOp{
+					key: encodeSingleRange1PCKey(partitionID, evictedID),
+					del: true,
+				})
+			}
+		}
+		nextSeqBuf := make([]byte, 8)
+		binary.BigEndian.PutUint64(nextSeqBuf, seq+1)
+		tsBuf := commitTS.AppendBytes(make([]byte, 0, hlc.EncodedBytesLen))
+		ops = append(ops,
+			intentKVOp{key: encodeSingleRange1PCKey(partitionID, txnID), val: tsBuf},
+			intentKVOp{key: slotKey, val: append([]byte(nil), txnID[:]...)},
+			intentKVOp{key: seqKey, val: nextSeqBuf},
+		)
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+	return rs.store.writeRawOps(ops)
+}
+
 func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, cmd *ReplicatedTxnCommand) (ReplicatedTxnOutcome, error) {
 	s := rs.store
 	txnRec := cmd.Txn
@@ -922,9 +1025,33 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
 	}
 
-	// Crash-idempotency check: if this exact (PartitionID, Epoch, Index, TxnID)
-	// already persisted its commit marker before a crash prior to watermark
-	// commit, finish MVCC idempotently at the exact stored commitTS.
+	// Retry/failover & crash idempotency check: if this TxnID already committed
+	// via CommitSingleRange on this partition (either on an earlier Raft index
+	// whose HTTP reply was lost before leader failover, or before a crash prior
+	// to watermark commit), finish MVCC idempotently at the exact original
+	// CommitTS and return it without conflicting with its own committed writes.
+	if prevTS, found, lerr := rs.lookupCommitted1PC(wm.PartitionID, txnRec.ID); lerr != nil {
+		return classifyApplyErr(lerr)
+	} else if found {
+		effMVCC, cerr := prevTS.ToMVCCUint64()
+		if cerr != nil {
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(cerr)}, nil
+		}
+		muts := make([]mvcc.Mutation, len(norm))
+		for i := range norm {
+			muts[i] = mvcc.Mutation{
+				Key:    norm[i].Key,
+				Value:  norm[i].Value,
+				Delete: norm[i].Op == IntentDelete,
+			}
+		}
+		if cerr := s.commitMVCCIdempotent(effMVCC, muts); cerr != nil {
+			return classifyApplyErr(cerr)
+		}
+		return ReplicatedTxnOutcome{CommitTS: prevTS}, nil
+	}
+
+	// Crash-idempotency fallback marker for exact (PartitionID, Epoch, Index, TxnID).
 	var markerKey []byte
 	if wm.PartitionID != "" && wm.Index > 0 {
 		markerKey = encodeSingleRangeAppliedKey(wm.PartitionID)
@@ -1023,16 +1150,19 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 		}
 	}
 
-	// 4. Persist O(1) crash-idempotency marker BEFORE committing MVCC writes.
+	// 4. Persist crash-idempotency marker + bounded per-TxnID 1PC commit outcome
+	//    BEFORE committing MVCC writes so crash replay and lost-reply / failover
+	//    RPC retries are strictly idempotent.
 	effMVCC, merr := effCommitTS.ToMVCCUint64()
 	if merr != nil {
 		return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
 	}
+	var markerVal []byte
 	if len(markerKey) > 0 {
-		markerVal := encodeSingleRangeAppliedVal(wm.Epoch, wm.Index, txnRec.ID, effCommitTS)
-		if werr := s.setRaw(markerKey, markerVal); werr != nil {
-			return classifyApplyErr(werr)
-		}
+		markerVal = encodeSingleRangeAppliedVal(wm.Epoch, wm.Index, txnRec.ID, effCommitTS)
+	}
+	if werr := rs.persistCommitted1PC(wm.PartitionID, txnRec.ID, effCommitTS, markerKey, markerVal); werr != nil {
+		return classifyApplyErr(werr)
 	}
 	muts := make([]mvcc.Mutation, len(norm))
 	for i := range norm {
@@ -1824,6 +1954,24 @@ func (rs *ReplicatedTxnStore) ExecuteScanSpan(
 	txnRec *TxnRecord,
 	start, end []byte,
 ) ([]KVEntry, error) {
+	entries, _, _, err := rs.ExecuteScanSpanPage(ctx, host, rpc, txnRec, start, end, 0)
+	return entries, err
+}
+
+// ExecuteScanSpanPage serves one bounded page of a linearizable transactional
+// range scan [start, end) on the owning range primary while recording [start,
+// end) in the range's ReadTSCache. When maxBytes > 0 and the estimated wire
+// size reaches maxBytes before exhausting [start, end), it returns (page,
+// nextStart, true, nil) so remote HTTP callers can paginate cleanly at the
+// exact same ReadTS without exceeding per-RPC payload limits.
+func (rs *ReplicatedTxnStore) ExecuteScanSpanPage(
+	ctx context.Context,
+	host *virtuallog.PartitionHost,
+	rpc ShardRPC,
+	txnRec *TxnRecord,
+	start, end []byte,
+	maxBytes int,
+) ([]KVEntry, []byte, bool, error) {
 	eff := TxnRecord{Isolation: IsolationSerializable}
 	if txnRec != nil {
 		eff = *txnRec
@@ -1835,7 +1983,7 @@ func (rs *ReplicatedTxnStore) ExecuteScanSpan(
 	}
 	readMVCC, err := eff.ReadTS.ToMVCCUint64()
 	if err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 	var maxUncTS hlc.Timestamp
 	var maxUncMVCC uint64
@@ -1856,23 +2004,25 @@ func (rs *ReplicatedTxnStore) ExecuteScanSpan(
 
 	for {
 		if ctx != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, nil, false, ctx.Err()
 		}
 		cache, bounds, hasBounds, err := rs.ensureLinearizableLeader(ctx, host)
 		if err != nil {
-			return nil, err
+			return nil, nil, false, err
 		}
 		if hasBounds && !checkSpanWithinBounds(bounds, start, end) {
-			return nil, ErrOutOfRangeBounds
+			return nil, nil, false, ErrOutOfRangeBounds
 		}
 
 		guard, err := rs.store.latches.AcquireSpan(ctx, spanStart, spanEnd, false)
 		if err != nil {
-			return nil, err
+			return nil, nil, false, err
 		}
 
 		var (
 			out       []KVEntry
+			nextStart []byte
+			more      bool
 			blocker   *WriteIntent
 			wh        *WaitHandle
 			wound     bool
@@ -1989,35 +2139,49 @@ func (rs *ReplicatedTxnStore) ExecuteScanSpan(
 				}
 			}
 			sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i].Key, out[j].Key) < 0 })
+			if maxBytes > 0 && len(out) > 1 {
+				acc := 0
+				for i := range out {
+					// Account conservatively for JSON + base64 expansion (~1.34x -> 2x).
+					entryEst := len(out[i].Key)*2 + len(out[i].Value)*2 + 96
+					if i > 0 && acc+entryEst > maxBytes {
+						nextStart = bytes.Clone(out[i].Key)
+						out = out[:i]
+						more = true
+						break
+					}
+					acc += entryEst
+				}
+			}
 			return nil
 		})
 		guard.Release()
 
 		if rerr != nil {
 			wh.Close()
-			return nil, rerr
+			return nil, nil, false, rerr
 		}
 		if boundsErr != nil {
 			wh.Close()
-			return nil, boundsErr
+			return nil, nil, false, boundsErr
 		}
 		if uncErr != nil {
 			wh.Close()
-			return nil, uncErr
+			return nil, nil, false, uncErr
 		}
 		if blocker != nil {
 			holderRec, herr := rs.resolveConflictReplicated(ctx, rpc, &eff, *blocker, wound, wh)
 			if herr != nil {
-				return nil, herr
+				return nil, nil, false, herr
 			}
 			if eff.Isolation == IsolationSerializable && holderRec.State == TxnCommitted && eff.ReadTS.Less(holderRec.CommitTS) {
 				if maxUncTS.IsZero() || holderRec.CommitTS.LessEq(maxUncTS) {
-					return nil, &UncertaintyBumpError{ObservedTS: holderRec.CommitTS}
+					return nil, nil, false, &UncertaintyBumpError{ObservedTS: holderRec.CommitTS}
 				}
 			}
 			continue
 		}
-		return out, nil
+		return out, nextStart, more, nil
 	}
 }
 
@@ -2326,6 +2490,8 @@ func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
 		}
 	}
 
+	partID := hostPartitionID(host)
+	var conflictRetry uint64
 	for {
 		if ctx != nil && ctx.Err() != nil {
 			return hlc.Timestamp{}, ctx.Err()
@@ -2360,6 +2526,29 @@ func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
 		}
 		if err != nil {
 			return hlc.Timestamp{}, err
+		}
+
+		// Fast-path idempotency check for lost-reply / post-failover retries:
+		// if this TxnID already committed on this partition, return its exact
+		// original CommitTS without re-proposing or hitting ReadTSCache bumps.
+		if partID != "" {
+			var (
+				prevTS    hlc.Timestamp
+				prevFound bool
+			)
+			rerr := host.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(_ *treedb.DB) error {
+				var lerr error
+				prevTS, prevFound, lerr = rs.lookupCommitted1PC(partID, txnRec.ID)
+				return lerr
+			})
+			if rerr != nil {
+				guard.Release()
+				return hlc.Timestamp{}, rerr
+			}
+			if prevFound {
+				guard.Release()
+				return prevTS, nil
+			}
 		}
 
 		effCommitTS := commitTS
@@ -2397,7 +2586,8 @@ func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
 			return hlc.Timestamp{}, err
 		}
 
-		res, perr := host.ProposeWithRangeCheck(ctx, rangeEpoch, norm[0].Key, rs.nextIdemKey("commit1p", txnRec.ID), payload, nil)
+		idemKey := fmt.Sprintf("txn:commit1p:%s:e%d:c%d", txnRec.ID.String(), txnRec.Epoch, conflictRetry)
+		res, perr := host.ProposeWithRangeCheck(ctx, rangeEpoch, norm[0].Key, idemKey, payload, nil)
 		if perr != nil {
 			guard.Release()
 			return hlc.Timestamp{}, perr
@@ -2422,6 +2612,7 @@ func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
 			if holderRec.State == TxnCommitted && readTS.Less(holderRec.CommitTS) {
 				return hlc.Timestamp{}, newSerializationError("write-write conflict", ErrWriteTooOld)
 			}
+			conflictRetry++
 			continue
 		}
 		if outcome.Err == nil && hasTrackedReads && refreshedTS.Less(outcome.CommitTS) {

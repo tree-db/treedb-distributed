@@ -952,3 +952,204 @@ func TestReplicatedTxnStore_PromotionFloorCoversClockUncertainty(t *testing.T) {
 		t.Fatalf("repeated promotion compounded ReadTSCacheLowWater to %s (> %s)", gotFloor2, maxAllowed)
 	}
 }
+
+// TestReplicatedTxnStore_CommitSingleRangeIdempotentAcrossRetryAndFailover
+// verifies that retrying CommitSingleRange for the same TxnID after a lost
+// HTTP reply (both on the same leader and on a newly promoted leader at a new
+// Raft index, even when CommitTS > ReadTS and ReadTSCache floor was raised)
+// returns the original CommitTS idempotently instead of colliding with its own
+// committed MVCC writes.
+func TestReplicatedTxnStore_CommitSingleRangeIdempotentAcrossRetryAndFailover(t *testing.T) {
+	ctx := context.Background()
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-1pc-idem")))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const partID = "range-1"
+	bounds := replication.RangeBounds{}
+	var leaderTerm atomic.Uint64
+	leaderTerm.Store(1)
+
+	rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB: db,
+		BoundsForPartition: func(pid string) (replication.RangeBounds, bool) {
+			return bounds, pid == partID
+		},
+		IsLocalLeader: func(pid string) (bool, uint64) {
+			return pid == partID, leaderTerm.Load()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore: %v", err)
+	}
+
+	loglet := &memTestLoglet{partitionID: partID, epoch: 1}
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "node-1",
+		SharedDB:    db,
+		RangeBounds: &bounds,
+		Loglet:      loglet,
+		ApplyFunc:   rs.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	// 1. First CommitSingleRange where ReadTSCache promotion bumps CommitTS > ReadTS.
+	txnID := TxnID{0xC1, 0x01}
+	key := []byte("acct/counter")
+	readTS := rs.Clock().Now()
+	rec := &TxnRecord{
+		ID:        txnID,
+		AnchorKey: key,
+		Isolation: IsolationSerializable,
+		ReadTS:    readTS,
+		CommitTS:  readTS,
+	}
+	writes := []WriteIntent{{TxnID: txnID, AnchorKey: key, Key: key, Value: []byte("42"), Op: IntentPut}}
+
+	ts1, err := rs.ExecuteCommitSingleRange(ctx, host, nil, rec, writes, nil, nil, false)
+	if err != nil {
+		t.Fatalf("first ExecuteCommitSingleRange: %v", err)
+	}
+	if !readTS.Less(ts1) {
+		t.Fatalf("expected initial promotion floor to bump ts1 (%s) > readTS (%s)", ts1, readTS)
+	}
+
+	// 2. Retry the exact same CommitSingleRange on the same leader (lost HTTP reply).
+	ts2, err := rs.ExecuteCommitSingleRange(ctx, host, nil, rec, writes, nil, nil, false)
+	if err != nil {
+		t.Fatalf("same-leader retry ExecuteCommitSingleRange: %v", err)
+	}
+	if ts2 != ts1 {
+		t.Fatalf("same-leader retry commitTS = %s, want original %s", ts2, ts1)
+	}
+
+	// 3. Simulate a duplicate Raft Apply at a BRAND NEW log index (e.g. retry
+	//    arriving after leader failover where StateApplier idempotency cache
+	//    does not deduplicate the proposal). Must STILL return ts1 with nil error!
+	dupPayload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
+		Op:      ReplicatedOpCommitSingleRange,
+		NowTS:   nextMVCCSafeTimestamp(ts1),
+		Txn:     &TxnRecord{ID: txnID, AnchorKey: key, Isolation: IsolationSerializable, ReadTS: readTS, CommitTS: nextMVCCSafeTimestamp(ts1)},
+		Intents: writes,
+	})
+	if err != nil {
+		t.Fatalf("EncodeReplicatedTxnCommand dup: %v", err)
+	}
+	rawResp, err := rs.Apply(nil, replication.CommandEnvelope{
+		Watermark: replication.Watermark{PartitionID: partID, Epoch: 1, Index: 99},
+		Payload:   dupPayload,
+	})
+	if err != nil {
+		t.Fatalf("duplicate Apply at new index: %v", err)
+	}
+	dupOut, err := decodeReplicatedOutcome(rawResp)
+	if err != nil || dupOut.Err != nil || dupOut.CommitTS != ts1 {
+		t.Fatalf("duplicate Apply outcome = (%+v, %v), want CommitTS=%s err=nil", dupOut, err, ts1)
+	}
+
+	// 4. Simulate leader failover (term 1 -> 3) AND hasRemoteReads=true retry:
+	//    fast-path lookupCommitted1PC must return ts1 without spurious CommitTSBumpedError!
+	leaderTerm.Store(3)
+	ts3, err := rs.ExecuteCommitSingleRange(ctx, host, nil, rec, writes, nil, nil, true)
+	if err != nil {
+		t.Fatalf("post-failover retry ExecuteCommitSingleRange: %v", err)
+	}
+	if ts3 != ts1 {
+		t.Fatalf("post-failover retry commitTS = %s, want original %s", ts3, ts1)
+	}
+}
+
+func TestReplicatedTxnStore_ExecuteScanSpanPagePagination(t *testing.T) {
+	ctx := context.Background()
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-scan-page")))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const partID = "range-1"
+	bounds := replication.RangeBounds{}
+	rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB: db,
+		BoundsForPartition: func(pid string) (replication.RangeBounds, bool) {
+			return bounds, pid == partID
+		},
+		IsLocalLeader: func(pid string) (bool, uint64) {
+			return pid == partID, 1
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore: %v", err)
+	}
+
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "node-1",
+		SharedDB:    db,
+		RangeBounds: &bounds,
+		Loglet:      &memTestLoglet{partitionID: partID, epoch: 1},
+		ApplyFunc:   rs.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	const total = 12
+	writes := make([]WriteIntent, 0, total)
+	tid := TxnID{0xD1}
+	for i := 0; i < total; i++ {
+		k := []byte("scan/item-" + string(rune('a'+i)))
+		v := bytes.Repeat([]byte{byte('A' + i)}, 80)
+		writes = append(writes, WriteIntent{TxnID: tid, AnchorKey: []byte("scan/item-a"), Key: k, Value: v, Op: IntentPut})
+	}
+	now := rs.Clock().Now()
+	commitTS, err := rs.ExecuteCommitSingleRange(ctx, host, nil, &TxnRecord{
+		ID: tid, AnchorKey: []byte("scan/item-a"), Isolation: IsolationSerializable, ReadTS: now, CommitTS: now,
+	}, writes, nil, nil, false)
+	if err != nil {
+		t.Fatalf("seed ExecuteCommitSingleRange: %v", err)
+	}
+
+	readRec := &TxnRecord{ID: TxnID{0xD2}, Isolation: IsolationSerializable, ReadTS: nextMVCCSafeTimestamp(commitTS)}
+	full, err := rs.ExecuteScanSpan(ctx, host, nil, readRec, []byte("scan/"), []byte("scan0"))
+	if err != nil || len(full) != total {
+		t.Fatalf("ExecuteScanSpan = (%d entries, %v), want %d", len(full), err, total)
+	}
+
+	var paged []KVEntry
+	pages := 0
+	curStart := []byte("scan/")
+	for {
+		chunk, nextStart, more, perr := rs.ExecuteScanSpanPage(ctx, host, nil, readRec, curStart, []byte("scan0"), 450)
+		if perr != nil {
+			t.Fatalf("ExecuteScanSpanPage page %d: %v", pages, perr)
+		}
+		pages++
+		paged = append(paged, chunk...)
+		if !more {
+			break
+		}
+		if len(nextStart) == 0 || bytes.Compare(nextStart, curStart) <= 0 {
+			t.Fatalf("non-monotonic nextStart %q <= %q", nextStart, curStart)
+		}
+		curStart = nextStart
+	}
+	if pages < 3 {
+		t.Fatalf("expected >= 3 paginated pages, got %d", pages)
+	}
+	if len(paged) != len(full) {
+		t.Fatalf("paginated count = %d, want %d", len(paged), len(full))
+	}
+	for i := range full {
+		if !bytes.Equal(paged[i].Key, full[i].Key) || !bytes.Equal(paged[i].Value, full[i].Value) {
+			t.Fatalf("entry %d mismatch: got (%q,%d) want (%q,%d)", i, paged[i].Key, len(paged[i].Value), full[i].Key, len(full[i].Value))
+		}
+	}
+}

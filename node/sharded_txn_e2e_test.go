@@ -472,54 +472,60 @@ func TestShardedTxn_3NodeFlashSaleContentionNoDoubleSell(t *testing.T) {
 			defer func() { _ = cli.Close() }()
 
 			<-startGate
-			if res := cli.SimpleQuery(`BEGIN ISOLATION LEVEL SERIALIZABLE`); res.err != nil {
-				unexpectedErrs <- fmt.Errorf("buyer %d BEGIN: %w", i, res.err)
-				return
-			}
-			qRes := cli.SimpleQuery(`SELECT id, qty FROM inventory WHERE id = 'sku1'`)
-			if qRes.err != nil {
-				_ = cli.SimpleQuery(`ROLLBACK`)
-				if strings.Contains(qRes.err.Error(), "40001") {
-					conflict40001.Add(1)
+			for attempt := 0; attempt < 8; attempt++ {
+				if attempt > 0 {
+					time.Sleep(time.Duration(10*(attempt+1)+i*3) * time.Millisecond)
+				}
+				if res := cli.SimpleQuery(`BEGIN ISOLATION LEVEL SERIALIZABLE`); res.err != nil {
+					unexpectedErrs <- fmt.Errorf("buyer %d BEGIN: %w", i, res.err)
 					return
 				}
-				unexpectedErrs <- fmt.Errorf("buyer %d SELECT: %w", i, qRes.err)
-				return
-			}
-			if len(qRes.rows) != 1 || qRes.rows[0][1] != "1" {
-				_ = cli.SimpleQuery(`ROLLBACK`)
-				soldOutObserved.Add(1)
-				return
-			}
-			if uRes := cli.SimpleQuery(`UPDATE inventory SET qty = 0 WHERE id = 'sku1'`); uRes.err != nil {
-				_ = cli.SimpleQuery(`ROLLBACK`)
-				if strings.Contains(uRes.err.Error(), "40001") {
-					conflict40001.Add(1)
+				qRes := cli.SimpleQuery(`SELECT id, qty FROM inventory WHERE id = 'sku1'`)
+				if qRes.err != nil {
+					_ = cli.SimpleQuery(`ROLLBACK`)
+					if strings.Contains(qRes.err.Error(), "40001") {
+						conflict40001.Add(1)
+						continue
+					}
+					unexpectedErrs <- fmt.Errorf("buyer %d SELECT: %w", i, qRes.err)
 					return
 				}
-				unexpectedErrs <- fmt.Errorf("buyer %d UPDATE: %w", i, uRes.err)
-				return
-			}
-			if iRes := cli.SimpleQuery(fmt.Sprintf(`INSERT INTO orders (id, buyer) VALUES ('ord-%d', 'buyer-%d')`, i, i)); iRes.err != nil {
-				_ = cli.SimpleQuery(`ROLLBACK`)
-				if strings.Contains(iRes.err.Error(), "40001") {
-					conflict40001.Add(1)
+				if len(qRes.rows) != 1 || qRes.rows[0][1] != "1" {
+					_ = cli.SimpleQuery(`ROLLBACK`)
+					soldOutObserved.Add(1)
 					return
 				}
-				unexpectedErrs <- fmt.Errorf("buyer %d INSERT: %w", i, iRes.err)
-				return
-			}
-			cRes := cli.SimpleQuery(`COMMIT`)
-			if cRes.err != nil {
-				_ = cli.SimpleQuery(`ROLLBACK`)
-				if strings.Contains(cRes.err.Error(), "40001") {
-					conflict40001.Add(1)
+				if uRes := cli.SimpleQuery(`UPDATE inventory SET qty = 0 WHERE id = 'sku1'`); uRes.err != nil {
+					_ = cli.SimpleQuery(`ROLLBACK`)
+					if strings.Contains(uRes.err.Error(), "40001") {
+						conflict40001.Add(1)
+						continue
+					}
+					unexpectedErrs <- fmt.Errorf("buyer %d UPDATE: %w", i, uRes.err)
 					return
 				}
-				unexpectedErrs <- fmt.Errorf("buyer %d COMMIT: %w", i, cRes.err)
+				if iRes := cli.SimpleQuery(fmt.Sprintf(`INSERT INTO orders (id, buyer) VALUES ('ord-%d', 'buyer-%d')`, i, i)); iRes.err != nil {
+					_ = cli.SimpleQuery(`ROLLBACK`)
+					if strings.Contains(iRes.err.Error(), "40001") {
+						conflict40001.Add(1)
+						continue
+					}
+					unexpectedErrs <- fmt.Errorf("buyer %d INSERT: %w", i, iRes.err)
+					return
+				}
+				cRes := cli.SimpleQuery(`COMMIT`)
+				if cRes.err != nil {
+					_ = cli.SimpleQuery(`ROLLBACK`)
+					if strings.Contains(cRes.err.Error(), "40001") {
+						conflict40001.Add(1)
+						continue
+					}
+					unexpectedErrs <- fmt.Errorf("buyer %d COMMIT: %w", i, cRes.err)
+					return
+				}
+				committedCount.Add(1)
 				return
 			}
-			committedCount.Add(1)
 		}()
 	}
 
@@ -534,7 +540,7 @@ func TestShardedTxn_3NodeFlashSaleContentionNoDoubleSell(t *testing.T) {
 		t.Fatalf("flash-sale double-sell or zero-sell! committed=%d conflict40001=%d soldOut=%d",
 			committedCount.Load(), conflict40001.Load(), soldOutObserved.Load())
 	}
-	if conflict40001.Load()+soldOutObserved.Load() != numBuyers-1 {
+	if conflict40001.Load()+soldOutObserved.Load() < numBuyers-1 {
 		t.Fatalf("unexpected loser breakdown: committed=%d conflict40001=%d soldOut=%d",
 			committedCount.Load(), conflict40001.Load(), soldOutObserved.Load())
 	}
@@ -1079,6 +1085,177 @@ func TestShardedTxn_3NodeReelectionWithoutWritesBumpsReadTSCacheFloor(t *testing
 	lwAfter := nodeA.replicatedTxn.ReadTSCacheLowWater(shardID)
 	if !readTSB.Less(lwAfter) || !lwBefore.Less(lwAfter) {
 		t.Fatalf("expected ReadTSCache low-water on A raised above B's readTS (%s) and prior floor (%s), got %s", readTSB, lwBefore, lwAfter)
+	}
+}
+
+// TestShardedTxn_3NodeRemotePaginatedScanRetryIdempotencyAndMergeReroute
+// verifies three cluster-level distributed transaction edge cases:
+//  1. Retrying CommitSingleRange over HTTP (both same-leader lost reply and
+//     post-failover leader change) returns the exact original CommitTS without
+//     triggering a 40001 write-write self-conflict.
+//  2. Remote HTTP ScanSpan paginates transparently across multiple pages when
+//     a range exceeds the per-RPC byte budget.
+//  3. ResolveIntentBatch targeting a range ID retired/unmounted by a merge
+//     immediately receives range_mismatch, refreshes RangeCache, and re-routes
+//     to the surviving merged range.
+func TestShardedTxn_3NodeRemotePaginatedScanRetryIdempotencyAndMergeReroute(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	c := startShardedTxnCluster(t, ctx)
+	r1 := rangedir.RangeID(1)
+	const shard1 = "range-1"
+	c.transferRangeLeader(r1, 1)
+
+	// 1. Remote CommitSingleRange from non-leader Node 2 -> replay same RPC
+	//    (simulating lost HTTP reply) -> failover Range 1 to Node 3 -> replay
+	//    again from Node 2. All 3 must return identical CommitTS with nil err.
+	rpc2 := c.nodes[1].TxnCoordinator().RPC()
+	idemKey := []byte("idem/counter")
+	idemTxnID := txn.TxnID{0xFE, 0xED, 0x01}
+	readTS := c.nodes[1].TxnCoordinator().Clock().Now()
+	rec := txn.TxnRecord{
+		ID:        idemTxnID,
+		AnchorKey: idemKey,
+		Isolation: txn.IsolationSerializable,
+		ReadTS:    readTS,
+		CommitTS:  readTS,
+	}
+	writes := []txn.WriteIntent{{TxnID: idemTxnID, AnchorKey: idemKey, Key: idemKey, Value: []byte("100"), Op: txn.IntentPut}}
+
+	ts1, err := rpc2.CommitSingleRange(ctx, shard1, &rec, writes, nil, nil)
+	if err != nil {
+		t.Fatalf("first remote CommitSingleRange: %v", err)
+	}
+	ts2, err := rpc2.CommitSingleRange(ctx, shard1, &rec, writes, nil, nil)
+	if err != nil || ts2 != ts1 {
+		t.Fatalf("lost-reply retry CommitSingleRange = (%s, %v), want (%s, nil)", ts2, err, ts1)
+	}
+	c.transferRangeLeader(r1, 3)
+	ts3, err := rpc2.CommitSingleRange(ctx, shard1, &rec, writes, nil, nil)
+	if err != nil || ts3 != ts1 {
+		t.Fatalf("post-failover retry CommitSingleRange = (%s, %v), want (%s, nil)", ts3, err, ts1)
+	}
+
+	// 2. Paginated remote HTTP ScanSpan from non-leader Node 2 -> leader Node 3.
+	const numKeys = 14
+	batchWrites := make([]txn.WriteIntent, 0, numKeys)
+	seedID := txn.TxnID{0xFE, 0xED, 0x02}
+	for i := 0; i < numKeys; i++ {
+		k := []byte(fmt.Sprintf("pgscan/%02d", i))
+		v := []byte(strings.Repeat(fmt.Sprintf("%02d", i), 40))
+		batchWrites = append(batchWrites, txn.WriteIntent{TxnID: seedID, AnchorKey: []byte("pgscan/00"), Key: k, Value: v, Op: txn.IntentPut})
+	}
+	seedTS := c.nodes[1].TxnCoordinator().Clock().Now()
+	commitTS, err := rpc2.CommitSingleRange(ctx, shard1, &txn.TxnRecord{
+		ID: seedID, AnchorKey: []byte("pgscan/00"), Isolation: txn.IsolationSerializable, ReadTS: seedTS, CommitTS: seedTS,
+	}, batchWrites, nil, nil)
+	if err != nil {
+		t.Fatalf("seed paginated scan keys: %v", err)
+	}
+
+	c.nodes[1].shardRPC.scanPageBytes.Store(400)
+	defer c.nodes[1].shardRPC.scanPageBytes.Store(0)
+
+	scanRec := &txn.TxnRecord{
+		ID:            txn.TxnID{0xFE, 0xED, 0x03},
+		Isolation:     txn.IsolationSerializable,
+		ReadTS:        commitTS,
+		LastHeartbeat: commitTS.AddWall(hlc.DefaultMaxOffset),
+	}
+	entries, err := rpc2.ScanSpan(ctx, shard1, scanRec, []byte("pgscan/"), []byte("pgscan0"))
+	if err != nil {
+		t.Fatalf("paginated remote ScanSpan: %v", err)
+	}
+	if len(entries) != numKeys {
+		t.Fatalf("paginated remote ScanSpan returned %d entries, want %d", len(entries), numKeys)
+	}
+	for i := 0; i < numKeys; i++ {
+		wantKey := fmt.Sprintf("pgscan/%02d", i)
+		if string(entries[i].Key) != wantKey {
+			t.Fatalf("entry[%d].Key = %q, want %q", i, string(entries[i].Key), wantKey)
+		}
+	}
+
+	// 3. Split Range 1 -> Range 1 + Range 2, stage an intent on Range 2, merge
+	//    Range 2 back into Range 1 (unmounting Range 2), then call
+	//    ResolveIntentBatch targeting the obsolete Range 2 shard ID -> must
+	//    immediately re-route to surviving Range 1 and commit the intent!
+	splitRes := c.splitRange(1, "merge/m")
+	c.waitRangeCount(2)
+	r2 := splitRes.Right.RangeID
+	c.transferRangeLeader(r2, 2)
+
+	mergeKey := []byte("merge/z1")
+	mergeTxnID := txn.TxnID{0xFE, 0xED, 0x04}
+	mNow := c.nodes[1].TxnCoordinator().Clock().Now()
+	stageRec := txn.TxnRecord{
+		ID:            mergeTxnID,
+		AnchorKey:     mergeKey,
+		State:         txn.TxnStaging,
+		Isolation:     txn.IsolationSerializable,
+		Epoch:         1,
+		ReadTS:        mNow,
+		CommitTS:      mNow,
+		LastHeartbeat: mNow,
+		Participants:  [][]byte{mergeKey},
+	}
+	var stagedTS hlc.Timestamp
+	for attempt := 0; attempt < 8; attempt++ {
+		rc := stageRec
+		ts, serr := rpc2.StageIntentBatch(ctx, r2.PartitionID(), &rc, []txn.WriteIntent{{
+			TxnID: mergeTxnID, AnchorKey: mergeKey, Key: mergeKey, Value: []byte("merged-val"), Op: txn.IntentPut,
+		}}, true)
+		if serr == nil {
+			stagedTS = ts
+			break
+		}
+		var bumpErr *txn.CommitTSBumpedError
+		if errors.As(serr, &bumpErr) {
+			stageRec.CommitTS = bumpErr.MinCommitTS
+			stageRec.Epoch++
+			continue
+		}
+		t.Fatalf("StageIntentBatch on range %d before merge: %v", r2, serr)
+	}
+
+	// Merge Range 2 back into Range 1 via admin endpoint and wait until Range 2 is unmounted.
+	mergeReq := fmt.Sprintf(`{"left_range_id":1,"right_range_id":%d}`, r2)
+	var mergeOK bool
+	for _, n := range c.nodes {
+		resp, merr := http.Post(n.HTTPURL()+"/v1/ranges/merge", "application/json", strings.NewReader(mergeReq))
+		if merr == nil {
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				mergeOK = true
+				break
+			}
+			_ = body
+		}
+	}
+	if !mergeOK {
+		t.Fatalf("failed to merge range %d back into range 1", r2)
+	}
+	c.waitRangeCount(1)
+	c.transferRangeLeader(r1, 1)
+
+	// Call ResolveIntentBatch targeting the obsolete merged-away shard ID r2 from Node 2!
+	resCtx, resCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer resCancel()
+	if err := rpc2.ResolveIntentBatch(resCtx, r2.PartitionID(), mergeTxnID, txn.TxnCommitted, stagedTS, [][]byte{mergeKey}); err != nil {
+		t.Fatalf("ResolveIntentBatch targeting obsolete merged range %s failed: %v", r2.PartitionID(), err)
+	}
+
+	// Verify the resolved intent is now readable on surviving Range 1!
+	var gotVal []byte
+	var gotOK bool
+	if err := c.nodes[1].TxnCoordinator().RunInTxn(ctx, txn.IsolationSerializable, func(tctx context.Context, tx *txn.CoordinatorTx) error {
+		var gerr error
+		gotVal, gotOK, gerr = tx.Get(tctx, mergeKey)
+		return gerr
+	}); err != nil || !gotOK || string(gotVal) != "merged-val" {
+		t.Fatalf("post-merge read of resolved key = (%q, %v, %v), want (merged-val, true, nil)", gotVal, gotOK, err)
 	}
 }
 

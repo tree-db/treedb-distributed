@@ -672,38 +672,42 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 		}
 	}
 
-	if sel.orderByCol != "" && len(matched) > 1 {
-		colKey := strings.ToLower(sel.orderByCol)
-		colType := ""
-		if def != nil && def.ColumnTypes != nil {
-			colType = def.ColumnTypes[colKey]
-		}
-		desc := sel.orderByDesc
+	if len(sel.orderBy) > 0 && len(matched) > 1 {
 		slices.SortStableFunc(matched, func(a, b map[string]*string) int {
-			ap, aok := a[colKey]
-			bp, bok := b[colKey]
-			aNull := !aok || ap == nil
-			bNull := !bok || bp == nil
-			if aNull && bNull {
-				return 0
-			}
-			if aNull {
-				if desc {
-					return -1
+			for _, term := range sel.orderBy {
+				colType := ""
+				if def != nil && def.ColumnTypes != nil {
+					colType = def.ColumnTypes[term.col]
 				}
-				return 1
-			}
-			if bNull {
-				if desc {
+				ap, aok := a[term.col]
+				bp, bok := b[term.col]
+				aNull := !aok || ap == nil
+				bNull := !bok || bp == nil
+				if aNull && bNull {
+					continue
+				}
+				if aNull {
+					if term.desc {
+						return -1
+					}
 					return 1
 				}
-				return -1
+				if bNull {
+					if term.desc {
+						return 1
+					}
+					return -1
+				}
+				cmp := compareSQLOrderByValues(colType, *ap, *bp)
+				if cmp == 0 {
+					continue
+				}
+				if term.desc {
+					return -cmp
+				}
+				return cmp
 			}
-			cmp := compareSQLOrderByValues(colType, *ap, *bp)
-			if desc {
-				return -cmp
-			}
-			return cmp
+			return 0
 		})
 	}
 
@@ -2009,39 +2013,131 @@ func parseDelete(q string, args []driver.NamedValue) (table, whereCol, whereVal 
 	return table, whereCol, whereVal, whereIsNull, nil
 }
 
+type sqlOrderByTerm struct {
+	col  string
+	desc bool
+}
+
 type parsedSelect struct {
 	cols        []string
 	table       string
 	whereCol    string
 	whereVal    string
 	whereIsNull bool
-	orderByCol  string
-	orderByDesc bool
+	orderBy     []sqlOrderByTerm
 	forUpdate   bool
 	hasAsOf     bool
 	asOfTS      hlc.Timestamp
+}
+
+// lastIndexSQLClauseOutsideQuotes returns the last byte index of clauseUpper
+// (which must be uppercase ASCII, e.g. " ORDER BY ") in s occurring strictly
+// outside single-quoted string literals, double-quoted identifiers, and
+// parenthesized expressions, or -1 if absent.
+func lastIndexSQLClauseOutsideQuotes(s, clauseUpper string) int {
+	if len(clauseUpper) == 0 || len(s) < len(clauseUpper) {
+		return -1
+	}
+	upper := strings.ToUpper(s)
+	last := -1
+	inSingle := false
+	inDouble := false
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inSingle {
+			if c == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i++
+					continue
+				}
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 && i+len(clauseUpper) <= len(upper) && upper[i:i+len(clauseUpper)] == clauseUpper {
+				last = i
+			}
+		}
+	}
+	return last
+}
+
+func parseOrderByClause(expr string) ([]sqlOrderByTerm, error) {
+	parts := splitTopLevelCommas(expr)
+	if len(parts) == 0 {
+		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "empty ORDER BY clause"}
+	}
+	terms := make([]sqlOrderByTerm, 0, len(parts))
+	for _, rawPart := range parts {
+		part := strings.TrimSpace(rawPart)
+		if part == "" {
+			return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "empty term in ORDER BY clause"}
+		}
+		col, rest := extractLeadingColumnIdentAndRest(part)
+		if col == "" {
+			return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: fmt.Sprintf("invalid ORDER BY column %q", part)}
+		}
+		term := sqlOrderByTerm{col: col}
+		if rest != "" {
+			fields := strings.Fields(rest)
+			if len(fields) != 1 {
+				return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: fmt.Sprintf("unsupported ORDER BY modifier %q", rest)}
+			}
+			switch strings.ToUpper(fields[0]) {
+			case "ASC":
+				term.desc = false
+			case "DESC":
+				term.desc = true
+			default:
+				return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: fmt.Sprintf("unsupported ORDER BY direction %q", fields[0])}
+			}
+		}
+		terms = append(terms, term)
+	}
+	return terms, nil
 }
 
 func parseSelectQuery(q string, args []driver.NamedValue) (parsedSelect, error) {
 	var out parsedSelect
 	work := strings.TrimSpace(q[len("SELECT "):])
 
-	// Strip trailing FOR UPDATE
-	if idx := strings.LastIndex(strings.ToUpper(work), " FOR UPDATE"); idx >= 0 && strings.TrimSpace(work[idx+len(" FOR UPDATE"):]) == "" {
+	// Strip trailing FOR UPDATE strictly outside quoted literals/identifiers.
+	if idx := lastIndexSQLClauseOutsideQuotes(work, " FOR UPDATE"); idx >= 0 && strings.TrimSpace(work[idx+len(" FOR UPDATE"):]) == "" {
 		out.forUpdate = true
 		work = strings.TrimSpace(work[:idx])
 	}
 
-	// Strip trailing ORDER BY <col> [ASC|DESC]
-	if idx := strings.LastIndex(strings.ToUpper(work), " ORDER BY "); idx >= 0 {
+	// Strip trailing ORDER BY <col> [ASC|DESC] [, ...] strictly outside quotes.
+	if idx := lastIndexSQLClauseOutsideQuotes(work, " ORDER BY "); idx >= 0 {
 		orderExpr := strings.TrimSpace(work[idx+len(" ORDER BY "):])
-		fields := strings.Fields(orderExpr)
-		if len(fields) >= 1 {
-			out.orderByCol = strings.ToLower(unquoteSQLIdentifier(strings.TrimSuffix(fields[0], ",")))
-			if len(fields) >= 2 && strings.EqualFold(fields[1], "DESC") {
-				out.orderByDesc = true
-			}
+		terms, perr := parseOrderByClause(orderExpr)
+		if perr != nil {
+			return out, perr
 		}
+		out.orderBy = terms
 		work = strings.TrimSpace(work[:idx])
 	}
 

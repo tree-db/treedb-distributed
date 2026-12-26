@@ -27,15 +27,16 @@ import (
 )
 
 const (
-	internalTxnPathPrefix    = "/v1/internal/txn/"
-	headerInternalTxnHop     = "X-TreeDB-Txn-Hop"
-	maxInternalTxnBodyBytes  = 16 << 20 // 16 MiB
-	defaultTxnRPCMaxRetries  = 32
-	defaultTxnRouteTimeout   = 5 * time.Second
-	errCodeTxnNotLeader      = "not_leader"
-	errCodeTxnRangeMismatch  = "range_mismatch"
-	errCodeTxnUnavailable    = "unavailable"
-	errCodeTxnInvalidRequest = "invalid_request"
+	internalTxnPathPrefix      = "/v1/internal/txn/"
+	headerInternalTxnHop       = "X-TreeDB-Txn-Hop"
+	maxInternalTxnBodyBytes    = 16 << 20 // 16 MiB
+	defaultRemoteScanPageBytes = 4 << 20  // 4 MiB per HTTP scan page (headroom under 16 MiB cap)
+	defaultTxnRPCMaxRetries    = 32
+	defaultTxnRouteTimeout     = 5 * time.Second
+	errCodeTxnNotLeader        = "not_leader"
+	errCodeTxnRangeMismatch    = "range_mismatch"
+	errCodeTxnUnavailable      = "unavailable"
+	errCodeTxnInvalidRequest   = "invalid_request"
 )
 
 // --- Internal HTTP/mTLS Wire DTOs for /v1/internal/txn/<op> ---
@@ -54,15 +55,18 @@ type internalTxnReadKeyResp struct {
 }
 
 type internalTxnScanSpanReq struct {
-	ShardID string         `json:"shard_id"`
-	Txn     *txn.TxnRecord `json:"txn,omitempty"`
-	Start   []byte         `json:"start,omitempty"`
-	End     []byte         `json:"end,omitempty"`
+	ShardID  string         `json:"shard_id"`
+	Txn      *txn.TxnRecord `json:"txn,omitempty"`
+	Start    []byte         `json:"start,omitempty"`
+	End      []byte         `json:"end,omitempty"`
+	MaxBytes int            `json:"max_bytes,omitempty"`
 }
 
 type internalTxnScanSpanResp struct {
-	Entries []txn.KVEntry        `json:"entries,omitempty"`
-	TxnErr  *txn.EncodedTxnError `json:"txn_err,omitempty"`
+	Entries   []txn.KVEntry        `json:"entries,omitempty"`
+	NextStart []byte               `json:"next_start,omitempty"`
+	More      bool                 `json:"more,omitempty"`
+	TxnErr    *txn.EncodedTxnError `json:"txn_err,omitempty"`
 }
 
 type internalTxnRefreshReadSpansReq struct {
@@ -278,13 +282,19 @@ func (n *Node) handleInternalTxn(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		entries, err := n.replicatedTxn.ExecuteScanSpan(r.Context(), host, n.shardRPC, req.Txn, req.Start, req.End)
+		pageBytes := req.MaxBytes
+		if pageBytes <= 0 || pageBytes > defaultRemoteScanPageBytes {
+			pageBytes = defaultRemoteScanPageBytes
+		}
+		entries, nextStart, more, err := n.replicatedTxn.ExecuteScanSpanPage(r.Context(), host, n.shardRPC, req.Txn, req.Start, req.End, pageBytes)
 		if n.writeInternalTxnRoutingErr(w, req.ShardID, err) {
 			return
 		}
 		writeJSON(w, http.StatusOK, internalTxnScanSpanResp{
-			Entries: entries,
-			TxnErr:  txn.EncodeTxnError(err),
+			Entries:   entries,
+			NextStart: nextStart,
+			More:      more,
+			TxnErr:    txn.EncodeTxnError(err),
 		})
 
 	case "refresh-read-spans":
@@ -424,6 +434,18 @@ func (n *Node) handleInternalTxn(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (n *Node) rangeExistsInCache(rangeID rangedir.RangeID) bool {
+	if n == nil || n.rangeCache == nil || !rangeID.Valid() {
+		return false
+	}
+	for _, d := range n.rangeCache.Snapshot() {
+		if d.RangeID == rangeID {
+			return true
+		}
+	}
+	return false
+}
+
 func (n *Node) requireLocalTxnLeader(w http.ResponseWriter, shardID string) (*virtuallog.PartitionHost, bool) {
 	rangeID, err := parseShardRangeID(shardID)
 	if err != nil {
@@ -437,14 +459,31 @@ func (n *Node) requireLocalTxnLeader(w http.ResponseWriter, shardID string) (*vi
 	if n.replicatedTxn != nil {
 		n.replicatedTxn.MarkNotLeader(rangeID.PartitionID())
 	}
-	// If the range is mounted locally and retired, report range_mismatch so
-	// callers immediately refresh RangeCache instead of bouncing peers.
-	if existing := n.rangeMgr.Host(rangeID); existing != nil && existing.IsRetired() {
+	// If the range is mounted locally and retired — OR has already been
+	// unmounted and removed from the range catalog after a merge retirement —
+	// report range_mismatch so callers immediately refresh RangeCache and
+	// re-route instead of spinning on an obsolete shard ID.
+	existing := n.rangeMgr.Host(rangeID)
+	if existing != nil && existing.IsRetired() {
 		writeJSON(w, http.StatusConflict, internalTxnRoutingError{
 			Code:  errCodeTxnRangeMismatch,
 			Error: fmt.Sprintf("range %d is retired on node %d", rangeID, n.cfg.NodeID),
 		})
 		return nil, false
+	}
+	if existing == nil && n.rangeCache != nil {
+		if !n.rangeExistsInCache(rangeID) {
+			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = n.rangeCache.Refresh(rctx)
+			rcancel()
+			if n.rangeCache.Len() > 0 && !n.rangeExistsInCache(rangeID) {
+				writeJSON(w, http.StatusConflict, internalTxnRoutingError{
+					Code:  errCodeTxnRangeMismatch,
+					Error: fmt.Sprintf("range %d is no longer present in range catalog on node %d", rangeID, n.cfg.NodeID),
+				})
+				return nil, false
+			}
+		}
 	}
 	leaderID := n.rangeMgr.RangeLeaderID(rangeID)
 	leaderURL := n.resolvePeerHTTPURL(leaderID)
@@ -525,8 +564,18 @@ func (n *Node) writeInternalTxnRoutingErr(w http.ResponseWriter, shardID string,
 // --- clusterShardRPC: Inter-Node HTTP/mTLS txn.ShardRPC ---
 
 type clusterShardRPC struct {
-	node        *Node
-	leaderHints sync.Map // shardID -> *atomic.Pointer[string]
+	node          *Node
+	leaderHints   sync.Map // shardID -> *atomic.Pointer[string]
+	scanPageBytes atomic.Int64
+}
+
+func (r *clusterShardRPC) remoteScanPageBytes() int {
+	if r != nil {
+		if v := r.scanPageBytes.Load(); v > 0 {
+			return int(v)
+		}
+	}
+	return defaultRemoteScanPageBytes
 }
 
 var _ txn.ShardRPC = (*clusterShardRPC)(nil)
@@ -980,8 +1029,17 @@ func (r *clusterShardRPC) callShard(
 			return virtuallog.ErrNotLeader
 		}
 
-		if attempt%3 == 2 {
+		if attempt == 0 || attempt%3 == 2 {
 			_ = r.refreshRangeCache(ctx)
+			if r.node.rangeCache != nil && r.node.rangeCache.Len() > 0 && !r.node.rangeExistsInCache(rangeID) {
+				if len(rerouteKey) > 0 {
+					if nextID, rerr := r.RouteKey(rerouteKey); rerr == nil && nextID != "" && nextID != curShardID {
+						curShardID = nextID
+						continue
+					}
+				}
+				return txn.ErrRangeSplit
+			}
 		}
 		backoff := min(15*time.Millisecond<<min(attempt, 3), 100*time.Millisecond)
 		timer := time.NewTimer(backoff)
@@ -1035,37 +1093,72 @@ func (r *clusterShardRPC) ReadKey(ctx context.Context, shardID string, txnRec *t
 }
 
 func (r *clusterShardRPC) ScanSpan(ctx context.Context, shardID string, txnRec *txn.TxnRecord, start, end []byte) ([]txn.KVEntry, error) {
-	var (
-		localEntries []txn.KVEntry
-		ranLocal     bool
-		resp         internalTxnScanSpanResp
-	)
-	err := r.callShard(
-		ctx,
-		shardID,
-		nil,
-		"scan-span",
-		func(host *virtuallog.PartitionHost) error {
-			var lerr error
-			localEntries, lerr = r.node.replicatedTxn.ExecuteScanSpan(ctx, host, r, txnRec, start, end)
-			if lerr == nil {
-				ranLocal = true
+	// Pin a stable ReadTS across paginated remote HTTP hops if the caller
+	// omitted ReadTS so multi-page scans read a consistent snapshot.
+	var effTxn *txn.TxnRecord
+	if txnRec != nil {
+		cp := txnRec.Clone()
+		effTxn = &cp
+	} else {
+		effTxn = &txn.TxnRecord{Isolation: txn.IsolationSerializable}
+	}
+	if effTxn.ReadTS.IsZero() && r.node != nil && r.node.clock != nil {
+		effTxn.ReadTS = r.node.clock.Now()
+	}
+
+	var allEntries []txn.KVEntry
+	curStart := start
+	pageBytes := r.remoteScanPageBytes()
+
+	for {
+		var (
+			localEntries []txn.KVEntry
+			ranLocal     bool
+			resp         internalTxnScanSpanResp
+		)
+		err := r.callShard(
+			ctx,
+			shardID,
+			nil,
+			"scan-span",
+			func(host *virtuallog.PartitionHost) error {
+				var lerr error
+				localEntries, lerr = r.node.replicatedTxn.ExecuteScanSpan(ctx, host, r, effTxn, curStart, end)
+				if lerr == nil {
+					ranLocal = true
+				}
+				return lerr
+			},
+			func(curShardID string) any {
+				return internalTxnScanSpanReq{
+					ShardID:  curShardID,
+					Txn:      effTxn,
+					Start:    curStart,
+					End:      end,
+					MaxBytes: pageBytes,
+				}
+			},
+			&resp,
+			func() *txn.EncodedTxnError { return resp.TxnErr },
+		)
+		if err != nil {
+			return nil, err
+		}
+		if ranLocal {
+			if len(allEntries) == 0 {
+				return localEntries, nil
 			}
-			return lerr
-		},
-		func(curShardID string) any {
-			return internalTxnScanSpanReq{ShardID: curShardID, Txn: txnRec, Start: start, End: end}
-		},
-		&resp,
-		func() *txn.EncodedTxnError { return resp.TxnErr },
-	)
-	if err != nil {
-		return nil, err
+			return append(allEntries, localEntries...), nil
+		}
+		allEntries = append(allEntries, resp.Entries...)
+		if !resp.More || len(resp.NextStart) == 0 {
+			return allEntries, nil
+		}
+		if len(curStart) > 0 && bytes.Compare(resp.NextStart, curStart) <= 0 {
+			return nil, fmt.Errorf("txn rpc scan-span: non-monotonic pagination cursor %x <= %x", resp.NextStart, curStart)
+		}
+		curStart = resp.NextStart
 	}
-	if ranLocal {
-		return localEntries, nil
-	}
-	return resp.Entries, nil
 }
 
 func (r *clusterShardRPC) RefreshReadSpans(ctx context.Context, shardID string, txnID txn.TxnID, readTS, commitTS hlc.Timestamp, keys [][]byte, spans []txn.KeySpan) error {
