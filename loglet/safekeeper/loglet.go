@@ -833,6 +833,7 @@ type Loglet struct {
 	peerRouteMu           dst.Mutex
 	committedRoutes       map[uint64]string
 	committedRouteIndex   map[uint64]uint64
+	unscopedUpdaterState  []unscopedUpdaterRoutes
 	appliedRoutesByNode   map[uint64]map[uint64]string
 	pendingSeedRoutes     map[uint64]map[uint64]string
 	scopedUpdaters        map[uint64]PeerUpdater

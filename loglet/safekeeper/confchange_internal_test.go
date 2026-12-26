@@ -1560,13 +1560,10 @@ func TestSafekeeper_ConfChange_DistinctUnscopedEngineUpdatersConvergeOnStaleRest
 	}
 	defer func() { _ = sk.Close() }()
 
-	// Confirm peerUpdaterForNode classifies tr2 as distinct unscoped (isScoped=false, isShared=false).
+	// Confirm peerUpdaterForNode classifies tr2 as unscoped (isScoped=false).
 	pu2, isScoped2 := sk.peerUpdaterForNode(2, tr2)
 	if pu2 != tr2 || isScoped2 {
 		t.Fatalf("peerUpdaterForNode(2) = (%T, scoped=%v), want (*unscopedEngineTransport, false)", pu2, isScoped2)
-	}
-	if sk.peerUpdaterIsShared(2, pu2, isScoped2) {
-		t.Fatalf("expected distinct per-engine unscoped updater tr2 to report peerUpdaterIsShared=false")
 	}
 
 	// Lagging Node 2's distinct unscoped updater tr2 MUST have converged to
@@ -1612,8 +1609,9 @@ func TestSafekeeper_ConfChange_DistinctUnscopedEngineUpdatersConvergeOnStaleRest
 		t.Fatalf("distinct unscoped tr2 did not converge peer 7 after retry reconciliation: got (%q, %v), want (%q, true)", got, ok, addr7)
 	}
 
-	// 3. Contrast: when two engines share the EXACT same unscoped transport
-	//    pointer, peerUpdaterIsShared MUST return true so stale apply skips it.
+	// 3. Contrast: when two replicas share the EXACT same unscoped updater
+	//    pointer and replica 1 already applied Remove@12, replica 2's stale
+	//    Add@11 skips redundant RemovePeer/AddPeer calls.
 	sharedTr := &unscopedEngineTransport{MemoryTransport: NewMemoryTransport(906), mockPeerUpdater: newMockPeerUpdater()}
 	lShared := &Loglet{
 		nodeIDs:             []uint64{1, 2},
@@ -1622,20 +1620,117 @@ func TestSafekeeper_ConfChange_DistinctUnscopedEngineUpdatersConvergeOnStaleRest
 		committedRouteIndex: make(map[uint64]uint64),
 		appliedRoutesByNode: make(map[uint64]map[uint64]string),
 	}
-	if !lShared.peerUpdaterIsShared(2, sharedTr, false) {
-		t.Fatalf("expected identical transport across engines to report peerUpdaterIsShared=true")
-	}
 	lShared.commitPeerRouteRemoveAt(1, 9, 12, sharedTr, false)
 	sharedTr.mockPeerUpdater.mu.Lock()
 	remsBefore := sharedTr.remAttempts
+	addsBefore := sharedTr.addAttempts
 	sharedTr.mockPeerUpdater.mu.Unlock()
 	lShared.commitPeerRouteAddAt(2, 9, "127.0.0.1:66109", 11, sharedTr, false)
 	sharedTr.mockPeerUpdater.mu.Lock()
 	remsAfter := sharedTr.remAttempts
+	addsAfter := sharedTr.addAttempts
 	sharedTr.mockPeerUpdater.mu.Unlock()
-	if remsAfter != remsBefore {
-		t.Fatalf("genuinely shared engine updater invoked RemovePeer redundantly on stale apply: %d -> %d", remsBefore, remsAfter)
+	if remsAfter != remsBefore || addsAfter != addsBefore {
+		t.Fatalf("already-converged shared updater made redundant calls on stale apply: adds %d->%d rems %d->%d",
+			addsBefore, addsAfter, remsBefore, remsAfter)
 	}
+
+	// 4. Partial-sharing topology: replica 1 uses unscoped transport trB while
+	//    lagging replicas 2 and 3 share unscoped transport trA. Authoritative
+	//    state installed on trB MUST converge trA on replica 2's startup/apply,
+	//    and replica 3 (sharing trA) MUST skip redundant calls once trA converged.
+	t.Run("partial_shared_subset_unscoped_updater_converges_once", func(t *testing.T) {
+		trB := &unscopedEngineTransport{MemoryTransport: NewMemoryTransport(907), mockPeerUpdater: newMockPeerUpdater()}
+		trA := &unscopedEngineTransport{MemoryTransport: NewMemoryTransport(908), mockPeerUpdater: newMockPeerUpdater()}
+		_ = trA.AddPeer(5, addr5)
+
+		lPart := &Loglet{
+			nodeIDs:             []uint64{1, 2, 3},
+			engines:             map[uint64]*Engine{1: {transport: trB}, 2: {transport: trA}, 3: {transport: trA}},
+			committedRoutes:     make(map[uint64]string),
+			committedRouteIndex: make(map[uint64]uint64),
+			appliedRoutesByNode: make(map[uint64]map[uint64]string),
+		}
+
+		// Replica 1 recovers newer state at index 20 on trB (peer 4 -> addrB, peer 6 -> addr6).
+		lPart.syncRecoveredPeerRoutes(
+			1,
+			20,
+			&raftpb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 6}},
+			newerAddrs,
+			trB,
+			false,
+		)
+		// Also establish a removal tombstone for peer 5 at index 20 on trB.
+		lPart.commitPeerRouteRemoveAt(1, 5, 20, trB, false)
+
+		// Lagging Replica 2 starts on trA with stale index 10 (peer 4 -> addrA,
+		// peer 5 -> addr5, peer 6 absent): trA has NOT received index 20 yet, so
+		// it MUST converge to peer 4 -> addrB, peer 5 removed, peer 6 -> addr6!
+		lPart.syncRecoveredPeerRoutes(
+			2,
+			10,
+			&raftpb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}},
+			staleAddrs,
+			trA,
+			false,
+		)
+		if got, ok := trA.get(4); !ok || got != addrB {
+			t.Fatalf("partial-shared trA peer 4 after replica 2 recovery = (%q, %v), want (%q, true)", got, ok, addrB)
+		}
+		if got, ok := trA.get(5); ok {
+			t.Fatalf("partial-shared trA peer 5 was not removed on replica 2 recovery: got %q", got)
+		}
+		if got, ok := trA.get(6); !ok || got != addr6 {
+			t.Fatalf("partial-shared trA peer 6 missing after replica 2 recovery: got (%q, %v), want (%q, true)", got, ok, addr6)
+		}
+
+		// Lagging Replica 3 also shares trA and starts with stale index 10:
+		// trA already converged at index 20 for peers 4, 5, 6, so stale apply for
+		// peers 4 & 5 must NOT invoke redundant AddPeer/RemovePeer on trA.
+		trA.mockPeerUpdater.mu.Lock()
+		trARemsBefore := trA.remAttempts
+		trAMapBefore := maps.Clone(trA.peers)
+		trA.mockPeerUpdater.mu.Unlock()
+
+		lPart.syncRecoveredPeerRoutes(
+			3,
+			10,
+			&raftpb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}},
+			staleAddrs,
+			trA,
+			false,
+		)
+		trA.mockPeerUpdater.mu.Lock()
+		trARemsAfter := trA.remAttempts
+		trA.mockPeerUpdater.mu.Unlock()
+		if trARemsAfter != trARemsBefore {
+			t.Fatalf("partial-shared trA redundantly called RemovePeer on replica 3 startup: %d -> %d", trARemsBefore, trARemsAfter)
+		}
+		if got, ok := trA.get(4); !ok || got != trAMapBefore[4] {
+			t.Fatalf("partial-shared trA peer 4 changed on replica 3 startup: got (%q, %v), want %q", got, ok, trAMapBefore[4])
+		}
+
+		// Live stale apply across partial-shared topology:
+		// Replica 1 commits Remove(6)@25 on trB; Replica 2 applies stale Add(6)@21
+		// on trA -> trA removes peer 6 once; Replica 3 applies stale Add(6)@21 on
+		// trA -> skips redundant RemovePeer(6).
+		lPart.commitPeerRouteRemoveAt(1, 6, 25, trB, false)
+		lPart.commitPeerRouteAddAt(2, 6, addr6, 21, trA, false)
+		if got, ok := trA.get(6); ok {
+			t.Fatalf("partial-shared trA did not remove peer 6 on replica 2 stale apply: got %q", got)
+		}
+		trA.mockPeerUpdater.mu.Lock()
+		remsAfterR2 := trA.remAttempts
+		trA.mockPeerUpdater.mu.Unlock()
+		lPart.commitPeerRouteAddAt(3, 6, addr6, 21, trA, false)
+		trA.mockPeerUpdater.mu.Lock()
+		remsAfterR3 := trA.remAttempts
+		trA.mockPeerUpdater.mu.Unlock()
+		if remsAfterR3 != remsAfterR2 {
+			t.Fatalf("partial-shared trA redundantly called RemovePeer(6) on replica 3 stale apply: %d -> %d", remsAfterR2, remsAfterR3)
+		}
+	})
 
 	if _, err := sk.WaitLeader(ctx); err != nil {
 		t.Fatalf("WaitLeader: %v", err)
