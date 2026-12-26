@@ -535,12 +535,14 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 	// Phase C: Mount any newly appearing active ranges where this node is a replica.
 	// If persisted LocalRangeMeta shows this node is behind desc.RangeEpoch
 	// (e.g., restarted after a merge or split published to _meta before this
-	// replica replayed the barrier), mount using the persisted (Bounds, Epoch)
-	// so OpenPartitionHost / SyncOnce replays the barrier in order and drains
-	// any retired merge source before adopting desc.RangeEpoch.
-	// Mount multiple missing ranges concurrently so multi-node restarts with >1
-	// range never stall waiting on mismatched mount ordering across peers.
-	var toMount []rangedir.RangeDescriptor
+	// replica replayed the barrier), or if LocalRangeMeta is absent for the
+	// genesis range (RangeID == 1) at RangeEpoch > 1, mount using the persisted
+	// (or genesis) (Bounds, Epoch) FIRST so OpenPartitionHost / SyncOnce replays
+	// barriers in exact epoch order before sibling split children mount.
+	// If LocalRangeMeta is absent for a non-genesis range at RangeEpoch > 1
+	// (even after parent mounts finish), hydrate from a live peer snapshot cut
+	// rather than silently mounting empty bounds that missed pre-split keys.
+	var olderMetaMounts, freshMounts []rangedir.RangeDescriptor
 	for _, desc := range active {
 		if _, isRep := localActive[desc.RangeID]; !isRep {
 			continue
@@ -548,17 +550,56 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 		if n.rangeMgr.Host(desc.RangeID) != nil {
 			continue
 		}
-		toMount = append(toMount, desc)
+		meta, found, rerr := virtuallog.ReadLocalRangeMeta(n.rangeMgr.DB(), desc.PartitionID())
+		if rerr == nil && ((found && !meta.Retired && meta.RangeEpoch > 0 && meta.RangeEpoch < desc.RangeEpoch) ||
+			(!found && desc.RangeID == 1 && desc.RangeEpoch > 1)) {
+			olderMetaMounts = append(olderMetaMounts, desc)
+		} else {
+			freshMounts = append(freshMounts, desc)
+		}
+	}
+	isWALPrunedErr := func(err error) bool {
+		if err == nil {
+			return false
+		}
+		return errors.Is(err, virtuallog.ErrWALPruned) || strings.Contains(err.Error(), "log entries compacted")
 	}
 	mountOne := func(desc rangedir.RangeDescriptor) error {
+		if n.rangeMgr.Host(desc.RangeID) != nil {
+			return nil
+		}
 		mountDesc := desc.Clone()
 		restoredOlderMeta := false
-		if meta, found, rerr := virtuallog.ReadLocalRangeMeta(n.rangeMgr.DB(), desc.PartitionID()); rerr == nil &&
-			found && !meta.Retired && meta.RangeEpoch > 0 && meta.RangeEpoch < desc.RangeEpoch {
+		meta, found, rerr := virtuallog.ReadLocalRangeMeta(n.rangeMgr.DB(), desc.PartitionID())
+		switch {
+		case rerr == nil && found && !meta.Retired && meta.RangeEpoch > 0 && meta.RangeEpoch < desc.RangeEpoch:
 			mountDesc.StartKey = append([]byte(nil), meta.Bounds.StartKey...)
 			mountDesc.EndKey = append([]byte(nil), meta.Bounds.EndKey...)
 			mountDesc.RangeEpoch = meta.RangeEpoch
 			restoredOlderMeta = true
+		case rerr == nil && !found && desc.RangeID == 1 && desc.RangeEpoch > 1:
+			// Initial root range started at full keyspace ["", "") epoch 1; replay
+			// its genesis Raft log in order so pre-split keys and SplitBarriers
+			// populate SharedDB and LocalRangeMeta for split children.
+			mountDesc.StartKey = nil
+			mountDesc.EndKey = nil
+			mountDesc.RangeEpoch = 1
+			restoredOlderMeta = true
+		case rerr == nil && !found && desc.RangeEpoch > 1:
+			// If a mounted parent range still overlaps desc (e.g. parent hasn't
+			// finished applying SplitBarrier yet), defer until parent narrows.
+			for _, m := range n.rangeMgr.MountedDescriptors() {
+				if m.RangeID != desc.RangeID && m.OverlapsSpan(desc.StartKey, desc.EndKey) {
+					return fmt.Errorf("node: deferring mount of range %d while overlapping range %d is still mounted", desc.RangeID, m.RangeID)
+				}
+			}
+			// Non-genesis range at RangeEpoch > 1 with no local metadata (this
+			// node never applied the creating SplitBarrier locally): hydrate
+			// [StartKey, EndKey) + watermark/LocalRangeMeta from a live peer cut.
+			if len(n.peerStreamAddrsForRange(desc)) > 0 {
+				_, recErr := n.recoverMergedRangeFromPeerSnapshot(ctx, desc, fmt.Errorf("missing local range meta for range %d at epoch %d", desc.RangeID, desc.RangeEpoch))
+				return recErr
+			}
 		}
 
 		role := n.rangeMountRole(desc)
@@ -584,6 +625,11 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 					merr = nil
 				}
 			}
+		} else if merr != nil && restoredOlderMeta && isWALPrunedErr(merr) && ctx.Err() == nil {
+			if recoveredHost, recErr := n.recoverMergedRangeFromPeerSnapshot(ctx, desc, merr); recErr == nil && recoveredHost != nil {
+				host = recoveredHost
+				merr = nil
+			}
 		}
 		if merr != nil {
 			return merr
@@ -608,6 +654,11 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 								host = recoveredHost
 								syncErr = nil
 							}
+						}
+					} else if isWALPrunedErr(syncErr) && ctx.Err() == nil {
+						if recoveredHost, recErr := n.recoverMergedRangeFromPeerSnapshot(ctx, desc, syncErr); recErr == nil && recoveredHost != nil {
+							host = recoveredHost
+							syncErr = nil
 						}
 					}
 					if syncErr != nil {
@@ -637,16 +688,23 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 		}
 		return nil
 	}
-	if len(toMount) == 1 {
-		if merr := mountOne(toMount[0]); merr != nil {
+	// Mount older/genesis ranges first so parent SplitBarriers narrow activeSpans
+	// and persist split-child LocalRangeMeta before mounting sibling children.
+	for _, desc := range olderMetaMounts {
+		if merr := mountOne(desc); merr != nil {
 			recordErr(merr)
 		}
-	} else if len(toMount) > 1 {
+	}
+	if len(freshMounts) == 1 {
+		if merr := mountOne(freshMounts[0]); merr != nil {
+			recordErr(merr)
+		}
+	} else if len(freshMounts) > 1 {
 		var (
 			mountWG sync.WaitGroup
 			errMu   sync.Mutex
 		)
-		for _, desc := range toMount {
+		for _, desc := range freshMounts {
 			d := desc
 			mountWG.Add(1)
 			go func() {

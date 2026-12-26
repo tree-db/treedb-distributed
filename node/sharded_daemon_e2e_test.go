@@ -20,6 +20,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/protocol/mongo_gateway/wire"
+	"treedb.dev/replication"
 
 	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/rangedir"
@@ -2016,6 +2017,247 @@ func TestShardedDaemon_FollowerKVForwardLargePayloadBase64(t *testing.T) {
 	if directResp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("direct POST /v1/ranges/kv-submit 4 MiB+1 status=%d body=%s want 413", directResp.StatusCode, string(directRespBody))
 	}
+}
+
+func TestShardedDaemon_OfflineReplicaBeforeFirstSplitRecoversRightKeys(t *testing.T) {
+	runCase := func(t *testing.T, deleteInitialMeta bool, writePostSplit bool) {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+
+		ports := reserveLoopbackAddrs(t, 9)
+		httpAddrs := []string{ports[0], ports[1], ports[2]}
+		raftAddrs := []string{ports[3], ports[4], ports[5]}
+		streamAddrs := []string{ports[6], ports[7], ports[8]}
+
+		peers := map[uint64]string{
+			1: raftAddrs[0],
+			2: raftAddrs[1],
+			3: raftAddrs[2],
+		}
+		peerStreamAddrs := map[uint64]string{
+			1: streamAddrs[0],
+			2: streamAddrs[1],
+			3: streamAddrs[2],
+		}
+		peerHTTPAddrs := map[uint64]string{
+			1: "http://" + httpAddrs[0],
+			2: "http://" + httpAddrs[1],
+			3: "http://" + httpAddrs[2],
+		}
+
+		rootDir := t.TempDir()
+		dataDirs := []string{
+			filepath.Join(rootDir, "n1"),
+			filepath.Join(rootDir, "n2"),
+			filepath.Join(rootDir, "n3"),
+		}
+		mkCfg := func(i int) NodeConfig {
+			return NodeConfig{
+				Mode:            ModeSelfHosted,
+				NodeID:          uint64(i + 1),
+				DataDir:         dataDirs[i],
+				MultiRange:      true,
+				HTTPAddr:        httpAddrs[i],
+				RaftAddr:        raftAddrs[i],
+				P2PStreamAddr:   streamAddrs[i],
+				Peers:           peers,
+				PeerStreamAddrs: peerStreamAddrs,
+				PeerHTTPAddrs:   peerHTTPAddrs,
+				TickInterval:    10 * time.Millisecond,
+				ElectionTick:    8,
+				HeartbeatTick:   1,
+				PollInterval:    15 * time.Millisecond,
+				DisableWALSync:  true,
+			}
+		}
+
+		nodes := make([]*Node, 3)
+		for i := 0; i < 3; i++ {
+			n, err := NewNode(ctx, mkCfg(i))
+			if err != nil {
+				for j := 0; j < i; j++ {
+					_ = nodes[j].Close(context.Background())
+				}
+				t.Fatalf("NewNode(%d): %v", i+1, err)
+			}
+			nodes[i] = n
+		}
+		defer func() {
+			for _, n := range nodes {
+				if n != nil {
+					_ = n.Close(context.Background())
+				}
+			}
+		}()
+
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			ok := true
+			for _, n := range nodes {
+				if st, err := n.Status(); err != nil || st.RangeCount != 1 {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		// Verify initial mount durably persisted LocalRangeMeta at epoch 1.
+		for i, n := range nodes {
+			meta, found, err := virtuallog.ReadLocalRangeMeta(n.RangeManager().DB(), rangedir.RangeID(1).PartitionID())
+			if err != nil || !found || meta.RangeEpoch != 1 {
+				t.Fatalf("node %d initial LocalRangeMeta: found=%v epoch=%d err=%v (want found=true epoch=1)",
+					i+1, found, meta.RangeEpoch, err)
+			}
+		}
+
+		var leaderNode *Node
+		offlineIdx := -1
+		for i, n := range nodes {
+			if n.MetaRaftStore().IsLeader() {
+				leaderNode = n
+			} else if offlineIdx < 0 {
+				offlineIdx = i
+			}
+		}
+		if leaderNode == nil || offlineIdx < 0 {
+			t.Fatalf("failed to pick MetaRaft leader and offline follower")
+		}
+
+		if deleteInitialMeta {
+			// Simulate a legacy/crash DB where LocalRangeMeta was absent before the first split.
+			metaKey := []byte(replication.SystemRangePrefix + rangedir.RangeID(1).PartitionID() + "/\x00meta")
+			if err := nodes[offlineIdx].RangeManager().DB().Delete(metaKey); err != nil {
+				t.Fatalf("delete initial LocalRangeMeta: %v", err)
+			}
+			if _, found, err := virtuallog.ReadLocalRangeMeta(nodes[offlineIdx].RangeManager().DB(), rangedir.RangeID(1).PartitionID()); err != nil || found {
+				t.Fatalf("expected LocalRangeMeta absent after Delete, got found=%v err=%v", found, err)
+			}
+		}
+
+		// Stop offline replica BEFORE the very first split!
+		if err := nodes[offlineIdx].Close(ctx); err != nil {
+			t.Fatalf("close offline node %d: %v", offlineIdx+1, err)
+		}
+		nodes[offlineIdx] = nil
+
+		httpClient := &http.Client{Timeout: 10 * time.Second}
+		putKV := func(baseURL, key, val string) {
+			t.Helper()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPut, baseURL+"/kv/"+key, strings.NewReader(val))
+			if err != nil {
+				t.Fatalf("build PUT %s: %v", key, err)
+			}
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				t.Fatalf("PUT %s: %v", key, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("PUT %s status=%d body=%s", key, resp.StatusCode, string(body))
+			}
+		}
+
+		// Commit pre-split keys spanning BOTH halves of the future split on the 2/3 quorum.
+		wantKeys := map[string]string{
+			"a-pre-split": "val-a-pre",
+			"z-pre-split": "val-z-pre",
+		}
+		putKV(leaderNode.HTTPURL(), "a-pre-split", "val-a-pre")
+		putKV(leaderNode.HTTPURL(), "z-pre-split", "val-z-pre")
+
+		// Split range 1 at "kv/m" -> range 1 ["", "kv/m")@epoch2 + range 2 ["kv/m", "")@epoch2.
+		splitResp, err := httpClient.Post(leaderNode.HTTPURL()+"/v1/ranges/split", "application/json", strings.NewReader(`{"range_id":1,"split_key":"kv/m"}`))
+		if err != nil {
+			t.Fatalf("POST /v1/ranges/split: %v", err)
+		}
+		splitRaw, _ := io.ReadAll(splitResp.Body)
+		_ = splitResp.Body.Close()
+		if splitResp.StatusCode != http.StatusOK {
+			t.Fatalf("split status=%d body=%s", splitResp.StatusCode, string(splitRaw))
+		}
+
+		// Wait for both live nodes to converge to RangeCount == 2.
+		liveDeadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(liveDeadline) {
+			ok := true
+			for i, n := range nodes {
+				if i == offlineIdx || n == nil {
+					continue
+				}
+				if n.RangeManager().RangeCount() != 2 {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		if writePostSplit {
+			wantKeys["z-post-split"] = "val-z-post"
+			putKV(leaderNode.HTTPURL(), "z-post-split", "val-z-post")
+		}
+
+		// Restart the offline node from disk: it MUST replay epoch-1 writes + SplitBarrier
+		// (preserving z-pre-split in SharedDB) and mount both range-1 & range-2 at epoch 2!
+		restarted, err := NewNode(ctx, mkCfg(offlineIdx))
+		if err != nil {
+			t.Fatalf("restart offline node %d: %v", offlineIdx+1, err)
+		}
+		nodes[offlineIdx] = restarted
+
+		convergeDeadline := time.Now().Add(25 * time.Second)
+		for time.Now().Before(convergeDeadline) {
+			h1 := restarted.RangeManager().Host(1)
+			h2 := restarted.RangeManager().Host(2)
+			if h1 != nil && h2 != nil && h1.RangeEpoch() == 2 && h2.RangeEpoch() == 2 && restarted.RangeManager().RangeCount() == 2 {
+				b1, ok1 := h1.RangeBounds()
+				b2, ok2 := h2.RangeBounds()
+				if ok1 && ok2 && string(b1.EndKey) == "kv/m" && string(b2.StartKey) == "kv/m" {
+					break
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		h1 := restarted.RangeManager().Host(1)
+		h2 := restarted.RangeManager().Host(2)
+		if h1 == nil || h2 == nil || h1.RangeEpoch() != 2 || h2.RangeEpoch() != 2 || restarted.RangeManager().RangeCount() != 2 {
+			t.Fatalf("restarted node did not converge to split ranges at epoch 2: h1=%v h2=%v rangeCount=%d",
+				h1 != nil, h2 != nil, restarted.RangeManager().RangeCount())
+		}
+
+		// Verify EVERY pre-split (and post-split) key exists directly in restarted's
+		// SharedDB and is served cleanly via linearizable GET!
+		for k, want := range wantKeys {
+			rawVal, gerr := restarted.RangeManager().DB().Get(makeKVDBKey(k))
+			if gerr != nil || string(rawVal) != want {
+				t.Fatalf("restarted SharedDB.Get(%q): got=%q err=%v want=%q", k, string(rawVal), gerr, want)
+			}
+			getResp, herr := httpClient.Get(restarted.HTTPURL() + "/kv/" + k + "?consistency=linearizable")
+			if herr != nil {
+				t.Fatalf("restarted GET %s: %v", k, herr)
+			}
+			got, _ := io.ReadAll(getResp.Body)
+			_ = getResp.Body.Close()
+			if getResp.StatusCode != http.StatusOK || string(got) != want {
+				t.Fatalf("restarted GET %s: status=%d got=%q want=%q", k, getResp.StatusCode, string(got), want)
+			}
+		}
+	}
+
+	t.Run("persisted_initial_meta_zero_post_split_writes", func(t *testing.T) {
+		runCase(t, false, false)
+	})
+	t.Run("missing_local_meta_with_post_split_writes", func(t *testing.T) {
+		runCase(t, true, true)
+	})
 }
 
 // --- Minimal pgwire & mongo wire helpers for sharded daemon E2E tests ---

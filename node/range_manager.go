@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -789,6 +790,30 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 		return nil, fmt.Errorf("range manager: open partition host %s: %w", partID, err)
 	}
 	hostPtr.Store(host)
+
+	// Persist initial LocalRangeMeta if none exists yet on SharedDB so that a
+	// replica shutting down before its first SplitBarrier/MergeBarrier still
+	// durably records its initial (Bounds, RangeEpoch) for restart recovery.
+	if rm.db != nil {
+		if _, found, rerr := virtuallog.ReadLocalRangeMeta(rm.db, partID); rerr == nil && !found {
+			curBounds, hasBounds := host.RangeBounds()
+			if !hasBounds {
+				curBounds = bounds.Clone()
+			}
+			curEpoch := host.RangeEpoch()
+			if curEpoch == 0 {
+				curEpoch = desc.RangeEpoch
+			}
+			initMeta := virtuallog.LocalRangeMeta{
+				PartitionID: partID,
+				Bounds:      curBounds.Clone(),
+				RangeEpoch:  curEpoch,
+			}
+			if rawMeta, jerr := json.Marshal(initMeta); jerr == nil {
+				_ = rm.db.Set([]byte(replication.SystemRangePrefix+partID+"/\x00meta"), rawMeta)
+			}
+		}
+	}
 
 	mr := &managedRange{
 		rangeID:      desc.RangeID,
