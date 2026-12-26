@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1497,6 +1498,7 @@ type blockingMetadataStore struct {
 func (b *blockingMetadataStore) CompareAndSwap(ctx context.Context, expected string, next *controlplane.ClusterState) (string, error) {
 	b.mu.Lock()
 	shouldBlock := b.blockOnCAS
+	rel := b.releaseCAS
 	if shouldBlock && !b.enterSignaled {
 		b.enterSignaled = true
 		close(b.enteredCAS)
@@ -1504,7 +1506,7 @@ func (b *blockingMetadataStore) CompareAndSwap(ctx context.Context, expected str
 	b.mu.Unlock()
 	if shouldBlock {
 		select {
-		case <-b.releaseCAS:
+		case <-rel:
 		case <-ctx.Done():
 			return "", ctx.Err()
 		}
@@ -1586,6 +1588,58 @@ func TestPGWire_AsyncConflictPolicyFencedAgainstConcurrentUniqueIndex(t *testing
 	if !errors.Is(err, gateway.ErrConflictPolicyGuardrail) {
 		t.Fatalf("expected ErrConflictPolicyGuardrail, got %v", err)
 	}
+
+	// Cross-connector fence: a SECOND independent DistributedSQLConnector over the
+	// same TxnCoordinator must share the exact same per-table fence.
+	conn2, err := gateway.NewDistributedSQLConnector(coord)
+	if err != nil {
+		t.Fatalf("NewDistributedSQLConnector(2): %v", err)
+	}
+	conn2.SetMetadataStore(store)
+	db2 := stdsql.OpenDB(conn2)
+	defer func() { _ = db2.Close() }()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE race_tbl2 (id TEXT PRIMARY KEY, email TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE race_tbl2: %v", err)
+	}
+	store.mu.Lock()
+	store.enteredCAS = make(chan struct{})
+	store.releaseCAS = make(chan struct{})
+	store.enterSignaled = false
+	store.blockOnCAS = true
+	store.mu.Unlock()
+
+	policy2ErrCh := make(chan error, 1)
+	go func() {
+		_, err := db.ExecContext(ctx, `ALTER TABLE race_tbl2 SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`)
+		policy2ErrCh <- err
+	}()
+	select {
+	case <-store.enteredCAS:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cross-connector policy write to enter CompareAndSwap")
+	}
+
+	idx2ErrCh := make(chan error, 1)
+	go func() {
+		_, err := db2.ExecContext(ctx, `CREATE UNIQUE INDEX idx_race2_email ON race_tbl2 (email)`)
+		idx2ErrCh <- err
+	}()
+	select {
+	case err := <-idx2ErrCh:
+		t.Fatalf("cross-connector CREATE UNIQUE INDEX unexpectedly bypassed shared per-table fence (err=%v)", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	store.mu.Lock()
+	store.blockOnCAS = false
+	store.mu.Unlock()
+	close(store.releaseCAS)
+	if err := <-policy2ErrCh; err != nil {
+		t.Fatalf("cross-connector policy write failed: %v", err)
+	}
+	if err := <-idx2ErrCh; err != nil {
+		t.Fatalf("cross-connector CREATE UNIQUE INDEX failed after release: %v", err)
+	}
 }
 
 func TestPGWire_AsyncConflictPolicyCanonicalTableIdentity(t *testing.T) {
@@ -1653,6 +1707,79 @@ func TestPGWire_AsyncConflictPolicyCanonicalTableIdentity(t *testing.T) {
 		if err != nil || p2.Version != 2 || p2.Policy != asyncmm.ConflictPolicyLWWField || p2.Target != "dist_canon" {
 			t.Fatalf("p2 = (%+v, %v)", p2, err)
 		}
+
+		// Quoted table with leading/trailing whitespace (" t ") must NOT trim onto table "t".
+		if _, err := db.ExecContext(ctx, `CREATE TABLE t (id TEXT PRIMARY KEY, email TEXT UNIQUE)`); err != nil {
+			t.Fatalf("CREATE TABLE t: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE TABLE " t " (id TEXT PRIMARY KEY, val TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE \" t \": %v", err)
+		}
+		_, wsErr := db.ExecContext(ctx, `ALTER TABLE " t " SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`)
+		assertDriverSQLState(t, wsErr, pgwire.SQLStateInvalidParameter, "quoted whitespace table rejected instead of overwriting t")
+		if _, err := gateway.GetAsyncConflictPolicy(ctx, store, "t"); !errors.Is(err, controlplane.ErrNotFound) {
+			t.Fatalf("GetAsyncConflictPolicy(t) after failed \" t \" policy = %v, want ErrNotFound", err)
+		}
+		if _, err := gateway.GetAsyncConflictPolicy(ctx, store, " t "); !errors.Is(err, controlplane.ErrNotFound) {
+			t.Fatalf("GetAsyncConflictPolicy(\" t \") = %v, want ErrNotFound", err)
+		}
+
+		// ApplyAsyncConflictPolicyDDL and SQL connector share canonical target for public.alias_tbl <-> alias_tbl.
+		if _, err := db.ExecContext(ctx, `CREATE TABLE alias_tbl (id TEXT PRIMARY KEY, val TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE alias_tbl: %v", err)
+		}
+		if _, err := gateway.ApplyAsyncConflictPolicyDDL(ctx, store, &gateway.TableSchemaConstraints{TableName: "alias_tbl"},
+			`ALTER TABLE public.alias_tbl SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`); err != nil {
+			t.Fatalf("ApplyAsyncConflictPolicyDDL(public.alias_tbl): %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `ALTER TABLE alias_tbl SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_FIELD)`); err != nil {
+			t.Fatalf("SQL ALTER TABLE alias_tbl: %v", err)
+		}
+		for _, lookup := range []string{"alias_tbl", "public.alias_tbl"} {
+			got, gerr := gateway.GetAsyncConflictPolicy(ctx, store, lookup)
+			if gerr != nil || got.Version != 2 || got.Policy != asyncmm.ConflictPolicyLWWField || got.Target != "alias_tbl" {
+				t.Fatalf("GetAsyncConflictPolicy(%q) = (%+v, %v), want v2 LWW_FIELD alias_tbl", lookup, got, gerr)
+			}
+		}
+
+		// Legacy-only `asyncmm:public.legacy_tbl` record is readable via either spelling,
+		// and once updated via canonical SQL write, BOTH spellings read the canonical update.
+		st, tok, err := store.Load(ctx)
+		if err != nil {
+			t.Fatalf("store.Load: %v", err)
+		}
+		next := st.Clone()
+		if next.PlacementPolicies == nil {
+			next.PlacementPolicies = make(map[string]*controlplane.PlacementPolicy)
+		}
+		next.PlacementPolicies["asyncmm:public.legacy_tbl"] = &controlplane.PlacementPolicy{
+			Target:          "asyncmm:public.legacy_tbl",
+			Mode:            controlplane.PlacementModeGlobal,
+			SurvivalGoal:    controlplane.SurvivalGoalZone,
+			ReadConsistency: "async_active_active:lww_row",
+			Version:         1,
+		}
+		if _, err := store.CompareAndSwap(ctx, tok, next); err != nil {
+			t.Fatalf("seed legacy public.legacy_tbl policy: %v", err)
+		}
+		for _, lookup := range []string{"legacy_tbl", "public.legacy_tbl"} {
+			got, gerr := gateway.GetAsyncConflictPolicy(ctx, store, lookup)
+			if gerr != nil || got.Policy != asyncmm.ConflictPolicyLWWRow {
+				t.Fatalf("legacy GetAsyncConflictPolicy(%q) = (%+v, %v)", lookup, got, gerr)
+			}
+		}
+		if _, err := db.ExecContext(ctx, `CREATE TABLE legacy_tbl (id TEXT PRIMARY KEY, val TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE legacy_tbl: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `ALTER TABLE public.legacy_tbl SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_FIELD)`); err != nil {
+			t.Fatalf("SQL update legacy_tbl: %v", err)
+		}
+		for _, lookup := range []string{"legacy_tbl", "public.legacy_tbl"} {
+			got, gerr := gateway.GetAsyncConflictPolicy(ctx, store, lookup)
+			if gerr != nil || got.Policy != asyncmm.ConflictPolicyLWWField || got.Target != "legacy_tbl" {
+				t.Fatalf("post-update GetAsyncConflictPolicy(%q) = (%+v, %v), want LWW_FIELD legacy_tbl", lookup, got, gerr)
+			}
+		}
 	})
 }
 
@@ -1709,9 +1836,13 @@ func TestPGWire_RangeSQLConnector_ReadsDurableSchemaFromOwningRangeDB(t *testing
 	if _, err := r2SQL.ExecContext(ctx, `CREATE TABLE z_orders (id INT PRIMARY KEY, code TEXT UNIQUE)`); err != nil {
 		t.Fatalf("r2 CREATE TABLE z_orders: %v", err)
 	}
+	if _, err := r2SQL.ExecContext(ctx, `CREATE TABLE z_clean (id INT PRIMARY KEY, payload TEXT)`); err != nil {
+		t.Fatalf("r2 CREATE TABLE z_clean: %v", err)
+	}
 	_ = r2SQL.Close()
 	_ = r2Mgr.Close()
 
+	var r2Applied atomic.Int64
 	r2Bounds := replication.RangeBounds{StartKey: rightDesc.StartKey, EndKey: rightDesc.EndKey}
 	r2Loglet := newGWMemLoglet(rightDesc.PartitionID(), 1)
 	r2Host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
@@ -1722,7 +1853,8 @@ func TestPGWire_RangeSQLConnector_ReadsDurableSchemaFromOwningRangeDB(t *testing
 		RangeEpoch:  rightDesc.RangeEpoch,
 		Loglet:      r2Loglet,
 		ApplyFunc: func(_ treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
-			return []byte("ok"), nil
+			r2Applied.Add(1)
+			return []byte(`{}`), nil
 		},
 	})
 	if err != nil {
@@ -1760,11 +1892,41 @@ func TestPGWire_RangeSQLConnector_ReadsDurableSchemaFromOwningRangeDB(t *testing
 	defer func() { _ = c.Close() }()
 
 	// `z_orders` exists ONLY on Range 2's dedicated DB (not Range 1 / provider.CollectionManager).
-	// Non-FORCE async policy MUST inspect Range 2's DB, detect `code TEXT UNIQUE`, and fail with 22023!
-	assertPGWireSQLState(t, c.SimpleQuery(`ALTER TABLE z_orders SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`),
-		pgwire.SQLStateInvalidParameter, "non-default range DB guardrail reject without FORCE")
+	// Non-FORCE async policy MUST inspect Range 2's DB, detect `code TEXT UNIQUE`, and cite the
+	// secondary UNIQUE constraint (NOT unknown schema) for both `z_orders` and `public.z_orders`.
+	for _, ddl := range []string{
+		`ALTER TABLE z_orders SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`,
+		`ALTER TABLE public.z_orders SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`,
+	} {
+		res := c.SimpleQuery(ddl)
+		assertPGWireSQLState(t, res, pgwire.SQLStateInvalidParameter, "non-default range DB guardrail reject without FORCE: "+ddl)
+		if res.err == nil || !strings.Contains(res.err.Error(), "secondary UNIQUE") || strings.Contains(res.err.Error(), "unknown") {
+			t.Fatalf("expected guardrail message citing secondary UNIQUE (not unknown schema) for %q, got %v", ddl, res.err)
+		}
+	}
 	if res := c.SimpleQuery(`ALTER TABLE z_orders SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW) FORCE`); res.err != nil {
 		t.Fatalf("non-default range DB FORCE override: %v", res.err)
+	}
+
+	// `z_clean` is an unconstrained table that ALSO exists ONLY on Range 2's dedicated DB.
+	// Its non-FORCE policy MUST succeed (proving Range 2's durable catalog was read).
+	if res := c.SimpleQuery(`ALTER TABLE z_clean SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`); res.err != nil {
+		t.Fatalf("unconstrained Range 2 table z_clean non-FORCE policy failed: %v", res.err)
+	}
+	if res := c.SimpleQuery(`ALTER TABLE public.z_clean SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_FIELD)`); res.err != nil {
+		t.Fatalf("unconstrained Range 2 table public.z_clean non-FORCE policy failed: %v", res.err)
+	}
+	if got, err := gateway.GetAsyncConflictPolicy(ctx, store, "z_clean"); err != nil || got.Version != 2 || got.Policy != asyncmm.ConflictPolicyLWWField {
+		t.Fatalf("GetAsyncConflictPolicy(z_clean) = (%+v, %v), want v2 LWW_FIELD", got, err)
+	}
+
+	// Qualified `CREATE UNIQUE INDEX ... ON public.z_clean` MUST route to Range 2 (same owning range as `z_clean`).
+	beforeApplied := r2Applied.Load()
+	if res := c.SimpleQuery(`CREATE UNIQUE INDEX idx_z_clean_payload ON public.z_clean (payload)`); res.err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX ON public.z_clean: %v", res.err)
+	}
+	if r2Applied.Load() <= beforeApplied {
+		t.Fatalf("expected CREATE UNIQUE INDEX ON public.z_clean to route to Range 2 (applied=%d -> %d)", beforeApplied, r2Applied.Load())
 	}
 }
 
@@ -1833,23 +1995,49 @@ func TestPGWire_DistributedSQLConnector_NullWhereCompositePKTypedUniqueAndSchema
 		t.Fatalf("DELETE WHERE id = $1(nil) affected %d rows, want 0", n)
 	}
 
-	// 3. SQL typed equality on unique indexes (INT: 1 == 01, NUMERIC: 1.0 == 01.00, BOOL: true == t; unsupported JSONB -> 0A000).
-	if _, err := db.ExecContext(ctx, `CREATE TABLE typed_u (id TEXT PRIMARY KEY, n INT, amt NUMERIC(10, 2), flag BOOLEAN, doc JSONB)`); err != nil {
+	// 3. SQL typed equality on unique indexes:
+	// INT (1 == 01), unparameterized NUMERIC (1.0 == 01.00), BOOL (true == t),
+	// UUID (hyphenated == unhyphenated == braced == urn:uuid:), CHAR(n) trailing spaces,
+	// REAL / FLOAT(24) single precision (1.0 == 1.00000001) vs DOUBLE PRECISION (distinct),
+	// and fail-closed 0A000 for JSONB and scaled NUMERIC(10, 2).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE typed_u (
+		id TEXT PRIMARY KEY,
+		n INT,
+		amt NUMERIC,
+		amt_scaled NUMERIC(10, 2),
+		flag BOOLEAN,
+		uid UUID,
+		code CHAR(5),
+		vcode VARCHAR(10),
+		r REAL,
+		f24 FLOAT(24),
+		f64 DOUBLE PRECISION,
+		doc JSONB
+	)`); err != nil {
 		t.Fatalf("CREATE TABLE typed_u: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_typed_n ON typed_u (n)`); err != nil {
-		t.Fatalf("CREATE UNIQUE INDEX idx_typed_n: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_typed_amt ON typed_u (amt)`); err != nil {
-		t.Fatalf("CREATE UNIQUE INDEX idx_typed_amt: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_typed_flag ON typed_u (flag)`); err != nil {
-		t.Fatalf("CREATE UNIQUE INDEX idx_typed_flag: %v", err)
+	for _, ddl := range []string{
+		`CREATE UNIQUE INDEX idx_typed_n ON typed_u (n)`,
+		`CREATE UNIQUE INDEX idx_typed_amt ON typed_u (amt)`,
+		`CREATE UNIQUE INDEX idx_typed_flag ON typed_u (flag)`,
+		`CREATE UNIQUE INDEX idx_typed_uid ON typed_u (uid)`,
+		`CREATE UNIQUE INDEX idx_typed_code ON typed_u (code)`,
+		`CREATE UNIQUE INDEX idx_typed_vcode ON typed_u (vcode)`,
+		`CREATE UNIQUE INDEX idx_typed_r ON typed_u (r)`,
+		`CREATE UNIQUE INDEX idx_typed_f24 ON typed_u (f24)`,
+		`CREATE UNIQUE INDEX idx_typed_f64 ON typed_u (f64)`,
+	} {
+		if _, err := db.ExecContext(ctx, ddl); err != nil {
+			t.Fatalf("%s: %v", ddl, err)
+		}
 	}
 	_, badTypeIdxErr := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_typed_doc ON typed_u (doc)`)
 	assertDriverSQLState(t, badTypeIdxErr, pgwire.SQLStateFeatureNotSupported, "CREATE UNIQUE INDEX on unsupported JSONB column")
+	_, scaledNumIdxErr := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_typed_amt_scaled ON typed_u (amt_scaled)`)
+	assertDriverSQLState(t, scaledNumIdxErr, pgwire.SQLStateFeatureNotSupported, "CREATE UNIQUE INDEX on scaled NUMERIC(10, 2)")
 
-	if _, err := db.ExecContext(ctx, `INSERT INTO typed_u (id, n, amt, flag) VALUES ('1', '1', '1.0', 'true')`); err != nil {
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO typed_u (id, n, amt, flag, uid, code, vcode, r, f24, f64) VALUES ('1', '1', '1.0', 'true', '550e8400-e29b-41d4-a716-446655440000', 'x', 'x', '1.0', '1.0', '1.0')`); err != nil {
 		t.Fatalf("INSERT typed_u 1: %v", err)
 	}
 	_, dupIntErr := db.ExecContext(ctx, `INSERT INTO typed_u (id, n, amt, flag) VALUES ('2', '01', '2.0', 'false')`)
@@ -1860,6 +2048,77 @@ func TestPGWire_DistributedSQLConnector_NullWhereCompositePKTypedUniqueAndSchema
 	assertDriverSQLState(t, dupBoolErr, pgwire.SQLStateUniqueViolation, "BOOL unique equality true vs t")
 	_, badIntErr := db.ExecContext(ctx, `INSERT INTO typed_u (id, n, amt, flag) VALUES ('2', 'not_int', '2.0', 'false')`)
 	assertDriverSQLState(t, badIntErr, pgwire.SQLStateInvalidTextRepr, "invalid INT literal on unique index")
+
+	// UUID canonical forms all collide; invalid UUID fails with 22P02.
+	for _, dupUUID := range []string{
+		"550E8400E29B41D4A716446655440000",
+		"{550e8400-e29b-41d4-a716-446655440000}",
+		"urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+	} {
+		_, uerr := db.ExecContext(ctx, `INSERT INTO typed_u (id, uid) VALUES ('u2', $1)`, dupUUID)
+		assertDriverSQLState(t, uerr, pgwire.SQLStateUniqueViolation, "UUID canonical equality "+dupUUID)
+	}
+	_, badUUIDErr := db.ExecContext(ctx, `INSERT INTO typed_u (id, uid) VALUES ('u_bad', 'not-a-uuid')`)
+	assertDriverSQLState(t, badUUIDErr, pgwire.SQLStateInvalidTextRepr, "invalid UUID literal")
+
+	// CHAR(5) trailing spaces collide; VARCHAR(10) trailing spaces remain distinct.
+	_, dupCharErr := db.ExecContext(ctx, `INSERT INTO typed_u (id, code) VALUES ('c2', 'x   ')`)
+	assertDriverSQLState(t, dupCharErr, pgwire.SQLStateUniqueViolation, "CHAR(5) trailing-space equality")
+	if _, err := db.ExecContext(ctx, `INSERT INTO typed_u (id, vcode) VALUES ('v2', 'x ')`); err != nil {
+		t.Fatalf("VARCHAR(10) trailing space should remain distinct from 'x': %v", err)
+	}
+
+	// REAL and FLOAT(24) collapse single-precision indistinguishable values; DOUBLE PRECISION keeps them distinct.
+	_, dupRealErr := db.ExecContext(ctx, `INSERT INTO typed_u (id, r) VALUES ('r2', '1.00000001')`)
+	assertDriverSQLState(t, dupRealErr, pgwire.SQLStateUniqueViolation, "REAL single-precision equality 1.0 vs 1.00000001")
+	_, dupF24Err := db.ExecContext(ctx, `INSERT INTO typed_u (id, f24) VALUES ('f2', '1.00000001')`)
+	assertDriverSQLState(t, dupF24Err, pgwire.SQLStateUniqueViolation, "FLOAT(24) single-precision equality 1.0 vs 1.00000001")
+	if _, err := db.ExecContext(ctx, `INSERT INTO typed_u (id, f64) VALUES ('f64_2', '1.00000001')`); err != nil {
+		t.Fatalf("DOUBLE PRECISION 1.00000001 should remain distinct from 1.0: %v", err)
+	}
+
+	// Quoted type name with comma must not hang parseDeclaredColumnTypeFamily.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE quoted_type_tbl (id "a,b")`); err != nil {
+		t.Fatalf("CREATE TABLE with quoted type name: %v", err)
+	}
+	_, qtIdxErr := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_qt_id ON quoted_type_tbl (id)`)
+	assertDriverSQLState(t, qtIdxErr, pgwire.SQLStateFeatureNotSupported, "unique index on custom quoted type")
+
+	// Quoted parentheses in CREATE UNIQUE INDEX index name and column name.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE paren_tbl (id TEXT PRIMARY KEY, "email(work)" TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE paren_tbl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX "i(x)" ON paren_tbl ("email(work)")`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX with quoted parens: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO paren_tbl (id, "email(work)") VALUES ('1', 'a@b.com')`); err != nil {
+		t.Fatalf("INSERT paren_tbl 1: %v", err)
+	}
+	_, dupParenErr := db.ExecContext(ctx, `INSERT INTO paren_tbl (id, "email(work)") VALUES ('2', 'a@b.com')`)
+	assertDriverSQLState(t, dupParenErr, pgwire.SQLStateUniqueViolation, "unique index with quoted parens")
+	_, exprIdxErr := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_expr_paren ON paren_tbl (lower("email(work)"))`)
+	assertDriverSQLState(t, exprIdxErr, pgwire.SQLStateFeatureNotSupported, "expression index still rejected")
+
+	// Repeated `public.` prefixes in a single transaction must NOT deadlock lockTables.
+	txDeadlock, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelSerializable})
+	if err != nil {
+		t.Fatalf("BeginTx repeated public.: %v", err)
+	}
+	if _, err := txDeadlock.ExecContext(ctx, `CREATE TABLE "public.public.public.foo" (id TEXT PRIMARY KEY)`); err != nil {
+		_ = txDeadlock.Rollback()
+		t.Fatalf("CREATE TABLE public.public.public.foo: %v", err)
+	}
+	if _, err := txDeadlock.ExecContext(ctx, `CREATE TABLE "public.public.foo" (id TEXT PRIMARY KEY)`); err != nil {
+		_ = txDeadlock.Rollback()
+		t.Fatalf("CREATE TABLE public.public.foo: %v", err)
+	}
+	if _, err := txDeadlock.ExecContext(ctx, `CREATE TABLE "public.foo" (id TEXT PRIMARY KEY)`); err != nil {
+		_ = txDeadlock.Rollback()
+		t.Fatalf("CREATE TABLE public.foo: %v", err)
+	}
+	if err := txDeadlock.Commit(); err != nil {
+		t.Fatalf("Commit repeated public. tables: %v", err)
+	}
 
 	// 4. Schema relation namespace reservation across tables.
 	if _, err := db.ExecContext(ctx, `CREATE TABLE ns_a (id TEXT PRIMARY KEY, email TEXT)`); err != nil {

@@ -281,14 +281,31 @@ func parseCreateUniqueIndexSQL(query string) (parsedCreateUniqueIndex, error) {
 	if idx >= len(tokens) || tokens[idx] != "(" {
 		return out, sqlSyntaxErr("CREATE UNIQUE INDEX missing column list")
 	}
-	// Extract balanced parenthesized column list from sanitized SQL after the table/USING header.
-	openPos := strings.IndexByte(sanitized, '(')
+	// Extract balanced parenthesized column list from sanitized SQL after the
+	// table/USING header, ignoring parentheses inside double-quoted identifiers.
+	openPos := -1
+	inQuote := false
+	for i := 0; i < len(sanitized); i++ {
+		c := sanitized[i]
+		if c == '"' {
+			if inQuote && i+1 < len(sanitized) && sanitized[i+1] == '"' {
+				i++
+				continue
+			}
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote && c == '(' {
+			openPos = i
+			break
+		}
+	}
 	if openPos < 0 {
 		return out, sqlSyntaxErr("CREATE UNIQUE INDEX missing '('")
 	}
 	depth := 0
 	closePos := -1
-	inQuote := false
+	inQuote = false
 	for i := openPos; i < len(sanitized); i++ {
 		c := sanitized[i]
 		if c == '"' {
@@ -328,8 +345,9 @@ func parseCreateUniqueIndexSQL(query string) (parsedCreateUniqueIndex, error) {
 		if clean == "" {
 			return out, sqlSyntaxErr("empty column specification in CREATE UNIQUE INDEX")
 		}
-		// Reject expression indexes like (lower(email)) fail-closed.
-		if strings.ContainsAny(clean, "()") {
+		// Reject expression indexes like (lower(email)) fail-closed while
+		// allowing quoted column identifiers that contain parentheses.
+		if hasUnquotedParen(clean) {
 			return out, &tdbsql.SQLStateError{
 				Code:    pgwire.SQLStateFeatureNotSupported,
 				Message: fmt.Sprintf("expression unique index %q is not supported", clean),
@@ -370,6 +388,25 @@ func parseCreateUniqueIndexSQL(query string) (parsedCreateUniqueIndex, error) {
 	return out, nil
 }
 
+func hasUnquotedParen(s string) bool {
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '"' {
+			if inQuote && i+1 < len(s) && s[i+1] == '"' {
+				i++
+				continue
+			}
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote && (c == '(' || c == ')') {
+			return true
+		}
+	}
+	return false
+}
+
 // canonicalPolicyTarget normalizes a table name so `orders` and `public.orders`
 // map to the same canonical target (`orders`) while keeping non-public schemas
 // (e.g. `shop.orders`) and quoted whitespace distinct.
@@ -379,6 +416,24 @@ func canonicalPolicyTarget(name string) string {
 		return short
 	}
 	return norm
+}
+
+// sharedSchemaTrackers maps a shared backend/coordinator pointer (e.g.
+// *txn.TxnCoordinator, *RangeRouter, *collections.CollectionManager, *Router)
+// to a shared *schemaConstraintTracker so multiple connector instances over the
+// same cluster share the same per-table DDL/policy serialization fences.
+var sharedSchemaTrackers sync.Map
+
+func sharedSchemaConstraintTracker(key any) *schemaConstraintTracker {
+	if key == nil {
+		return newSchemaConstraintTracker()
+	}
+	if existing, ok := sharedSchemaTrackers.Load(key); ok {
+		return existing.(*schemaConstraintTracker)
+	}
+	tracker := newSchemaConstraintTracker()
+	actual, _ := sharedSchemaTrackers.LoadOrStore(key, tracker)
+	return actual.(*schemaConstraintTracker)
 }
 
 // schemaConstraintTracker maintains per-connector table relational invariants
@@ -398,8 +453,7 @@ func newSchemaConstraintTracker() *schemaConstraintTracker {
 	}
 }
 
-func (t *schemaConstraintTracker) getTableMutex(tableName string) *sync.Mutex {
-	key := canonicalPolicyTarget(tableName)
+func (t *schemaConstraintTracker) getTableMutexNormalized(key string) *sync.Mutex {
 	t.mu.Lock()
 	if t.tableLocks == nil {
 		t.tableLocks = make(map[string]*sync.Mutex)
@@ -411,6 +465,10 @@ func (t *schemaConstraintTracker) getTableMutex(tableName string) *sync.Mutex {
 	}
 	t.mu.Unlock()
 	return m
+}
+
+func (t *schemaConstraintTracker) getTableMutex(tableName string) *sync.Mutex {
+	return t.getTableMutexNormalized(canonicalPolicyTarget(tableName))
 }
 
 func (t *schemaConstraintTracker) lockTable(tableName string) func() {
@@ -438,7 +496,7 @@ func (t *schemaConstraintTracker) lockTables(tableNames []string) func() {
 	slices.Sort(keys)
 	locks := make([]*sync.Mutex, len(keys))
 	for i, k := range keys {
-		locks[i] = t.getTableMutex(k)
+		locks[i] = t.getTableMutexNormalized(k)
 	}
 	for _, m := range locks {
 		m.Lock()
@@ -782,18 +840,21 @@ func tryExecClusterPolicyDDL(
 }
 
 // ApplyAsyncConflictPolicyDDL parses ddl, verifies schema/target match and
-// enforces fail-closed guardrails, and persists into _meta via CAS.
+// enforces fail-closed guardrails, and persists into _meta via CAS under the
+// canonical resolved SQL table identity (`public.<table>` -> `<table>`).
 func ApplyAsyncConflictPolicyDDL(ctx context.Context, store controlplane.MetadataStore, schema *TableSchemaConstraints, ddl string) (*AsyncConflictPolicy, error) {
 	pol, err := ParseAsyncConflictPolicyDDL(ddl)
 	if err != nil {
 		return nil, mapLocalityDDLError(err)
 	}
-	if err := validateSchemaTargetMatch(schema, pol.Target, ""); err != nil {
+	canonicalTarget := canonicalPolicyTarget(pol.Target)
+	if err := validateSchemaTargetMatch(schema, pol.Target, canonicalTarget); err != nil {
 		return nil, mapLocalityDDLError(err)
 	}
 	if err := ValidateAsyncConflictPolicyGuardrails(schema, pol.Forced); err != nil {
 		return nil, mapLocalityDDLError(err)
 	}
+	pol.Target = canonicalTarget
 	saved, err := persistAsyncConflictPolicyCAS(ctx, store, *pol)
 	if err != nil {
 		return nil, mapLocalityDDLError(err)
@@ -827,12 +888,16 @@ func ApplyCollectionConflictPolicy(ctx context.Context, store controlplane.Metad
 }
 
 func validateSchemaTargetMatch(schema *TableSchemaConstraints, target, altName string) error {
-	if schema == nil || strings.TrimSpace(schema.TableName) == "" {
+	if schema == nil || schema.TableName == "" {
 		return nil
 	}
-	schemaNorm := strings.ToLower(unquoteDDLIdent(schema.TableName))
-	targetNorm := strings.ToLower(strings.TrimSpace(target))
-	altNorm := strings.ToLower(strings.TrimSpace(altName))
+	schemaRaw := schema.TableName
+	if len(schemaRaw) >= 2 && schemaRaw[0] == '"' && schemaRaw[len(schemaRaw)-1] == '"' {
+		schemaRaw = unquoteDDLIdent(schemaRaw)
+	}
+	schemaNorm := canonicalPolicyTarget(schemaRaw)
+	targetNorm := canonicalPolicyTarget(target)
+	altNorm := canonicalPolicyTarget(altName)
 	if schemaNorm != targetNorm && (altNorm == "" || schemaNorm != altNorm) {
 		return fmt.Errorf("%w: schema constraints belong to %q, not target %q", ErrInvalidConflictPolicy, schema.TableName, target)
 	}
@@ -840,37 +905,59 @@ func validateSchemaTargetMatch(schema *TableSchemaConstraints, target, altName s
 }
 
 // GetAsyncConflictPolicy loads the persisted opt-in AsyncConflictPolicy for target.
+// Canonical records (`asyncmm:orders`) take precedence over legacy qualified
+// aliases (`asyncmm:public.orders`), while targets with leading or trailing
+// whitespace are never trimmed onto another table's policy.
 func GetAsyncConflictPolicy(ctx context.Context, store controlplane.MetadataStore, target string) (*AsyncConflictPolicy, error) {
 	if store == nil {
 		return nil, fmt.Errorf("%w: metadata store is nil", controlplane.ErrInvalidArgument)
 	}
-	trimmed := strings.TrimSpace(target)
-	if trimmed == "" {
+	if strings.TrimSpace(target) == "" {
 		return nil, fmt.Errorf("%w: target is empty", controlplane.ErrInvalidArgument)
+	}
+	if target != strings.TrimSpace(target) {
+		return nil, fmt.Errorf("%w: async conflict policy %q", controlplane.ErrNotFound, target)
 	}
 	st, _, err := store.Load(ctx)
 	if err != nil {
 		return nil, err
 	}
-	resolvedTarget := trimmed
-	raw := st.PlacementPolicies[asyncPolicyTargetPrefix+trimmed]
+	var (
+		raw            *controlplane.PlacementPolicy
+		resolvedTarget string
+	)
+	// Prefer canonical identity first so canonical SQL writes always shadow any
+	// legacy `public.` record regardless of which spelling the caller queries.
+	if canon := canonicalPolicyTarget(target); canon != "" {
+		if cand := st.PlacementPolicies[asyncPolicyTargetPrefix+canon]; cand != nil {
+			raw = cand
+			resolvedTarget = canon
+		}
+	}
 	if raw == nil {
-		if canon := canonicalPolicyTarget(trimmed); canon != "" && canon != trimmed {
-			if cand := st.PlacementPolicies[asyncPolicyTargetPrefix+canon]; cand != nil {
+		if cand := st.PlacementPolicies[asyncPolicyTargetPrefix+target]; cand != nil {
+			raw = cand
+			resolvedTarget = target
+		}
+	}
+	if raw == nil {
+		lower := strings.ToLower(target)
+		if lower != target {
+			if cand := st.PlacementPolicies[asyncPolicyTargetPrefix+lower]; cand != nil {
 				raw = cand
-				resolvedTarget = canon
+				resolvedTarget = lower
 			}
 		}
 	}
-	if raw == nil && !strings.Contains(trimmed, ".") {
-		pubKey := "public." + strings.ToLower(trimmed)
+	if raw == nil && !strings.Contains(target, ".") {
+		pubKey := "public." + strings.ToLower(target)
 		if cand := st.PlacementPolicies[asyncPolicyTargetPrefix+pubKey]; cand != nil {
 			raw = cand
 			resolvedTarget = pubKey
 		}
 	}
 	if raw == nil {
-		return nil, fmt.Errorf("%w: async conflict policy %q", controlplane.ErrNotFound, trimmed)
+		return nil, fmt.Errorf("%w: async conflict policy %q", controlplane.ErrNotFound, target)
 	}
 	pol, forced, err := decodeAsyncReadConsistency(raw.ReadConsistency)
 	if err != nil {
@@ -895,7 +982,13 @@ func IsAsyncActiveActive(ctx context.Context, store controlplane.MetadataStore, 
 }
 
 func persistAsyncConflictPolicyCAS(ctx context.Context, store controlplane.MetadataStore, pol AsyncConflictPolicy) (*AsyncConflictPolicy, error) {
-	target := strings.TrimSpace(pol.Target)
+	target := pol.Target
+	if strings.TrimSpace(target) == "" {
+		return nil, fmt.Errorf("%w: target is empty", ErrInvalidConflictPolicy)
+	}
+	if target != strings.TrimSpace(target) {
+		return nil, fmt.Errorf("%w: target %q contains leading or trailing whitespace unsupported by placement policy metadata", ErrInvalidConflictPolicy, target)
+	}
 	cpPol, err := (controlplane.PlacementPolicy{
 		Target: asyncPolicyTargetPrefix + target, Mode: controlplane.PlacementModeGlobal,
 		SurvivalGoal: controlplane.SurvivalGoalZone, Regions: append([]string(nil), pol.Regions...),

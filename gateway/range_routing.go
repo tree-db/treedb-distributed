@@ -562,13 +562,13 @@ func (rr *RangeRouter) extractSQLRoutingKey(query string, args []driver.NamedVal
 		}
 	}
 	if tbl, _, ok := ExtractUniqueIndexFromCreateIndexSQL(query); ok && tbl != "" {
-		return []byte(tbl)
+		return []byte(canonicalPolicyTarget(tbl))
 	}
 	if m := sqlFirstLitRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
 		return []byte(m[1])
 	}
 	if m := sqlTableNameRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
-		return []byte(m[1])
+		return []byte(canonicalPolicyTarget(m[1]))
 	}
 	return []byte("sql")
 }
@@ -784,7 +784,7 @@ func (c *rangeSQLConn) resolveDurableSchema(ctx context.Context, target, query s
 			routingKey = c.rr.extractSQLRoutingKey(query, nil)
 		}
 		if len(routingKey) == 0 {
-			routingKey = []byte(target)
+			routingKey = []byte(canonicalPolicyTarget(target))
 		}
 		if len(routingKey) == 0 {
 			routingKey = c.rr.extractSQLRoutingKey(query, nil)
@@ -1133,13 +1133,17 @@ func StartRangeProtocolServers(ctx context.Context, rr *RangeRouter, cfg Protoco
 			sqlOpts = append(sqlOpts, tdbsql.WithDefaultFormat(cfg.PGDefaultFormat))
 		}
 		localConn := tdbsql.NewConnector(mgr, sqlOpts...)
+		var trackerKey any = rr
+		if mgr != nil {
+			trackerKey = mgr
+		}
 		replDB := stdsql.OpenDB(&rangeSQLConnector{
 			rr:            rr,
 			local:         localConn,
 			branchMgr:     cfg.BranchManager,
 			metadataStore: cfg.MetadataStore,
 			collections:   mgr,
-			schemaTracker: newSchemaConstraintTracker(),
+			schemaTracker: sharedSchemaConstraintTracker(trackerKey),
 		})
 		srv := pgwire.New(nil, pgwire.Config{
 			DefaultEngine: cfg.PGDefaultEngine,

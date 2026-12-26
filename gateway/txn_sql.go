@@ -118,7 +118,7 @@ func NewDistributedSQLConnector(coord *txn.TxnCoordinator) (*DistributedSQLConne
 	return &DistributedSQLConnector{
 		coord:         coord,
 		tables:        make(map[string]*sqlTableDef),
-		schemaTracker: newSchemaConstraintTracker(),
+		schemaTracker: sharedSchemaConstraintTracker(coord),
 	}, nil
 }
 
@@ -1147,19 +1147,94 @@ func sqlSchemaKey(table string) []byte {
 
 func isSupportedUniqueIndexType(colType string) bool {
 	switch colType {
-	case "", "text", "int", "bool", "float", "numeric", "uuid":
+	case "", "text", "char", "int", "bool", "real", "float", "numeric", "uuid":
 		return true
 	default:
 		return false
 	}
 }
 
+func lowerHexByte(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c, true
+	case c >= 'a' && c <= 'f':
+		return c, true
+	case c >= 'A' && c <= 'F':
+		return c + ('a' - 'A'), true
+	default:
+		return 0, false
+	}
+}
+
+// parseCanonicalUUID parses standard RFC 4122 / PostgreSQL UUID spellings
+// (hyphenated 36-char, unhyphenated 32-char, braced `{...}`, and `urn:uuid:...`)
+// and returns the canonical 36-character lowercase hyphenated representation.
+func parseCanonicalUUID(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 9 && strings.EqualFold(s[:9], "urn:uuid:") {
+		s = s[9:]
+	} else if len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}' {
+		s = s[1 : len(s)-1]
+	}
+	var hexBuf [32]byte
+	switch len(s) {
+	case 32:
+		for i := 0; i < 32; i++ {
+			c, ok := lowerHexByte(s[i])
+			if !ok {
+				return "", false
+			}
+			hexBuf[i] = c
+		}
+	case 36:
+		if s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+			return "", false
+		}
+		j := 0
+		for i := 0; i < 36; i++ {
+			if i == 8 || i == 13 || i == 18 || i == 23 {
+				continue
+			}
+			c, ok := lowerHexByte(s[i])
+			if !ok {
+				return "", false
+			}
+			hexBuf[j] = c
+			j++
+		}
+	default:
+		return "", false
+	}
+	var out [36]byte
+	copy(out[0:8], hexBuf[0:8])
+	out[8] = '-'
+	copy(out[9:13], hexBuf[8:12])
+	out[13] = '-'
+	copy(out[14:18], hexBuf[12:16])
+	out[18] = '-'
+	copy(out[19:23], hexBuf[16:20])
+	out[23] = '-'
+	copy(out[24:36], hexBuf[20:32])
+	return string(out[:]), true
+}
+
 func canonicalizeUniqueIndexValue(colName, colType, raw string) (string, error) {
 	switch colType {
 	case "", "text":
 		return raw, nil
+	case "char":
+		// PostgreSQL BPCHAR/CHAR(n) equality ignores trailing ASCII spaces.
+		return strings.TrimRight(raw, " "), nil
 	case "uuid":
-		return strings.ToLower(strings.TrimSpace(raw)), nil
+		canon, ok := parseCanonicalUUID(raw)
+		if !ok {
+			return "", &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type uuid on column %q: %q", colName, raw),
+			}
+		}
+		return canon, nil
 	case "int":
 		n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 		if err != nil {
@@ -1181,6 +1256,19 @@ func canonicalizeUniqueIndexValue(colName, colType, raw string) (string, error) 
 				Message: fmt.Sprintf("invalid input syntax for boolean column %q: %q", colName, raw),
 			}
 		}
+	case "real":
+		f, err := strconv.ParseFloat(strings.TrimSpace(raw), 32)
+		if err != nil {
+			return "", &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for real column %q: %q", colName, raw),
+			}
+		}
+		f32 := float32(f)
+		if f32 == 0 {
+			f32 = 0 // normalize -0.0 to 0.0
+		}
+		return strconv.FormatFloat(float64(f32), 'g', -1, 32), nil
 	case "float":
 		f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
 		if err != nil {
@@ -1428,9 +1516,14 @@ func parseDeclaredColumnTypeFamily(rest string) string {
 	if rest == "" {
 		return "text"
 	}
-	// Strip parenthesized type modifiers like NUMERIC(10, 2) or VARCHAR(64) while
-	// stopping before column constraint keywords.
+	// Scan declared type words and optional parenthesized type modifiers (e.g.
+	// FLOAT(24), NUMERIC(10, 2), VARCHAR(64)), stopping before column constraint
+	// keywords or unexpected delimiters. Every branch strictly advances i.
 	var typeWords []string
+	var (
+		hasModifier  bool
+		lastModifier string
+	)
 	i := 0
 	for i < len(rest) {
 		for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t' || rest[i] == '\n' || rest[i] == '\r') {
@@ -1439,22 +1532,66 @@ func parseDeclaredColumnTypeFamily(rest string) string {
 		if i >= len(rest) {
 			break
 		}
-		if rest[i] == '(' {
-			depth := 1
+		if rest[i] == ',' {
+			break
+		}
+		if rest[i] == '"' {
+			start := i
 			i++
-			for i < len(rest) && depth > 0 {
-				if rest[i] == '(' {
-					depth++
-				} else if rest[i] == ')' {
-					depth--
+			for i < len(rest) {
+				if rest[i] == '"' {
+					if i+1 < len(rest) && rest[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
 				}
 				i++
 			}
+			typeWords = append(typeWords, strings.ToUpper(rest[start:i]))
+			continue
+		}
+		if rest[i] == '(' {
+			depth := 1
+			i++
+			modStart := i
+			inQuote := false
+			for i < len(rest) && depth > 0 {
+				c := rest[i]
+				if c == '"' {
+					if inQuote && i+1 < len(rest) && rest[i+1] == '"' {
+						i += 2
+						continue
+					}
+					inQuote = !inQuote
+					i++
+					continue
+				}
+				if !inQuote {
+					if c == '(' {
+						depth++
+					} else if c == ')' {
+						depth--
+					}
+				}
+				i++
+			}
+			modEnd := i
+			if depth == 0 && modEnd > modStart {
+				modEnd-- // exclude closing ')'
+			}
+			hasModifier = true
+			lastModifier = strings.TrimSpace(rest[modStart:modEnd])
 			continue
 		}
 		start := i
-		for i < len(rest) && rest[i] != ' ' && rest[i] != '\t' && rest[i] != '\n' && rest[i] != '\r' && rest[i] != '(' && rest[i] != ',' {
+		for i < len(rest) && rest[i] != ' ' && rest[i] != '\t' && rest[i] != '\n' && rest[i] != '\r' && rest[i] != '(' && rest[i] != ',' && rest[i] != '"' {
 			i++
+		}
+		if i == start {
+			i++
+			continue
 		}
 		word := strings.ToUpper(rest[start:i])
 		switch word {
@@ -1476,11 +1613,29 @@ func parseDeclaredColumnTypeFamily(rest string) string {
 		return "int"
 	case "BOOL", "BOOLEAN":
 		return "bool"
-	case "FLOAT", "FLOAT4", "FLOAT8", "REAL", "DOUBLE", "DOUBLE PRECISION":
+	case "REAL", "FLOAT4":
+		return "real"
+	case "FLOAT":
+		if hasModifier {
+			p, err := strconv.Atoi(lastModifier)
+			if err != nil || p < 1 || p > 53 {
+				return "float_invalid"
+			}
+			if p <= 24 {
+				return "real"
+			}
+		}
+		return "float"
+	case "FLOAT8", "DOUBLE", "DOUBLE PRECISION":
 		return "float"
 	case "NUMERIC", "DECIMAL", "DEC":
+		if hasModifier {
+			return "numeric_scaled"
+		}
 		return "numeric"
-	case "TEXT", "VARCHAR", "CHAR", "CHARACTER", "CHARACTER VARYING", "BPCHAR", "STRING", "NAME":
+	case "CHAR", "CHARACTER", "BPCHAR":
+		return "char"
+	case "TEXT", "VARCHAR", "CHARACTER VARYING", "STRING", "NAME":
 		return "text"
 	case "UUID":
 		return "uuid"

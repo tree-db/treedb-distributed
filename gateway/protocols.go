@@ -182,6 +182,9 @@ func StartProtocolServers(ctx context.Context, provider HostProvider, cfg Protoc
 		replConn := newReplicatedSQLConnector(router, localConn, cfg.BranchManager)
 		replConn.metadataStore = cfg.MetadataStore
 		replConn.collections = mgr
+		if mgr != nil {
+			replConn.schemaTracker = sharedSchemaConstraintTracker(mgr)
+		}
 		replDB := stdsql.OpenDB(replConn)
 
 		pgCfg := pgwire.Config{
@@ -618,7 +621,7 @@ func newReplicatedSQLConnector(router *Router, local *tdbsql.Connector, branchMg
 		router:        router,
 		local:         local,
 		branchMgr:     branchMgr,
-		schemaTracker: newSchemaConstraintTracker(),
+		schemaTracker: sharedSchemaConstraintTracker(router),
 	}
 }
 
