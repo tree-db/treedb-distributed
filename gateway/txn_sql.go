@@ -1002,7 +1002,7 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 		}
 	}
 	pkLower := strings.ToLower(def.PKCol)
-	pkRaw := strings.TrimSpace(*pkPtr)
+	pkRaw := *pkPtr
 	pkKey, nerr := normalizeTypedPKValue(def, pkRaw)
 	if nerr != nil {
 		return 0, nerr
@@ -1113,7 +1113,7 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 			return 0, nerr
 		}
 		newPK = normNewPK
-		storedNewPK := storedTypedPKValue(def, strings.TrimSpace(pkSet.val), normNewPK)
+		storedNewPK := storedTypedPKValue(def, pkSet.val, normNewPK)
 		newRow[pkLower] = &storedNewPK
 	}
 	if err := enforceTableChecks(def, newRow); err != nil {
@@ -1593,7 +1593,7 @@ func storedTypedPKValue(def *sqlTableDef, raw, canonicalKey string) string {
 	if def != nil && def.ColumnTypes != nil {
 		colType := def.ColumnTypes[strings.ToLower(def.PKCol)]
 		if colType == "numeric" || colType == "numeric_scaled" {
-			return raw
+			return strings.TrimSpace(raw)
 		}
 	}
 	return canonicalKey
@@ -1916,74 +1916,112 @@ func parseSimpleCheckExpr(expr, name string) (sqlCheckConstraint, error) {
 	}, nil
 }
 
-func extractCheckConstraintFromClause(rawClause string, fallbackCol string) (sqlCheckConstraint, bool, error) {
-	chkIdx := indexFoldASCII(rawClause, "CHECK")
-	if chkIdx < 0 {
-		return sqlCheckConstraint{}, false, nil
-	}
-	// Ensure CHECK is not inside a quoted string/identifier or part of another word.
-	if !hasUnquotedKeywordASCII(rawClause, "CHECK") {
-		return sqlCheckConstraint{}, false, nil
-	}
-	var cName string
-	if strings.EqualFold(leadingIdentWord(rawClause), "CONSTRAINT") {
-		rest := strings.TrimSpace(rawClause[len("CONSTRAINT"):])
-		cName, _ = extractLeadingColumnIdentAndRest(rest)
-	}
-	// Find unquoted CHECK keyword position.
-	var quote byte
-	pos := -1
-	for i := 0; i < len(rawClause); i++ {
-		c := rawClause[i]
-		if quote != 0 {
-			if c == quote {
-				if i+1 < len(rawClause) && rawClause[i+1] == quote {
-					i++
-					continue
+func extractCheckConstraintsFromClause(rawClause string, fallbackCol string) ([]sqlCheckConstraint, error) {
+	var out []sqlCheckConstraint
+	remaining := rawClause
+	for len(remaining) > 0 {
+		if !hasUnquotedKeywordASCII(remaining, "CHECK") {
+			break
+		}
+		var quote byte
+		checkStart := -1
+		pos := -1
+		for i := 0; i < len(remaining); i++ {
+			c := remaining[i]
+			if quote != 0 {
+				if c == quote {
+					if i+1 < len(remaining) && remaining[i+1] == quote {
+						i++
+						continue
+					}
+					quote = 0
 				}
-				quote = 0
+				continue
 			}
+			if c == '\'' || c == '"' {
+				quote = c
+				continue
+			}
+			if hasPrefixFoldASCII(remaining[i:], "CHECK") {
+				beforeOK := i == 0 || isSQLWordBoundary(remaining[i-1])
+				afterIdx := i + len("CHECK")
+				afterOK := afterIdx == len(remaining) || isSQLWordBoundary(remaining[afterIdx])
+				if beforeOK && afterOK {
+					checkStart = i
+					pos = afterIdx
+					break
+				}
+			}
+		}
+		if pos < 0 {
+			break
+		}
+		var cName string
+		prefixTokens := sqlWordPositions(remaining[:checkStart])
+		if len(prefixTokens) >= 2 && strings.EqualFold(prefixTokens[len(prefixTokens)-2], "CONSTRAINT") {
+			cName = strings.ToLower(unquoteDDLIdent(prefixTokens[len(prefixTokens)-1]))
+		}
+		after := strings.TrimSpace(remaining[pos:])
+		if !strings.HasPrefix(after, "(") {
+			return nil, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateSyntaxError,
+				Message: "malformed CHECK constraint",
+			}
+		}
+		closePos, ok := extractBalancedParens(after, 0)
+		if !ok {
+			return nil, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateSyntaxError,
+				Message: "unclosed '(' in CHECK constraint",
+			}
+		}
+		chk, err := parseSimpleCheckExpr(after[1:closePos], cName)
+		if err != nil {
+			return nil, err
+		}
+		if fallbackCol != "" && chk.Name == "check_"+chk.Column {
+			chk.Name = fmt.Sprintf("check_%s", fallbackCol)
+		}
+		out = append(out, chk)
+		remaining = after[closePos+1:]
+	}
+	return out, nil
+}
+
+func sqlWordPositions(s string) []string {
+	var words []string
+	i := 0
+	for i < len(s) {
+		for i < len(s) && isSQLWordBoundary(s[i]) {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		if s[i] == '"' {
+			start := i
+			i++
+			for i < len(s) {
+				if s[i] == '"' {
+					if i+1 < len(s) && s[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			words = append(words, s[start:i])
 			continue
 		}
-		if c == '\'' || c == '"' {
-			quote = c
-			continue
+		start := i
+		for i < len(s) && !isSQLWordBoundary(s[i]) {
+			i++
 		}
-		if hasPrefixFoldASCII(rawClause[i:], "CHECK") {
-			beforeOK := i == 0 || isSQLWordBoundary(rawClause[i-1])
-			afterIdx := i + len("CHECK")
-			afterOK := afterIdx == len(rawClause) || isSQLWordBoundary(rawClause[afterIdx])
-			if beforeOK && afterOK {
-				pos = i + len("CHECK")
-				break
-			}
-		}
+		words = append(words, s[start:i])
 	}
-	if pos < 0 {
-		return sqlCheckConstraint{}, false, nil
-	}
-	after := strings.TrimSpace(rawClause[pos:])
-	if !strings.HasPrefix(after, "(") {
-		return sqlCheckConstraint{}, false, &tdbsql.SQLStateError{
-			Code:    pgwire.SQLStateSyntaxError,
-			Message: "malformed CHECK constraint",
-		}
-	}
-	closePos, ok := extractBalancedParens(after, 0)
-	if !ok {
-		return sqlCheckConstraint{}, false, &tdbsql.SQLStateError{
-			Code:    pgwire.SQLStateSyntaxError,
-			Message: "unclosed '(' in CHECK constraint",
-		}
-	}
-	chk, err := parseSimpleCheckExpr(after[1:closePos], cName)
-	if err != nil {
-		return sqlCheckConstraint{}, false, err
-	}
-	if fallbackCol != "" && chk.Name == "check_"+chk.Column {
-		chk.Name = fmt.Sprintf("check_%s", fallbackCol)
-	}
-	return chk, true, nil
+	return words
 }
 
 func enforceTableChecks(def *sqlTableDef, row map[string]*string) error {
@@ -2078,13 +2116,11 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 					rawUniques = append(rawUniques, sqlUniqueIndexDef{Name: uName, Columns: uCols})
 				}
 				if hasTokenSeq(sqlUpperWordTokens(clean), "CHECK") {
-					chk, hasChk, cErr := extractCheckConstraintFromClause(rawClean, "")
+					parsedChecks, cErr := extractCheckConstraintsFromClause(rawClean, "")
 					if cErr != nil {
 						return nil, false, cErr
 					}
-					if hasChk {
-						checks = append(checks, chk)
-					}
+					checks = append(checks, parsedChecks...)
 				}
 				continue
 			}
@@ -2119,13 +2155,11 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 		}
 		if hasTokenSeq(restTokens, "CHECK") {
 			_, rawRest := extractLeadingColumnIdentAndRest(rawClean)
-			chk, hasChk, cErr := extractCheckConstraintFromClause(rawRest, colName)
+			parsedChecks, cErr := extractCheckConstraintsFromClause(rawRest, colName)
 			if cErr != nil {
 				return nil, false, cErr
 			}
-			if hasChk {
-				checks = append(checks, chk)
-			}
+			checks = append(checks, parsedChecks...)
 		}
 	}
 	if len(cols) == 0 {

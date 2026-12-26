@@ -1319,5 +1319,52 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 				t.Fatalf("ORDER BY v DESC row[%d] = %q, want %q (all=%+v)", i, desc.rows[i][0], w, desc.rows)
 			}
 		}
+
+		// 5. TEXT PK preserves leading/trailing whitespace (' a ' != 'a').
+		if res := c.SimpleQuery(`CREATE TABLE ws_pk (id TEXT PRIMARY KEY, label TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE ws_pk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO ws_pk (id, label) VALUES (' a ', 'spaced')`); res.err != nil {
+			t.Fatalf("INSERT ' a ': %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO ws_pk (id, label) VALUES ('a', 'plain')`); res.err != nil {
+			t.Fatalf("INSERT 'a': %v", res.err)
+		}
+		selSpaced := c.SimpleQuery(`SELECT id, label FROM ws_pk WHERE id = ' a '`)
+		if selSpaced.err != nil || len(selSpaced.rows) != 1 || selSpaced.rows[0][0] != " a " || selSpaced.rows[0][1] != "spaced" {
+			t.Fatalf("SELECT ' a ' = %+v, want [(' a ', 'spaced')]", selSpaced)
+		}
+		if res := c.SimpleQuery(`UPDATE ws_pk SET label = 'spaced-upd' WHERE id = ' a '`); res.err != nil {
+			t.Fatalf("UPDATE ' a ': %v", res.err)
+		}
+		selPlain := c.SimpleQuery(`SELECT label FROM ws_pk WHERE id = 'a'`)
+		if selPlain.err != nil || len(selPlain.rows) != 1 || selPlain.rows[0][0] != "plain" {
+			t.Fatalf("SELECT 'a' after UPDATE ' a ' = %+v, want [('plain')]", selPlain)
+		}
+		if res := c.SimpleQuery(`DELETE FROM ws_pk WHERE id = ' a '`); res.err != nil {
+			t.Fatalf("DELETE ' a ': %v", res.err)
+		}
+		selSpacedAfter := c.SimpleQuery(`SELECT id FROM ws_pk WHERE id = ' a '`)
+		if selSpacedAfter.err != nil || len(selSpacedAfter.rows) != 0 {
+			t.Fatalf("SELECT ' a ' after DELETE = %+v, want 0 rows", selSpacedAfter)
+		}
+		selPlainAfter := c.SimpleQuery(`SELECT id FROM ws_pk WHERE id = 'a'`)
+		if selPlainAfter.err != nil || len(selPlainAfter.rows) != 1 || selPlainAfter.rows[0][0] != "a" {
+			t.Fatalf("SELECT 'a' after DELETE ' a ' = %+v, want [('a')]", selPlainAfter)
+		}
+
+		// 6. Multiple inline CHECK constraints on a single column are all enforced.
+		if res := c.SimpleQuery(`CREATE TABLE multi_chk (id TEXT PRIMARY KEY, qty INT CHECK (qty > 0) CHECK (qty < 10))`); res.err != nil {
+			t.Fatalf("CREATE TABLE multi_chk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO multi_chk (id, qty) VALUES ('lo', -1)`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for qty=-1, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO multi_chk (id, qty) VALUES ('hi', 20)`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for qty=20, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO multi_chk (id, qty) VALUES ('ok', 5)`); res.err != nil {
+			t.Fatalf("expected qty=5 to succeed: %v", res.err)
+		}
 	})
 }
