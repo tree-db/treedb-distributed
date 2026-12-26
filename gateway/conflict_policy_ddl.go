@@ -848,7 +848,7 @@ func ApplyAsyncConflictPolicyDDL(ctx context.Context, store controlplane.Metadat
 		return nil, mapLocalityDDLError(err)
 	}
 	canonicalTarget := canonicalPolicyTarget(pol.Target)
-	if err := validateSchemaTargetMatch(schema, pol.Target, canonicalTarget); err != nil {
+	if err := validateSQLSchemaTargetMatch(schema, pol.Target, canonicalTarget); err != nil {
 		return nil, mapLocalityDDLError(err)
 	}
 	if err := ValidateAsyncConflictPolicyGuardrails(schema, pol.Forced); err != nil {
@@ -876,7 +876,7 @@ func ApplyCollectionConflictPolicy(ctx context.Context, store controlplane.Metad
 	if db := strings.TrimSpace(opts.Database); db != "" {
 		target = db + "." + coll
 	}
-	if err := validateSchemaTargetMatch(opts.Schema, target, coll); err != nil {
+	if err := validateCollectionSchemaTargetMatch(opts.Schema, target, coll); err != nil {
 		return nil, err
 	}
 	if err := ValidateAsyncConflictPolicyGuardrails(opts.Schema, opts.Force); err != nil {
@@ -887,7 +887,7 @@ func ApplyCollectionConflictPolicy(ctx context.Context, store controlplane.Metad
 	})
 }
 
-func validateSchemaTargetMatch(schema *TableSchemaConstraints, target, altName string) error {
+func validateSQLSchemaTargetMatch(schema *TableSchemaConstraints, target, altName string) error {
 	if schema == nil || schema.TableName == "" {
 		return nil
 	}
@@ -904,10 +904,21 @@ func validateSchemaTargetMatch(schema *TableSchemaConstraints, target, altName s
 	return nil
 }
 
-// GetAsyncConflictPolicy loads the persisted opt-in AsyncConflictPolicy for target.
-// Canonical records (`asyncmm:orders`) take precedence over legacy qualified
-// aliases (`asyncmm:public.orders`), while targets with leading or trailing
-// whitespace are never trimmed onto another table's policy.
+func validateCollectionSchemaTargetMatch(schema *TableSchemaConstraints, target, altName string) error {
+	if schema == nil || schema.TableName == "" {
+		return nil
+	}
+	if schema.TableName != target && (altName == "" || schema.TableName != altName) {
+		return fmt.Errorf("%w: schema constraints belong to %q, not target %q", ErrInvalidConflictPolicy, schema.TableName, target)
+	}
+	return nil
+}
+
+// GetAsyncConflictPolicy loads the persisted opt-in AsyncConflictPolicy for the
+// exact, case-sensitive target key (`asyncmm:<target>`). This preserves exact
+// database/collection case sensitivity for MongoDB and NativeWire targets.
+// For SQL table lookups that fold case and normalize optional `public.` schema
+// qualification, use GetSQLAsyncConflictPolicy.
 func GetAsyncConflictPolicy(ctx context.Context, store controlplane.MetadataStore, target string) (*AsyncConflictPolicy, error) {
 	if store == nil {
 		return nil, fmt.Errorf("%w: metadata store is nil", controlplane.ErrInvalidArgument)
@@ -922,42 +933,65 @@ func GetAsyncConflictPolicy(ctx context.Context, store controlplane.MetadataStor
 	if err != nil {
 		return nil, err
 	}
+	raw := st.PlacementPolicies[asyncPolicyTargetPrefix+target]
+	if raw == nil {
+		return nil, fmt.Errorf("%w: async conflict policy %q", controlplane.ErrNotFound, target)
+	}
+	pol, forced, err := decodeAsyncReadConsistency(raw.ReadConsistency)
+	if err != nil {
+		return nil, err
+	}
+	return &AsyncConflictPolicy{
+		Target: target, Policy: pol, Regions: append([]string(nil), raw.Regions...),
+		Forced: forced, Version: raw.Version, UpdatedAt: raw.UpdatedAt,
+	}, nil
+}
+
+// GetSQLAsyncConflictPolicy loads the persisted opt-in AsyncConflictPolicy for
+// a SQL table identifier, applying SQL case folding and optional `public.`
+// schema-alias normalization (`public.orders` <-> `orders`). Canonical records
+// (`asyncmm:orders`) take precedence over legacy `asyncmm:public.orders` entries.
+func GetSQLAsyncConflictPolicy(ctx context.Context, store controlplane.MetadataStore, sqlTable string) (*AsyncConflictPolicy, error) {
+	if store == nil {
+		return nil, fmt.Errorf("%w: metadata store is nil", controlplane.ErrInvalidArgument)
+	}
+	if strings.TrimSpace(sqlTable) == "" {
+		return nil, fmt.Errorf("%w: target is empty", controlplane.ErrInvalidArgument)
+	}
+	if sqlTable != strings.TrimSpace(sqlTable) {
+		return nil, fmt.Errorf("%w: async conflict policy %q", controlplane.ErrNotFound, sqlTable)
+	}
+	unquoted := sqlTable
+	if strings.ContainsRune(sqlTable, '"') {
+		unquoted = unquoteDDLIdent(sqlTable)
+		if unquoted == "" || unquoted != strings.TrimSpace(unquoted) {
+			return nil, fmt.Errorf("%w: async conflict policy %q", controlplane.ErrNotFound, sqlTable)
+		}
+	}
+	canon := canonicalPolicyTarget(unquoted)
+	st, _, err := store.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var (
 		raw            *controlplane.PlacementPolicy
 		resolvedTarget string
 	)
-	// Prefer canonical identity first so canonical SQL writes always shadow any
-	// legacy `public.` record regardless of which spelling the caller queries.
-	if canon := canonicalPolicyTarget(target); canon != "" {
+	if canon != "" {
 		if cand := st.PlacementPolicies[asyncPolicyTargetPrefix+canon]; cand != nil {
 			raw = cand
 			resolvedTarget = canon
 		}
 	}
-	if raw == nil {
-		if cand := st.PlacementPolicies[asyncPolicyTargetPrefix+target]; cand != nil {
-			raw = cand
-			resolvedTarget = target
-		}
-	}
-	if raw == nil {
-		lower := strings.ToLower(target)
-		if lower != target {
-			if cand := st.PlacementPolicies[asyncPolicyTargetPrefix+lower]; cand != nil {
-				raw = cand
-				resolvedTarget = lower
-			}
-		}
-	}
-	if raw == nil && !strings.Contains(target, ".") {
-		pubKey := "public." + strings.ToLower(target)
+	if raw == nil && !strings.Contains(canon, ".") {
+		pubKey := "public." + canon
 		if cand := st.PlacementPolicies[asyncPolicyTargetPrefix+pubKey]; cand != nil {
 			raw = cand
 			resolvedTarget = pubKey
 		}
 	}
 	if raw == nil {
-		return nil, fmt.Errorf("%w: async conflict policy %q", controlplane.ErrNotFound, target)
+		return nil, fmt.Errorf("%w: async conflict policy %q", controlplane.ErrNotFound, sqlTable)
 	}
 	pol, forced, err := decodeAsyncReadConsistency(raw.ReadConsistency)
 	if err != nil {
@@ -969,9 +1003,22 @@ func GetAsyncConflictPolicy(ctx context.Context, store controlplane.MetadataStor
 	}, nil
 }
 
-// IsAsyncActiveActive reports whether target explicitly opted into async active-active (default: false / strict ACID).
+// IsAsyncActiveActive reports whether exact target explicitly opted into async active-active (default: false / strict ACID).
 func IsAsyncActiveActive(ctx context.Context, store controlplane.MetadataStore, target string) (bool, error) {
 	_, err := GetAsyncConflictPolicy(ctx, store, target)
+	if err != nil {
+		if errors.Is(err, controlplane.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// IsSQLAsyncActiveActive reports whether a SQL table explicitly opted into
+// async active-active replication (default: false / strict ACID).
+func IsSQLAsyncActiveActive(ctx context.Context, store controlplane.MetadataStore, sqlTable string) (bool, error) {
+	_, err := GetSQLAsyncConflictPolicy(ctx, store, sqlTable)
 	if err != nil {
 		if errors.Is(err, controlplane.ErrNotFound) {
 			return false, nil

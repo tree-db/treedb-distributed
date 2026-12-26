@@ -1666,16 +1666,20 @@ func TestPGWire_AsyncConflictPolicyCanonicalTableIdentity(t *testing.T) {
 		if res := c.SimpleQuery(`ALTER TABLE public.orders_canon SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`); res.err != nil {
 			t.Fatalf("SET LOCALITY ASYNC public.orders_canon: %v", res.err)
 		}
-		p1, err := gateway.GetAsyncConflictPolicy(ctx, store, "orders_canon")
+		p1, err := gateway.GetSQLAsyncConflictPolicy(ctx, store, "orders_canon")
 		if err != nil || p1.Version != 1 || p1.Policy != asyncmm.ConflictPolicyLWWRow || p1.Target != "orders_canon" {
-			t.Fatalf("GetAsyncConflictPolicy(orders_canon) v1 = (%+v, %v)", p1, err)
+			t.Fatalf("GetSQLAsyncConflictPolicy(orders_canon) v1 = (%+v, %v)", p1, err)
 		}
 		if res := c.SimpleQuery(`ALTER TABLE orders_canon SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_FIELD)`); res.err != nil {
 			t.Fatalf("SET LOCALITY ASYNC orders_canon: %v", res.err)
 		}
-		p2, err := gateway.GetAsyncConflictPolicy(ctx, store, "public.orders_canon")
+		p2, err := gateway.GetSQLAsyncConflictPolicy(ctx, store, "public.orders_canon")
 		if err != nil || p2.Version != 2 || p2.Policy != asyncmm.ConflictPolicyLWWField || p2.Target != "orders_canon" {
-			t.Fatalf("GetAsyncConflictPolicy(public.orders_canon) v2 = (%+v, %v)", p2, err)
+			t.Fatalf("GetSQLAsyncConflictPolicy(public.orders_canon) v2 = (%+v, %v)", p2, err)
+		}
+		p2Upper, err := gateway.GetSQLAsyncConflictPolicy(ctx, store, "PUBLIC.ORDERS_CANON")
+		if err != nil || p2Upper.Version != 2 || p2Upper.Policy != asyncmm.ConflictPolicyLWWField || p2Upper.Target != "orders_canon" {
+			t.Fatalf("GetSQLAsyncConflictPolicy(PUBLIC.ORDERS_CANON) v2 = (%+v, %v)", p2Upper, err)
 		}
 	})
 
@@ -1696,14 +1700,14 @@ func TestPGWire_AsyncConflictPolicyCanonicalTableIdentity(t *testing.T) {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE public.dist_canon SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`); err != nil {
 			t.Fatalf("ALTER TABLE public.dist_canon: %v", err)
 		}
-		p1, err := gateway.GetAsyncConflictPolicy(ctx, store, "dist_canon")
+		p1, err := gateway.GetSQLAsyncConflictPolicy(ctx, store, "dist_canon")
 		if err != nil || p1.Version != 1 || p1.Target != "dist_canon" {
 			t.Fatalf("p1 = (%+v, %v)", p1, err)
 		}
 		if _, err := db.ExecContext(ctx, `ALTER TABLE dist_canon SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_FIELD)`); err != nil {
 			t.Fatalf("ALTER TABLE dist_canon: %v", err)
 		}
-		p2, err := gateway.GetAsyncConflictPolicy(ctx, store, "public.dist_canon")
+		p2, err := gateway.GetSQLAsyncConflictPolicy(ctx, store, "public.dist_canon")
 		if err != nil || p2.Version != 2 || p2.Policy != asyncmm.ConflictPolicyLWWField || p2.Target != "dist_canon" {
 			t.Fatalf("p2 = (%+v, %v)", p2, err)
 		}
@@ -1717,11 +1721,14 @@ func TestPGWire_AsyncConflictPolicyCanonicalTableIdentity(t *testing.T) {
 		}
 		_, wsErr := db.ExecContext(ctx, `ALTER TABLE " t " SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`)
 		assertDriverSQLState(t, wsErr, pgwire.SQLStateInvalidParameter, "quoted whitespace table rejected instead of overwriting t")
-		if _, err := gateway.GetAsyncConflictPolicy(ctx, store, "t"); !errors.Is(err, controlplane.ErrNotFound) {
-			t.Fatalf("GetAsyncConflictPolicy(t) after failed \" t \" policy = %v, want ErrNotFound", err)
+		if _, err := gateway.GetSQLAsyncConflictPolicy(ctx, store, "t"); !errors.Is(err, controlplane.ErrNotFound) {
+			t.Fatalf("GetSQLAsyncConflictPolicy(t) after failed \" t \" policy = %v, want ErrNotFound", err)
 		}
-		if _, err := gateway.GetAsyncConflictPolicy(ctx, store, " t "); !errors.Is(err, controlplane.ErrNotFound) {
-			t.Fatalf("GetAsyncConflictPolicy(\" t \") = %v, want ErrNotFound", err)
+		if _, err := gateway.GetSQLAsyncConflictPolicy(ctx, store, " t "); !errors.Is(err, controlplane.ErrNotFound) {
+			t.Fatalf("GetSQLAsyncConflictPolicy(\" t \") = %v, want ErrNotFound", err)
+		}
+		if _, err := gateway.GetSQLAsyncConflictPolicy(ctx, store, `" t "`); !errors.Is(err, controlplane.ErrNotFound) {
+			t.Fatalf(`GetSQLAsyncConflictPolicy("\" t \"") = %v, want ErrNotFound`, err)
 		}
 
 		// ApplyAsyncConflictPolicyDDL and SQL connector share canonical target for public.alias_tbl <-> alias_tbl.
@@ -1735,10 +1742,14 @@ func TestPGWire_AsyncConflictPolicyCanonicalTableIdentity(t *testing.T) {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE alias_tbl SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_FIELD)`); err != nil {
 			t.Fatalf("SQL ALTER TABLE alias_tbl: %v", err)
 		}
-		for _, lookup := range []string{"alias_tbl", "public.alias_tbl"} {
-			got, gerr := gateway.GetAsyncConflictPolicy(ctx, store, lookup)
+		for _, lookup := range []string{"alias_tbl", "public.alias_tbl", "PUBLIC.ALIAS_TBL"} {
+			got, gerr := gateway.GetSQLAsyncConflictPolicy(ctx, store, lookup)
 			if gerr != nil || got.Version != 2 || got.Policy != asyncmm.ConflictPolicyLWWField || got.Target != "alias_tbl" {
-				t.Fatalf("GetAsyncConflictPolicy(%q) = (%+v, %v), want v2 LWW_FIELD alias_tbl", lookup, got, gerr)
+				t.Fatalf("GetSQLAsyncConflictPolicy(%q) = (%+v, %v), want v2 LWW_FIELD alias_tbl", lookup, got, gerr)
+			}
+			active, aerr := gateway.IsSQLAsyncActiveActive(ctx, store, lookup)
+			if aerr != nil || !active {
+				t.Fatalf("IsSQLAsyncActiveActive(%q) = (%v, %v), want true", lookup, active, aerr)
 			}
 		}
 
@@ -1763,9 +1774,9 @@ func TestPGWire_AsyncConflictPolicyCanonicalTableIdentity(t *testing.T) {
 			t.Fatalf("seed legacy public.legacy_tbl policy: %v", err)
 		}
 		for _, lookup := range []string{"legacy_tbl", "public.legacy_tbl"} {
-			got, gerr := gateway.GetAsyncConflictPolicy(ctx, store, lookup)
+			got, gerr := gateway.GetSQLAsyncConflictPolicy(ctx, store, lookup)
 			if gerr != nil || got.Policy != asyncmm.ConflictPolicyLWWRow {
-				t.Fatalf("legacy GetAsyncConflictPolicy(%q) = (%+v, %v)", lookup, got, gerr)
+				t.Fatalf("legacy GetSQLAsyncConflictPolicy(%q) = (%+v, %v)", lookup, got, gerr)
 			}
 		}
 		if _, err := db.ExecContext(ctx, `CREATE TABLE legacy_tbl (id TEXT PRIMARY KEY, val TEXT)`); err != nil {
@@ -1775,10 +1786,76 @@ func TestPGWire_AsyncConflictPolicyCanonicalTableIdentity(t *testing.T) {
 			t.Fatalf("SQL update legacy_tbl: %v", err)
 		}
 		for _, lookup := range []string{"legacy_tbl", "public.legacy_tbl"} {
-			got, gerr := gateway.GetAsyncConflictPolicy(ctx, store, lookup)
+			got, gerr := gateway.GetSQLAsyncConflictPolicy(ctx, store, lookup)
 			if gerr != nil || got.Policy != asyncmm.ConflictPolicyLWWField || got.Target != "legacy_tbl" {
-				t.Fatalf("post-update GetAsyncConflictPolicy(%q) = (%+v, %v), want LWW_FIELD legacy_tbl", lookup, got, gerr)
+				t.Fatalf("post-update GetSQLAsyncConflictPolicy(%q) = (%+v, %v), want LWW_FIELD legacy_tbl", lookup, got, gerr)
 			}
+		}
+	})
+
+	t.Run("CollectionCaseSensitivity", func(t *testing.T) {
+		store := seedThreeRegionStore(t)
+
+		// Configure only lowercase "app.orders" via MongoDB/NativeWire collection API.
+		if _, err := gateway.ApplyCollectionConflictPolicy(ctx, store, gateway.CollectionConflictPolicyOptions{
+			Database:   "app",
+			Collection: "orders",
+			Policy:     "lww_row",
+		}); err != nil {
+			t.Fatalf("ApplyCollectionConflictPolicy(app.orders): %v", err)
+		}
+
+		// Exact GetAsyncConflictPolicy / IsAsyncActiveActive must NOT fold "app.Orders" onto "app.orders".
+		if active, err := gateway.IsAsyncActiveActive(ctx, store, "app.orders"); err != nil || !active {
+			t.Fatalf("IsAsyncActiveActive(app.orders) = (%v, %v), want true", active, err)
+		}
+		if active, err := gateway.IsAsyncActiveActive(ctx, store, "app.Orders"); err != nil || active {
+			t.Fatalf("IsAsyncActiveActive(app.Orders) = (%v, %v), want false", active, err)
+		}
+		if _, err := gateway.GetAsyncConflictPolicy(ctx, store, "app.Orders"); !errors.Is(err, controlplane.ErrNotFound) {
+			t.Fatalf("GetAsyncConflictPolicy(app.Orders) = %v, want ErrNotFound", err)
+		}
+
+		// Mismatched schema casing for collection target must fail closed.
+		if _, err := gateway.ApplyCollectionConflictPolicy(ctx, store, gateway.CollectionConflictPolicyOptions{
+			Database:   "app",
+			Collection: "Orders",
+			Policy:     "crdt",
+			Schema:     &gateway.TableSchemaConstraints{TableName: "app.orders"},
+		}); !errors.Is(err, gateway.ErrInvalidConflictPolicy) {
+			t.Fatalf("expected ErrInvalidConflictPolicy on mismatched collection schema case, got %v", err)
+		}
+
+		// Configuring a distinct policy on "app.Orders" keeps both collections independent.
+		if _, err := gateway.ApplyCollectionConflictPolicy(ctx, store, gateway.CollectionConflictPolicyOptions{
+			Database:   "app",
+			Collection: "Orders",
+			Policy:     "crdt",
+		}); err != nil {
+			t.Fatalf("ApplyCollectionConflictPolicy(app.Orders): %v", err)
+		}
+		lowerPol, err := gateway.GetAsyncConflictPolicy(ctx, store, "app.orders")
+		if err != nil || lowerPol.Policy != asyncmm.ConflictPolicyLWWRow || lowerPol.Target != "app.orders" {
+			t.Fatalf("GetAsyncConflictPolicy(app.orders) = (%+v, %v), want LWW_ROW app.orders", lowerPol, err)
+		}
+		upperPol, err := gateway.GetAsyncConflictPolicy(ctx, store, "app.Orders")
+		if err != nil || upperPol.Policy != asyncmm.ConflictPolicyCRDT || upperPol.Target != "app.Orders" {
+			t.Fatalf("GetAsyncConflictPolicy(app.Orders) = (%+v, %v), want CRDT app.Orders", upperPol, err)
+		}
+
+		// Collection in database "public" must NOT be aliased by exact GetAsyncConflictPolicy("coll_pub").
+		if _, err := gateway.ApplyCollectionConflictPolicy(ctx, store, gateway.CollectionConflictPolicyOptions{
+			Database:   "public",
+			Collection: "coll_pub",
+			Policy:     "lww_field",
+		}); err != nil {
+			t.Fatalf("ApplyCollectionConflictPolicy(public.coll_pub): %v", err)
+		}
+		if active, err := gateway.IsAsyncActiveActive(ctx, store, "coll_pub"); err != nil || active {
+			t.Fatalf("IsAsyncActiveActive(coll_pub) = (%v, %v), want false", active, err)
+		}
+		if got, err := gateway.GetAsyncConflictPolicy(ctx, store, "public.coll_pub"); err != nil || got.Policy != asyncmm.ConflictPolicyLWWField || got.Target != "public.coll_pub" {
+			t.Fatalf("GetAsyncConflictPolicy(public.coll_pub) = (%+v, %v), want LWW_FIELD public.coll_pub", got, err)
 		}
 	})
 }
