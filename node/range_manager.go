@@ -802,15 +802,13 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 	}
 
 	rm.mu.Lock()
-	delete(rm.mountingSpans, desc.RangeID)
-	delete(rm.mountingDone, desc.RangeID)
 	if rm.closed {
-		rm.activeSpans.remove(descClone.StartKey, desc.RangeID)
 		rm.mu.Unlock()
-		close(mountDone)
 		_ = host.Close()
 		return nil, virtuallog.ErrClosed
 	}
+	delete(rm.mountingSpans, desc.RangeID)
+	delete(rm.mountingDone, desc.RangeID)
 	rm.rangesByID[desc.RangeID] = mr
 	rm.rangesByPartID[partID] = mr
 	rm.activeSpans.setState(descClone.StartKey, desc.RangeID, rangeSpanMounted)
@@ -901,6 +899,13 @@ func (rm *RangeManager) UpdateRangeBounds(rangeID rangedir.RangeID, startKey, en
 	if !ok {
 		rm.mu.Unlock()
 		return tcp.ErrRangeNotFound
+	}
+	if newEpoch > 0 {
+		if newEpoch < mr.desc.RangeEpoch || (mr.host != nil && newEpoch < mr.host.RangeEpoch()) {
+			rm.mu.Unlock()
+			return fmt.Errorf("%w: range %d cannot roll back epoch %d -> %d",
+				rangedir.ErrStaleRangeEpoch, rangeID, mr.desc.RangeEpoch, newEpoch)
+		}
 	}
 	oldStart := mr.desc.StartKey
 	oldEnd := mr.desc.EndKey
@@ -1002,9 +1007,10 @@ func (rm *RangeManager) BootSplitRight(ctx context.Context, left, right rangedir
 			}
 		}
 
+		isLearner := slices.Contains(right.Learners, rm.nodeID)
 		role := virtuallog.RoleFollower
 		switch {
-		case slices.Contains(right.Learners, rm.nodeID):
+		case isLearner:
 			role = virtuallog.RoleFollower
 		case leftHost != nil:
 			role = leftHost.Role()
@@ -1016,6 +1022,7 @@ func (rm *RangeManager) BootSplitRight(ctx context.Context, left, right rangedir
 			Descriptor:       right,
 			Role:             role,
 			AutoStartTailing: role == virtuallog.RoleFollower,
+			Join:             isLearner,
 		})
 		if err != nil {
 			if existing := rm.Host(right.RangeID); existing != nil {
@@ -1227,11 +1234,6 @@ func (rm *RangeManager) Close() error {
 	if rm.bgCancel != nil {
 		rm.bgCancel()
 	}
-	rm.mu.Unlock()
-
-	rm.bgWG.Wait()
-
-	rm.mu.Lock()
 	mounted := make([]*managedRange, 0, len(rm.rangesByID))
 	for id, mr := range rm.rangesByID {
 		mounted = append(mounted, mr)
@@ -1239,15 +1241,15 @@ func (rm *RangeManager) Close() error {
 		delete(rm.rangesByPartID, mr.partID)
 		rm.activeSpans.remove(mr.desc.StartKey, id)
 	}
+	inFlightMounts := make([]chan struct{}, 0, len(rm.mountingDone))
+	for _, ch := range rm.mountingDone {
+		inFlightMounts = append(inFlightMounts, ch)
+	}
 	inFlightRemovals := make([]chan struct{}, 0, len(rm.removingDone))
 	for _, ch := range rm.removingDone {
 		inFlightRemovals = append(inFlightRemovals, ch)
 	}
 	rm.mu.Unlock()
-
-	for _, ch := range inFlightRemovals {
-		<-ch
-	}
 
 	var firstErr error
 	record := func(err error) {
@@ -1269,6 +1271,15 @@ func (rm *RangeManager) Close() error {
 	if rm.raftTransport != nil {
 		record(rm.raftTransport.Close())
 	}
+
+	rm.bgWG.Wait()
+	for _, ch := range inFlightMounts {
+		<-ch
+	}
+	for _, ch := range inFlightRemovals {
+		<-ch
+	}
+
 	if rm.walStore != nil {
 		record(rm.walStore.Close())
 	}

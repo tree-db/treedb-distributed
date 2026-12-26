@@ -33,6 +33,7 @@ import (
 
 const (
 	headerRangeAdminHop      = "X-TreeDB-Range-Admin-Hop"
+	headerRangeKVHop         = "X-TreeDB-Range-KV-Hop"
 	defaultReconcilePassWait = 2 * time.Second
 	errCodeConflict          = "conflict"
 	errCodeNotImplemented    = "not_implemented"
@@ -322,34 +323,116 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 		}
 	}
 
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
 	// Phase A: Retire locally mounted ranges no longer active on this node.
-	// Drain before unmounting so sealed merge right-ranges flush all committed
-	// entries into SharedDB before the surviving left-range applies MergeBarrier.
+	// For a merged right range (overlapping a surviving local active range),
+	// NEVER unmount until the right range has drained AND the surviving left
+	// range has verified/applied MergeBarrier (persisting Retired+MergedInto in
+	// LocalRangeMeta or widening its PartitionHost bounds past the merge epoch).
+	// Keeping the right host mounted on transient lag/sync errors prevents
+	// permanent ErrRightRangeNotDrained wedging on lagging replicas.
 	mounted := n.rangeMgr.MountedDescriptors()
 	for _, m := range mounted {
 		if _, keep := localActive[m.RangeID]; keep {
 			continue
 		}
-		if h := n.rangeMgr.Host(m.RangeID); h != nil {
-			_, _ = h.SyncOnce(ctx)
-		}
-		overlapsSurviving := false
+		var overlapping []rangedir.RangeDescriptor
 		for _, d := range localActive {
 			if d.OverlapsSpan(m.StartKey, m.EndKey) {
-				overlapsSurviving = true
-				break
+				overlapping = append(overlapping, d)
 			}
 		}
-		if overlapsSurviving {
-			// Merged into a surviving local range: unmount WITHOUT purging keys!
-			_ = n.rangeMgr.UnmountRange(ctx, m.RangeID)
-		} else {
-			_ = n.rangeMgr.RemoveRange(ctx, m.RangeID)
+		if len(overlapping) == 0 {
+			if err := n.rangeMgr.RemoveRange(ctx, m.RangeID); err != nil {
+				recordErr(err)
+			}
+			continue
+		}
+
+		// Guard against retiring an unpublished split child! SplitCoordinator
+		// boots the right child locally (and OnSplitApplied can boot it
+		// asynchronously on replicas) BEFORE CommitSplitDescriptors publishes
+		// to _meta. A pre-publication snapshot still lists the parent at an
+		// older RangeEpoch overlapping the new child.
+		isUnpublishedSplitChild := false
+		for _, d := range overlapping {
+			if m.RangeEpoch > d.RangeEpoch {
+				isUnpublishedSplitChild = true
+				break
+			}
+			if lh := n.rangeMgr.Host(d.RangeID); lh != nil {
+				if ps, ok := lh.PendingSplitBarrier(); ok && ps.NewRangeID == uint64(m.RangeID) {
+					isUnpublishedSplitChild = true
+					break
+				}
+				if lh.RangeEpoch() > d.RangeEpoch {
+					isUnpublishedSplitChild = true
+					break
+				}
+			}
+		}
+		if isUnpublishedSplitChild {
+			continue
+		}
+
+		isMergeRetiredLocally := func() bool {
+			if meta, found, merr := virtuallog.ReadLocalRangeMeta(n.rangeMgr.DB(), m.PartitionID()); merr == nil && found && meta.Retired && meta.MergedInto != nil {
+				return true
+			}
+			for _, d := range overlapping {
+				lh := n.rangeMgr.Host(d.RangeID)
+				if lh == nil || lh.RangeEpoch() < d.RangeEpoch {
+					continue
+				}
+				lb, ok := lh.RangeBounds()
+				if ok && bytes.Compare(lb.StartKey, m.StartKey) <= 0 && rangedir.CompareRangeEnd(lb.EndKey, m.EndKey) >= 0 {
+					return true
+				}
+			}
+			return false
+		}
+
+		if !isMergeRetiredLocally() {
+			if rh := n.rangeMgr.Host(m.RangeID); rh != nil {
+				if _, syncErr := rh.SyncOnce(ctx); syncErr != nil {
+					recordErr(syncErr)
+					continue
+				}
+			}
+			for _, d := range overlapping {
+				lh := n.rangeMgr.Host(d.RangeID)
+				if lh == nil {
+					continue
+				}
+				if _, syncErr := lh.SyncOnce(ctx); syncErr != nil {
+					recordErr(syncErr)
+				}
+			}
+		}
+
+		if !isMergeRetiredLocally() {
+			recordErr(fmt.Errorf("node: deferring unmount of merged range %d until surviving range applies MergeBarrier", m.RangeID))
+			continue
+		}
+
+		// Merged into a surviving local range and verified drained/applied:
+		// unmount WITHOUT purging keys!
+		if err := n.rangeMgr.UnmountRange(ctx, m.RangeID); err != nil {
+			recordErr(err)
 		}
 	}
 
 	// Phase B: Sync and update bounds/epochs on already-mounted ranges BEFORE
 	// mounting newly split children so activeSpans never sees stale overlaps.
+	// Never roll back a host whose locally applied barrier epoch is already
+	// ahead of this catalog snapshot, and never advance a host's epoch past an
+	// unapplied split/merge barrier.
 	var hasPendingBarrier bool
 	for _, desc := range active {
 		if _, isRep := localActive[desc.RangeID]; !isRep {
@@ -359,20 +442,66 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 		if host == nil {
 			continue
 		}
+		if host.RangeEpoch() > desc.RangeEpoch {
+			// Local host already applied a newer SplitBarrier/MergeBarrier
+			// ahead of this catalog snapshot; never roll it back.
+			if _, ok := host.PendingSplitBarrier(); ok {
+				hasPendingBarrier = true
+			} else if _, ok := host.PendingMergeBarrier(); ok {
+				hasPendingBarrier = true
+			} else if _, ok := host.FrozenForMergeState(); ok {
+				hasPendingBarrier = true
+			}
+			continue
+		}
 		curBounds, hasBounds := host.RangeBounds()
 		boundsChanged := !hasBounds ||
 			!bytes.Equal(curBounds.StartKey, desc.StartKey) ||
 			!bytes.Equal(curBounds.EndKey, desc.EndKey)
 		epochBehind := host.RangeEpoch() < desc.RangeEpoch
 		if boundsChanged || epochBehind {
-			_, _ = host.SyncOnce(ctx)
+			if _, syncErr := host.SyncOnce(ctx); syncErr != nil {
+				// If a restarted lagging replica hit ErrRightRangeNotDrained
+				// because the retired merge source was not mounted at startup,
+				// transiently reopen and drain that merge source from its
+				// persisted LocalRangeMeta so MergeBarrier can apply cleanly.
+				if errors.Is(syncErr, virtuallog.ErrRightRangeNotDrained) {
+					if reopenErr := n.reopenAndDrainMissingMergeSource(ctx, desc, syncErr); reopenErr == nil {
+						_, syncErr = host.SyncOnce(ctx)
+					}
+				}
+				if syncErr != nil {
+					recordErr(syncErr)
+					continue
+				}
+			}
+			// Re-check after SyncOnce: if SyncOnce applied a barrier strictly
+			// newer than this catalog snapshot, do NOT roll back to desc.
+			if host.RangeEpoch() > desc.RangeEpoch {
+				if _, ok := host.PendingSplitBarrier(); ok {
+					hasPendingBarrier = true
+				} else if _, ok := host.PendingMergeBarrier(); ok {
+					hasPendingBarrier = true
+				}
+				continue
+			}
+			curBounds, hasBounds = host.RangeBounds()
+			if boundsChanged && (!hasBounds ||
+				!bytes.Equal(curBounds.StartKey, desc.StartKey) ||
+				!bytes.Equal(curBounds.EndKey, desc.EndKey) ||
+				host.RangeEpoch() < desc.RangeEpoch) {
+				recordErr(fmt.Errorf("node: range %d barrier not yet applied locally (epoch=%d want=%d)", desc.RangeID, host.RangeEpoch(), desc.RangeEpoch))
+				continue
+			}
 			if ps, ok := host.PendingSplitBarrier(); ok && desc.RangeEpoch >= ps.NextRangeEpoch {
 				_ = host.MarkSplitPublished(ctx, desc.RangeEpoch)
 			}
 			if pm, ok := host.PendingMergeBarrier(); ok && desc.RangeEpoch >= pm.NextRangeEpoch {
 				_ = host.MarkMergePublished(ctx, desc.RangeEpoch)
 			}
-			_ = n.rangeMgr.UpdateRangeBounds(desc.RangeID, desc.StartKey, desc.EndKey, desc.RangeEpoch)
+			if err := n.rangeMgr.UpdateRangeBounds(desc.RangeID, desc.StartKey, desc.EndKey, desc.RangeEpoch); err != nil && !errors.Is(err, rangedir.ErrStaleRangeEpoch) {
+				recordErr(err)
+			}
 		} else if host.Role() == virtuallog.RolePrimary {
 			// Keep non-leader RolePrimary replicas continuously synced with Raft.
 			_, _ = host.SyncOnce(ctx)
@@ -402,39 +531,150 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 	if len(toMount) == 1 {
 		desc := toMount[0]
 		role := n.rangeMountRole(desc)
-		_, _ = n.rangeMgr.MountRange(ctx, MountRangeConfig{
+		isLearner := slices.Contains(desc.Learners, n.cfg.NodeID)
+		if _, merr := n.rangeMgr.MountRange(ctx, MountRangeConfig{
 			Descriptor:       desc,
 			Role:             role,
 			AutoStartTailing: role == virtuallog.RoleFollower,
-		})
+			Join:             isLearner,
+		}); merr != nil {
+			recordErr(merr)
+		}
 	} else if len(toMount) > 1 {
-		var mountWG sync.WaitGroup
+		var (
+			mountWG sync.WaitGroup
+			errMu   sync.Mutex
+		)
 		for _, desc := range toMount {
 			d := desc
 			role := n.rangeMountRole(d)
+			isLearner := slices.Contains(d.Learners, n.cfg.NodeID)
 			mountWG.Add(1)
 			go func() {
 				defer mountWG.Done()
-				_, _ = n.rangeMgr.MountRange(ctx, MountRangeConfig{
+				if _, merr := n.rangeMgr.MountRange(ctx, MountRangeConfig{
 					Descriptor:       d,
 					Role:             role,
 					AutoStartTailing: role == virtuallog.RoleFollower,
-				})
+					Join:             isLearner,
+				}); merr != nil {
+					errMu.Lock()
+					recordErr(merr)
+					errMu.Unlock()
+				}
 			}()
 		}
 		mountWG.Wait()
 	}
 
 	// Phase D: Heal any crash-interrupted pending barriers on the MetaRaft leader
-	// and refresh the lock-free RangeCache.
+	// and refresh the lock-free RangeCache via version-/epoch-aware merge so
+	// concurrent splits/merges are never overwritten by an older snapshot.
 	if hasPendingBarrier && n.metaStore.IsLeader() && n.splitCoord != nil {
 		_ = n.splitCoord.RecoverAllPending(ctx)
-		if refreshed, _, rerr := n.rangeDir.Snapshot(ctx); rerr == nil && len(refreshed) > 0 {
-			active = refreshed
-		}
 	}
-	_ = n.rangeCache.ReplaceAll(active)
-	return nil
+	if n.rangeCache != nil {
+		_ = n.rangeCache.Refresh(ctx)
+	}
+	return firstErr
+}
+
+// reopenAndDrainMissingMergeSource handles a lagging replica that restarted
+// after CommitMergeDescriptors already removed the right merge source from _meta:
+// parses the missing right partition ID from ErrRightRangeNotDrained, checks its
+// persisted LocalRangeMeta in SharedDB, temporarily opens its Safekeeper loglet
+// & PartitionHost (without conflicting with activeSpans) to drain up to the
+// sealed watermark, and closes the temporary host so the surviving left range
+// can apply MergeBarrier cleanly.
+func (n *Node) reopenAndDrainMissingMergeSource(ctx context.Context, surviving rangedir.RangeDescriptor, drainErr error) error {
+	partID, ok := extractMissingMergeRightPartitionID(drainErr)
+	if !ok {
+		return drainErr
+	}
+	rightID, ok := parseRangeIDFromPart(partID)
+	if !ok {
+		return drainErr
+	}
+	if existing := n.rangeMgr.Host(rightID); existing != nil {
+		_, err := existing.SyncOnce(ctx)
+		return err
+	}
+	meta, found, err := virtuallog.ReadLocalRangeMeta(n.rangeMgr.DB(), partID)
+	if err != nil || !found {
+		return drainErr
+	}
+	voters := append([]uint64(nil), surviving.Voters...)
+	if len(voters) == 0 {
+		voters = []uint64{n.cfg.NodeID}
+	}
+	consensusEpoch := surviving.ConsensusEpoch
+	if consensusEpoch == 0 {
+		consensusEpoch = 1
+	}
+	skLoglet, err := n.rangeMgr.Engine().OpenLoglet(ctx, safekeeper.Config{
+		PartitionID:   partID,
+		Epoch:         consensusEpoch,
+		NodeIDs:       voters,
+		LocalNodeID:   n.cfg.NodeID,
+		TickInterval:  n.cfg.TickInterval,
+		ElectionTick:  n.cfg.ElectionTick,
+		HeartbeatTick: n.cfg.HeartbeatTick,
+		Transport:     n.rangeMgr.RaftTransport(),
+		PeerAddrs:     filterRemotePeers(n.cfg.NodeID, n.cfg.Peers),
+		Join:          slices.Contains(surviving.Learners, n.cfg.NodeID),
+	})
+	if err != nil {
+		return err
+	}
+	bounds := meta.Bounds.Clone()
+	tmpHost, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:            partID,
+		OwnerID:                n.cfg.OwnerID,
+		SharedDB:               n.rangeMgr.DB(),
+		RangeBounds:            &bounds,
+		RangeEpoch:             meta.RangeEpoch,
+		Loglet:                 &compactionBridgingLoglet{inner: skLoglet},
+		ApplyFuncFactory:       n.makeNodeApplyFunc,
+		CanBatchApply:          canBatchKVCommand,
+		AllowNoSnapshotBackend: true,
+	}, virtuallog.ReplicaOptions{AutoStartTailing: false})
+	if err != nil {
+		_ = skLoglet.Close()
+		return err
+	}
+	_, syncErr := tmpHost.SyncOnce(ctx)
+	_ = tmpHost.Close()
+	return syncErr
+}
+
+func extractMissingMergeRightPartitionID(err error) (string, bool) {
+	if err == nil {
+		return "", false
+	}
+	msg := err.Error()
+	const marker = `right "`
+	idx := strings.Index(msg, marker)
+	if idx < 0 {
+		return "", false
+	}
+	rest := msg[idx+len(marker):]
+	end := strings.IndexByte(rest, '"')
+	if end <= 0 {
+		return "", false
+	}
+	return rest[:end], true
+}
+
+func parseRangeIDFromPart(partID string) (rangedir.RangeID, bool) {
+	const prefix = "range-"
+	if !strings.HasPrefix(partID, prefix) {
+		return 0, false
+	}
+	id, err := strconv.ParseUint(partID[len(prefix):], 10, 64)
+	if err != nil || id == 0 {
+		return 0, false
+	}
+	return rangedir.RangeID(id), true
 }
 
 // --- multiRangeGatewayProvider (gateway.HostProvider) ---
@@ -800,7 +1040,7 @@ func (n *Node) handleV1Ranges(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(active) > 0 && n.rangeCache != nil {
-		_ = n.rangeCache.ReplaceAll(active)
+		_ = n.rangeCache.Refresh(r.Context())
 	}
 	writeJSON(w, http.StatusOK, rangesListResponse{
 		CatalogVersion: ver,
@@ -1069,6 +1309,247 @@ func (n *Node) handleMultiRangeKVGet(w http.ResponseWriter, r *http.Request, key
 	_, _ = w.Write(val)
 }
 
+type rangeKVForwardRequest struct {
+	Key            string `json:"key"`
+	Op             string `json:"op"`
+	Value          []byte `json:"value,omitempty"`
+	IdempotencyKey string `json:"idempotency_key"`
+	ExpectedEpoch  uint64 `json:"expected_epoch,omitempty"`
+}
+
+const maxMultiRangeKVSubmitRetries = 12
+
+func (n *Node) submitMultiRangeKV(
+	ctx context.Context,
+	op kvOp,
+	key string,
+	val []byte,
+	idemKey string,
+	allowForward bool,
+) (virtuallog.AppendResult, rangedir.RangeDescriptor, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	payload, err := encodeKVCommand(op, key, val)
+	if err != nil {
+		return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, err
+	}
+	dbKey := makeKVDBKey(key)
+	var lastErr error
+	for attempt := 0; attempt <= maxMultiRangeKVSubmitRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, err
+		}
+		desc, err := n.rangeCache.Resolve(ctx, dbKey)
+		if err != nil {
+			return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, err
+		}
+		host := n.rangeMgr.Host(desc.RangeID)
+		if host != nil && host.Role() == virtuallog.RolePrimary {
+			res, perr := host.ProposeWithRangeCheck(ctx, desc.RangeEpoch, dbKey, idemKey, payload, nil)
+			if perr == nil {
+				return res, desc, nil
+			}
+			lastErr = perr
+			if n.rangeRouter != nil && n.rangeRouter.ApplyMismatchError(desc, perr) {
+				nextDesc, ok := n.rangeCache.Lookup(dbKey)
+				if !ok || (nextDesc.RangeID == desc.RangeID && nextDesc.RangeEpoch == desc.RangeEpoch) {
+					_ = n.rangeCache.Refresh(ctx)
+				}
+				continue
+			}
+			if errors.Is(perr, virtuallog.ErrRangeEpochMismatch) ||
+				errors.Is(perr, virtuallog.ErrRangeRetired) ||
+				errors.Is(perr, virtuallog.ErrPendingBarrierUnpublished) {
+				_ = n.rangeCache.Refresh(ctx)
+				continue
+			}
+			if !allowForward || (!errors.Is(perr, virtuallog.ErrNotLeader) && !errors.Is(perr, virtuallog.ErrReadOnlyReplica)) {
+				return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, perr
+			}
+		}
+		if !allowForward {
+			if lastErr != nil {
+				return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, lastErr
+			}
+			return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, virtuallog.ErrReadOnlyReplica
+		}
+
+		// Local node is a follower or non-replica for desc: forward using the
+		// typed /v1/ranges/kv-submit endpoint rather than gateway's 0x47-only
+		// /v1/gateway/submit receiver.
+		res, fwdDesc, ferr := n.forwardMultiRangeKV(ctx, desc, op, key, val, idemKey)
+		if ferr == nil {
+			return res, fwdDesc, nil
+		}
+		lastErr = ferr
+		if errors.Is(ferr, virtuallog.ErrRangeEpochMismatch) || errors.Is(ferr, rangedir.ErrRangeEpochMismatch) {
+			_ = n.rangeCache.Refresh(ctx)
+			continue
+		}
+		return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, ferr
+	}
+	if lastErr == nil {
+		lastErr = virtuallog.ErrRangeEpochMismatch
+	}
+	return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, lastErr
+}
+
+func (n *Node) forwardMultiRangeKV(
+	ctx context.Context,
+	desc rangedir.RangeDescriptor,
+	op kvOp,
+	key string,
+	val []byte,
+	idemKey string,
+) (virtuallog.AppendResult, rangedir.RangeDescriptor, error) {
+	opName := "put"
+	if op == kvOpDelete {
+		opName = "delete"
+	}
+	body, err := json.Marshal(rangeKVForwardRequest{
+		Key:            key,
+		Op:             opName,
+		Value:          val,
+		IdempotencyKey: idemKey,
+		ExpectedEpoch:  desc.RangeEpoch,
+	})
+	if err != nil {
+		return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, err
+	}
+
+	cands, _ := (*multiRangeGatewayProvider)(n).PrimaryCandidates(ctx, desc.PartitionID(), false)
+	if len(cands) == 0 {
+		return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, virtuallog.ErrNotLeader
+	}
+
+	var lastErr error
+	for _, baseURL := range cands {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v1/ranges/kv-submit", bytes.NewReader(body))
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set(headerRangeKVHop, "1")
+
+		resp, derr := n.forwardClient.Do(req)
+		if derr != nil {
+			lastErr = derr
+			continue
+		}
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, defaultAdminMaxBodyBytes))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode == http.StatusOK {
+			var kvResp KVWriteResponse
+			if uerr := json.Unmarshal(respBody, &kvResp); uerr != nil {
+				return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, uerr
+			}
+			outDesc := desc
+			if ridStr := resp.Header.Get("X-TreeDB-Range-ID"); ridStr != "" {
+				if rid, perr := strconv.ParseUint(ridStr, 10, 64); perr == nil && rid > 0 {
+					outDesc.RangeID = rangedir.RangeID(rid)
+				}
+			}
+			return virtuallog.AppendResult{
+				Watermark: kvResp.Watermark,
+				Duplicate: kvResp.Duplicate,
+			}, outDesc, nil
+		}
+		if resp.StatusCode == http.StatusConflict {
+			return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, virtuallog.ErrRangeEpochMismatch
+		}
+		lastErr = fmt.Errorf("forward range kv submit to %s: HTTP %d: %s", baseURL, resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	if lastErr == nil {
+		lastErr = virtuallog.ErrNotLeader
+	}
+	return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, lastErr
+}
+
+func (n *Node) handleV1RangesKVSubmit(w http.ResponseWriter, r *http.Request) {
+	if !n.cfg.MultiRange || n.rangeMgr == nil || n.rangeCache == nil {
+		writeAPIError(w, http.StatusNotImplemented, errCodeNotImplemented, "multi-range mode (-multi-range) is not enabled on this node")
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+	rawBody, err := n.readRawAdminBody(w, r, n.cfg.MaxBodyBytes+defaultAdminMaxBodyBytes)
+	if err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	var req rangeKVForwardRequest
+	if err := decodeSingleJSON(rawBody, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if req.Key == "" || strings.TrimSpace(req.IdempotencyKey) == "" {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "key and idempotency_key are required")
+		return
+	}
+	var op kvOp
+	switch req.Op {
+	case "put":
+		op = kvOpPut
+	case "delete":
+		op = kvOpDelete
+	default:
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("unsupported op %q", req.Op))
+		return
+	}
+
+	dbKey := makeKVDBKey(req.Key)
+	desc, err := n.rangeCache.Resolve(r.Context(), dbKey)
+	if err != nil {
+		n.writeRangeAdminError(w, err)
+		return
+	}
+	if req.ExpectedEpoch > 0 && desc.RangeEpoch != req.ExpectedEpoch {
+		writeAPIError(w, http.StatusConflict, errCodeConflict, fmt.Sprintf("expected range epoch %d != actual %d", req.ExpectedEpoch, desc.RangeEpoch))
+		return
+	}
+	host := n.rangeMgr.Host(desc.RangeID)
+	if host == nil || host.Role() != virtuallog.RolePrimary {
+		writeAPIError(w, http.StatusConflict, errCodeReadOnlyReplica, fmt.Sprintf("node %d is not primary for range %d", n.cfg.NodeID, desc.RangeID))
+		return
+	}
+	payload, err := encodeKVCommand(op, req.Key, req.Value)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	expectedEpoch := req.ExpectedEpoch
+	if expectedEpoch == 0 {
+		expectedEpoch = desc.RangeEpoch
+	}
+	res, err := host.ProposeWithRangeCheck(r.Context(), expectedEpoch, dbKey, req.IdempotencyKey, payload, nil)
+	if err != nil {
+		if n.rangeRouter != nil {
+			n.rangeRouter.ApplyMismatchError(desc, err)
+		}
+		if errors.Is(err, virtuallog.ErrRangeEpochMismatch) || errors.Is(err, rangedir.ErrRangeEpochMismatch) {
+			writeAPIError(w, http.StatusConflict, errCodeConflict, err.Error())
+			return
+		}
+		writeMappedError(w, err)
+		return
+	}
+	w.Header().Set("X-TreeDB-Range-ID", strconv.FormatUint(uint64(desc.RangeID), 10))
+	writeJSON(w, http.StatusOK, KVWriteResponse{
+		Watermark: res.Watermark,
+		Duplicate: res.Duplicate,
+	})
+}
+
 func (n *Node) handleMultiRangeKVPut(w http.ResponseWriter, r *http.Request, key string) {
 	r.Body = http.MaxBytesReader(w, r.Body, n.cfg.MaxBodyBytes)
 	val, err := io.ReadAll(r.Body)
@@ -1081,30 +1562,19 @@ func (n *Node) handleMultiRangeKVPut(w http.ResponseWriter, r *http.Request, key
 		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("read body: %v", err))
 		return
 	}
-	payload, err := encodeKVCommand(kvOpPut, key, val)
-	if err != nil {
-		writeMappedError(w, err)
-		return
-	}
-	n.proposeMultiRangeKV(w, r, key, payload)
+	n.proposeMultiRangeKV(w, r, kvOpPut, key, val)
 }
 
 func (n *Node) handleMultiRangeKVDelete(w http.ResponseWriter, r *http.Request, key string) {
-	payload, err := encodeKVCommand(kvOpDelete, key, nil)
-	if err != nil {
-		writeMappedError(w, err)
-		return
-	}
-	n.proposeMultiRangeKV(w, r, key, payload)
+	n.proposeMultiRangeKV(w, r, kvOpDelete, key, nil)
 }
 
-func (n *Node) proposeMultiRangeKV(w http.ResponseWriter, r *http.Request, key string, payload []byte) {
+func (n *Node) proposeMultiRangeKV(w http.ResponseWriter, r *http.Request, op kvOp, key string, val []byte) {
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if idemKey == "" {
 		idemKey = fmt.Sprintf("auto-%s-%s-%d", n.cfg.OwnerID, n.bootNonce, n.reqSeq.Add(1))
 	}
-	dbKey := makeKVDBKey(key)
-	res, desc, err := n.rangeRouter.SubmitKey(r.Context(), dbKey, idemKey, payload)
+	res, desc, err := n.submitMultiRangeKV(r.Context(), op, key, val, idemKey, r.Header.Get(headerRangeKVHop) == "")
 	if err != nil {
 		writeMappedError(w, err)
 		return
@@ -1200,16 +1670,11 @@ func (n *Node) handleMultiRangeV1Write(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cancel()
 
-	payload, err := encodeKVCommand(kvOpPut, req.Key, []byte(req.Value))
-	if err != nil {
-		writeJepsenError(w, http.StatusBadRequest, "invalid_request", err.Error(), false)
-		return
-	}
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if idemKey == "" {
 		idemKey = fmt.Sprintf("jepsen-w-%s-%s-%d", n.cfg.OwnerID, n.bootNonce, n.reqSeq.Add(1))
 	}
-	if _, _, err := n.rangeRouter.SubmitKey(ctx, makeKVDBKey(req.Key), idemKey, payload); err != nil {
+	if _, _, err := n.submitMultiRangeKV(ctx, kvOpPut, req.Key, []byte(req.Value), idemKey, r.Header.Get(headerRangeKVHop) == ""); err != nil {
 		writeJepsenOpError(w, err, true)
 		return
 	}
@@ -1236,16 +1701,11 @@ func (n *Node) handleMultiRangeV1Delete(w http.ResponseWriter, r *http.Request) 
 	}
 	defer cancel()
 
-	payload, err := encodeKVCommand(kvOpDelete, req.Key, nil)
-	if err != nil {
-		writeJepsenError(w, http.StatusBadRequest, "invalid_request", err.Error(), false)
-		return
-	}
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if idemKey == "" {
 		idemKey = fmt.Sprintf("jepsen-d-%s-%s-%d", n.cfg.OwnerID, n.bootNonce, n.reqSeq.Add(1))
 	}
-	if _, _, err := n.rangeRouter.SubmitKey(ctx, makeKVDBKey(req.Key), idemKey, payload); err != nil {
+	if _, _, err := n.submitMultiRangeKV(ctx, kvOpDelete, req.Key, nil, idemKey, r.Header.Get(headerRangeKVHop) == ""); err != nil {
 		writeJepsenOpError(w, err, true)
 		return
 	}

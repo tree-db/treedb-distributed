@@ -623,6 +623,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	mux.HandleFunc("/v1/ranges", n.wrapRangeAdmin(n.handleV1Ranges))
 	mux.HandleFunc("/v1/ranges/split", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesSplit)))
 	mux.HandleFunc("/v1/ranges/merge", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesMerge)))
+	mux.HandleFunc("/v1/ranges/kv-submit", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesKVSubmit)))
 
 	// Stateless query-only analytical & hybrid search HTTP/JSON API
 	mux.HandleFunc("/v1/query/plan", n.handleV1QueryPlan)
