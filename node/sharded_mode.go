@@ -91,6 +91,22 @@ type rangeAdminLeaderError struct {
 	LeaderURL string `json:"leader_url,omitempty"`
 }
 
+func extractMultiRangeRoutingKey(payload []byte) ([]byte, bool) {
+	if gateway.IsGatewayPayload(payload) {
+		return gateway.ExtractPayloadRoutingKey(payload)
+	}
+	op, key, _, err := decodeKVCommand(payload)
+	if err != nil || key == "" {
+		return nil, false
+	}
+	switch op {
+	case kvOpPut, kvOpDelete, kvOpCAS, kvOpTxnAppend:
+		return makeKVDBKey(key), true
+	default:
+		return nil, false
+	}
+}
+
 func (n *Node) initMultiRangeMode(ctx context.Context, normCfg NodeConfig) error {
 	rm, err := NewRangeManager(ctx, RangeManagerConfig{
 		NodeID:             normCfg.NodeID,
@@ -109,6 +125,7 @@ func (n *Node) initMultiRangeMode(ctx context.Context, normCfg NodeConfig) error
 		PollInterval:       normCfg.PollInterval,
 		ApplyFuncFactory:   n.makeNodeApplyFunc,
 		CanBatchApply:      canBatchKVCommand,
+		ExtractRoutingKey:  extractMultiRangeRoutingKey,
 		TLS:                normCfg.TLS,
 		EnableWANLanes:     normCfg.WANLanes,
 		MaxBulkBytesPerSec: normCfg.WANMaxBulkBytesPerSec,

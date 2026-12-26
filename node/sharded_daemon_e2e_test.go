@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ import (
 	"treedb.dev/replication"
 
 	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/gateway"
 	"github.com/tree-db/treedb-distributed/rangedir"
 	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
 	"github.com/tree-db/treedb-distributed/virtuallog"
@@ -3196,6 +3198,131 @@ func TestShardedDaemon_CodeRabbitRegressions(t *testing.T) {
 			t.Fatalf("unexpected post-recovery catalog: err=%v snap=%+v (want child %d)", err, postSnap, origChildID)
 		}
 	})
+}
+
+func TestShardedDaemon_GatewayPayloadFencedAfterSplit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	n, err := NewNode(ctx, NodeConfig{
+		Mode:           ModeSelfHosted,
+		NodeID:         1,
+		DataDir:        filepath.Join(t.TempDir(), "n1"),
+		MultiRange:     true,
+		HTTPAddr:       "127.0.0.1:0",
+		RaftAddr:       "127.0.0.1:0",
+		P2PStreamAddr:  "127.0.0.1:0",
+		PGAddr:         "127.0.0.1:0",
+		TickInterval:   10 * time.Millisecond,
+		ElectionTick:   8,
+		HeartbeatTick:  1,
+		PollInterval:   15 * time.Millisecond,
+		DisableWALSync: true,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer func() { _ = n.Close(context.Background()) }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, err := n.Status(); err == nil && st.RangeCount == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Create table pre-split on full keyspace range 1.
+	pgc := dialNodePGTest(t, n.PGAddr())
+	if res := pgc.SimpleQuery(`CREATE TABLE items (id TEXT PRIMARY KEY, val TEXT)`); res.err != nil {
+		_ = pgc.Close()
+		t.Fatalf("CREATE TABLE items: %v", res.err)
+	}
+	_ = pgc.Close()
+
+	// Split range 1 at "kv/m" -> range 1 ["", "kv/m")@2, range 2 ["kv/m", +inf)@2.
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	splitResp, err := httpClient.Post(n.HTTPURL()+"/v1/ranges/split", "application/json", strings.NewReader(`{"range_id":1,"split_key":"kv/m"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/ranges/split: %v", err)
+	}
+	splitRaw, _ := io.ReadAll(splitResp.Body)
+	_ = splitResp.Body.Close()
+	if splitResp.StatusCode != http.StatusOK {
+		t.Fatalf("split status=%d body=%s", splitResp.StatusCode, string(splitRaw))
+	}
+
+	// Build a replicated SQL gateway payload mutating child-owned key "z-child-1".
+	sqlPayload := append([]byte{'G', 2}, []byte(`{"query":"INSERT INTO items (id, val) VALUES ('z-child-1', 'v-child')","routing_key":"ei1jaGlsZC0x"}`)...)
+	if gotKey, ok := gateway.ExtractPayloadRoutingKey(sqlPayload); !ok || string(gotKey) != "z-child-1" {
+		t.Fatalf("ExtractPayloadRoutingKey = (%q, %v), want (\"z-child-1\", true)", string(gotKey), ok)
+	}
+
+	postForward := func(partID string, expectedEpoch uint64, routingKey []byte, idemKey string) (int, string) {
+		t.Helper()
+		reqBody, _ := json.Marshal(struct {
+			PartitionID   string `json:"partition_id"`
+			IdemKey       string `json:"idem_key"`
+			PayloadB64    string `json:"payload_b64"`
+			ExpectedEpoch uint64 `json:"expected_epoch,omitempty"`
+			RoutingKey    []byte `json:"routing_key,omitempty"`
+		}{
+			PartitionID:   partID,
+			IdemKey:       idemKey,
+			PayloadB64:    base64.StdEncoding.EncodeToString(sqlPayload),
+			ExpectedEpoch: expectedEpoch,
+			RoutingKey:    routingKey,
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, n.HTTPURL()+gateway.ForwardHTTPPath, bytes.NewReader(reqBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-TreeDB-Gateway-Hop", "1")
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", gateway.ForwardHTTPPath, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, string(raw)
+	}
+
+	// 1. Stale parent epoch via forwarding receiver -> 409 range_epoch_mismatch.
+	if st, body := postForward("range-1", 1, []byte("z-child-1"), "idem-stale-ep"); st != http.StatusConflict || !strings.Contains(body, "range_epoch_mismatch") {
+		t.Fatalf("stale parent epoch: status=%d body=%s, want 409 range_epoch_mismatch", st, body)
+	}
+	// 2. Current parent epoch, child-owned key via forwarding receiver -> 409 range_epoch_mismatch.
+	if st, body := postForward("range-1", 2, []byte("z-child-1"), "idem-wrong-range"); st != http.StatusConflict || !strings.Contains(body, "range_epoch_mismatch") {
+		t.Fatalf("wrong range forward: status=%d body=%s, want 409 range_epoch_mismatch", st, body)
+	}
+	// 3. Spoofed parent routing_key with child-owned payload -> 409 range_epoch_mismatch.
+	if st, body := postForward("range-1", 0, []byte("a-parent"), "idem-spoofed-rk"); st != http.StatusConflict || !strings.Contains(body, "range_epoch_mismatch") {
+		t.Fatalf("spoofed routing key forward: status=%d body=%s, want 409 range_epoch_mismatch", st, body)
+	}
+
+	// 4. Direct host1.Propose bypassing HTTP forward receiver -> rejected at apply time!
+	h1 := n.RangeManager().Host(1)
+	if _, err := h1.Propose(ctx, "idem-direct-parent", sqlPayload, nil); !errors.Is(err, virtuallog.ErrRangeEpochMismatch) {
+		t.Fatalf("direct parent Propose err=%v, want ErrRangeEpochMismatch", err)
+	}
+
+	// Verify child row was NOT inserted by any of the rejected attempts.
+	pgcCheck := dialNodePGTest(t, n.PGAddr())
+	qBefore := pgcCheck.SimpleQuery(`SELECT id FROM items WHERE id = 'z-child-1'`)
+	if qBefore.err != nil || len(qBefore.rows) != 0 {
+		_ = pgcCheck.Close()
+		t.Fatalf("expected 0 rows for z-child-1 after rejected parent writes, got rows=%v err=%v", qBefore.rows, qBefore.err)
+	}
+	_ = pgcCheck.Close()
+
+	// 5. Same payload submitted to owning range-2 at epoch 2 succeeds!
+	if st, body := postForward("range-2", 2, []byte("z-child-1"), "idem-owner-r2"); st != http.StatusOK {
+		t.Fatalf("owner range-2 forward: status=%d body=%s, want 200", st, body)
+	}
+	pgcAfter := dialNodePGTest(t, n.PGAddr())
+	qAfter := pgcAfter.SimpleQuery(`SELECT id, val FROM items WHERE id = 'z-child-1'`)
+	_ = pgcAfter.Close()
+	if qAfter.err != nil || len(qAfter.rows) != 1 {
+		t.Fatalf("expected 1 row for z-child-1 after range-2 forward, got rows=%v err=%v", qAfter.rows, qAfter.err)
+	}
 }
 
 // --- Minimal pgwire & mongo wire helpers for sharded daemon E2E tests ---

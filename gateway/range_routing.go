@@ -251,8 +251,11 @@ func (rr *RangeRouter) SubmitKey(
 			}
 			if isRetryableRangeErr(err) {
 				if errors.Is(err, virtuallog.ErrNotLeader) || errors.Is(err, virtuallog.ErrReadOnlyReplica) {
-					if fwdResp, fwdErr := rr.base.submitReplicated(ctx, partID, idemKey, payload, nil); fwdErr == nil {
-						return virtuallog.AppendResult{Response: fwdResp}, desc, nil
+					if fwdResp, fwdErr := rr.base.forwardSubmitToPrimaryWithRange(ctx, partID, desc.RangeEpoch, key, idemKey, payload, attempt > 0); fwdErr == nil {
+						if fwdResp.Watermark.Index > 0 {
+							_ = rr.base.catchUpLocalFollower(ctx, partID, fwdResp.Watermark)
+						}
+						return virtuallog.AppendResult{Watermark: fwdResp.Watermark, Response: fwdResp.Response}, desc, nil
 					} else {
 						lastErr = fwdErr
 					}
@@ -265,10 +268,14 @@ func (rr *RangeRouter) SubmitKey(
 		}
 
 		// Non-replica gateway (host == nil) or local follower: forward to the
-		// active primary for partID over pooled HTTP client!
-		resp, err := rr.base.submitReplicated(ctx, partID, idemKey, payload, nil)
+		// active primary for partID over pooled HTTP client while preserving
+		// expected RangeEpoch and routing key for range fencing!
+		fwdResp, err := rr.base.forwardSubmitToPrimaryWithRange(ctx, partID, desc.RangeEpoch, key, idemKey, payload, attempt > 0)
 		if err == nil {
-			return virtuallog.AppendResult{Response: resp}, desc, nil
+			if host != nil && fwdResp.Watermark.Index > 0 {
+				_ = rr.base.catchUpLocalFollower(ctx, partID, fwdResp.Watermark)
+			}
+			return virtuallog.AppendResult{Watermark: fwdResp.Watermark, Response: fwdResp.Response}, desc, nil
 		}
 		lastErr = err
 		if rr.ApplyMismatchError(desc, err) {
@@ -282,6 +289,11 @@ func (rr *RangeRouter) SubmitKey(
 		if isRetryableRangeErr(err) || isRetryableForwardError(err) {
 			sawSplitRefresh = true
 			_ = rr.cache.Refresh(ctx)
+			if errors.Is(err, errNoPrimaryCandidates) {
+				if serr := sleepWithWorld(ctx, rr.world, retryBackoff(attempt)); serr != nil {
+					return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, serr
+				}
+			}
 			continue
 		}
 		return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, err
@@ -401,22 +413,29 @@ func isRetryableRangeErr(err error) bool {
 		errors.Is(err, rangedir.ErrRangeEpochMismatch)
 }
 
+func extractNativeRoutingKeyFromEntry(entry []byte) ([]byte, bool) {
+	if inspected, err := nativewire.InspectClusterCommandEntryV1(entry); err == nil {
+		if inspected.Collection != "" {
+			if inspected.IdempotencyKey != "" {
+				return []byte(inspected.Collection + "/" + inspected.IdempotencyKey), true
+			}
+			return []byte(inspected.Collection), true
+		}
+		if inspected.IdempotencyKey != "" {
+			return []byte(inspected.IdempotencyKey), true
+		}
+	}
+	return nil, false
+}
+
 func (rr *RangeRouter) extractNativeRoutingKey(entry []byte, meta nativewire.ClusterRequestMetadata) []byte {
 	if rr.keyExtractor != nil {
 		if k := rr.keyExtractor(entry, meta); len(k) > 0 {
 			return k
 		}
 	}
-	if inspected, err := nativewire.InspectClusterCommandEntryV1(entry); err == nil {
-		if inspected.Collection != "" {
-			if inspected.IdempotencyKey != "" {
-				return []byte(inspected.Collection + "/" + inspected.IdempotencyKey)
-			}
-			return []byte(inspected.Collection)
-		}
-		if inspected.IdempotencyKey != "" {
-			return []byte(inspected.IdempotencyKey)
-		}
+	if k, ok := extractNativeRoutingKeyFromEntry(entry); ok {
+		return k
 	}
 	if meta.ClusterRoutePartitionID != "" {
 		return []byte(meta.ClusterRoutePartitionID)
@@ -589,20 +608,27 @@ func (rr *RangeRouter) CatalogVersion(ctx context.Context) (uint64, error) {
 var sqlTableNameRe = regexp.MustCompile(`(?i)\b(?:into|from|update|table)\s+(?:if\s+not\s+exists\s+)?["` + "`" + `]?([a-zA-Z0-9_.-]+)["` + "`" + `]?`)
 var sqlFirstLitRe = regexp.MustCompile(`'([^']{1,128})'`)
 
+func extractSQLRoutingKeyFromQuery(query string) ([]byte, bool) {
+	if tbl, _, ok := ExtractUniqueIndexFromCreateIndexSQL(query); ok && tbl != "" {
+		return []byte(canonicalPolicyTarget(tbl)), true
+	}
+	if m := sqlFirstLitRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
+		return []byte(m[1]), true
+	}
+	if m := sqlTableNameRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
+		return []byte(canonicalPolicyTarget(m[1])), true
+	}
+	return nil, false
+}
+
 func (rr *RangeRouter) extractSQLRoutingKey(query string, args []driver.NamedValue) []byte {
 	if rr.sqlKeyExtractor != nil {
 		if k := rr.sqlKeyExtractor(query, args); len(k) > 0 {
 			return k
 		}
 	}
-	if tbl, _, ok := ExtractUniqueIndexFromCreateIndexSQL(query); ok && tbl != "" {
-		return []byte(canonicalPolicyTarget(tbl))
-	}
-	if m := sqlFirstLitRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
-		return []byte(m[1])
-	}
-	if m := sqlTableNameRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
-		return []byte(canonicalPolicyTarget(m[1]))
+	if k, ok := extractSQLRoutingKeyFromQuery(query); ok {
+		return k
 	}
 	return []byte("sql")
 }
@@ -634,9 +660,10 @@ func (rr *RangeRouter) SubmitSQL(
 		return nil, err
 	}
 	payload, err := encodeSQLGatewayPayload(sqlCommandPayload{
-		Query:    query,
-		Args:     encArgs,
-		WantRows: wantRows,
+		Query:      query,
+		Args:       encArgs,
+		WantRows:   wantRows,
+		RoutingKey: append([]byte(nil), routingKey...),
 	})
 	if err != nil {
 		return nil, err

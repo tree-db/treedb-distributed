@@ -51,6 +51,7 @@ type RangeManagerConfig struct {
 	PollInterval       time.Duration
 	ApplyFuncFactory   func(db *treedb.DB) replication.ApplyFunc
 	CanBatchApply      func(env replication.CommandEnvelope) bool
+	ExtractRoutingKey  func(payload []byte) ([]byte, bool)
 	TLS                TLSConfig
 	World              *dst.World
 	EnableWANLanes     bool
@@ -190,26 +191,27 @@ func (idx *rangeSpanIndex) clear() {
 // one SharedDB + one multiplexed Safekeeper Engine/GroupWALStore and serves
 // peer-to-peer framed TCP/mTLS range snapshots with zero S3 dependency.
 type RangeManager struct {
-	nodeID           uint64
-	ownerID          string
-	dataDir          string
-	ownsDB           bool
-	db               *treedb.DB
-	walStore         *safekeeper.GroupWALStore
-	raftTransport    *tcp.TCPTransport
-	engine           *safekeeper.Engine
-	p2pStreamSrv     *tcp.P2PRangeStreamServer
-	tlsState         *nodeTLSState
-	tickInterval     time.Duration
-	electionTick     int
-	heartbeatTick    int
-	pollInterval     time.Duration
-	applyFuncFactory func(db *treedb.DB) replication.ApplyFunc
-	canBatchApply    func(env replication.CommandEnvelope) bool
-	world            *dst.World
-	bgCtx            context.Context
-	bgCancel         context.CancelFunc
-	bgWG             sync.WaitGroup
+	nodeID            uint64
+	ownerID           string
+	dataDir           string
+	ownsDB            bool
+	db                *treedb.DB
+	walStore          *safekeeper.GroupWALStore
+	raftTransport     *tcp.TCPTransport
+	engine            *safekeeper.Engine
+	p2pStreamSrv      *tcp.P2PRangeStreamServer
+	tlsState          *nodeTLSState
+	tickInterval      time.Duration
+	electionTick      int
+	heartbeatTick     int
+	pollInterval      time.Duration
+	applyFuncFactory  func(db *treedb.DB) replication.ApplyFunc
+	canBatchApply     func(env replication.CommandEnvelope) bool
+	extractRoutingKey func(payload []byte) ([]byte, bool)
+	world             *dst.World
+	bgCtx             context.Context
+	bgCancel          context.CancelFunc
+	bgWG              sync.WaitGroup
 
 	mu              sync.RWMutex
 	closed          bool
@@ -396,32 +398,33 @@ func NewRangeManager(ctx context.Context, cfg RangeManagerConfig) (*RangeManager
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	rm := &RangeManager{
-		nodeID:           cfg.NodeID,
-		ownerID:          ownerID,
-		dataDir:          cfg.DataDir,
-		ownsDB:           ownsDB,
-		db:               db,
-		walStore:         walStore,
-		raftTransport:    raftTransport,
-		engine:           engine,
-		tlsState:         tlsState,
-		tickInterval:     tickInterval,
-		electionTick:     electionTick,
-		heartbeatTick:    heartbeatTick,
-		pollInterval:     pollInterval,
-		applyFuncFactory: applyFactory,
-		canBatchApply:    canBatch,
-		world:            cfg.World,
-		bgCtx:            bgCtx,
-		bgCancel:         bgCancel,
-		peerRaftAddrs:    peerRaftCopy,
-		peerStreamAddrs:  peerStreamCopy,
-		rangesByPartID:   make(map[string]*managedRange),
-		rangesByID:       make(map[rangedir.RangeID]*managedRange),
-		mountingSpans:    make(map[rangedir.RangeID]rangedir.RangeDescriptor),
-		mountingDone:     make(map[rangedir.RangeID]chan struct{}),
-		removingSpans:    make(map[rangedir.RangeID]rangedir.RangeDescriptor),
-		removingDone:     make(map[rangedir.RangeID]chan struct{}),
+		nodeID:            cfg.NodeID,
+		ownerID:           ownerID,
+		dataDir:           cfg.DataDir,
+		ownsDB:            ownsDB,
+		db:                db,
+		walStore:          walStore,
+		raftTransport:     raftTransport,
+		engine:            engine,
+		tlsState:          tlsState,
+		tickInterval:      tickInterval,
+		electionTick:      electionTick,
+		heartbeatTick:     heartbeatTick,
+		pollInterval:      pollInterval,
+		applyFuncFactory:  applyFactory,
+		canBatchApply:     canBatch,
+		extractRoutingKey: cfg.ExtractRoutingKey,
+		world:             cfg.World,
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
+		peerRaftAddrs:     peerRaftCopy,
+		peerStreamAddrs:   peerStreamCopy,
+		rangesByPartID:    make(map[string]*managedRange),
+		rangesByID:        make(map[rangedir.RangeID]*managedRange),
+		mountingSpans:     make(map[rangedir.RangeID]rangedir.RangeDescriptor),
+		mountingDone:      make(map[rangedir.RangeID]chan struct{}),
+		removingSpans:     make(map[rangedir.RangeID]rangedir.RangeDescriptor),
+		removingDone:      make(map[rangedir.RangeID]chan struct{}),
 	}
 
 	p2pAddr := cfg.P2PStreamAddr
@@ -768,6 +771,7 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 		Loglet:                 wrappedLoglet,
 		ApplyFuncFactory:       rm.applyFuncFactory,
 		CanBatchApply:          rm.canBatchApply,
+		ExtractRoutingKey:      rm.extractRoutingKey,
 		AllowNoSnapshotBackend: true,
 		OnSplitApplied: func(left, right virtuallog.RangeBoundsDescriptor) {
 			rm.handleSplitApplied(parentRangeID, left, right)

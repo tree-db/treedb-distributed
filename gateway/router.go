@@ -653,9 +653,11 @@ func (r *Router) catchUpLocalFollower(ctx context.Context, partID string, wm rep
 }
 
 type forwardSubmitRequest struct {
-	PartitionID string `json:"partition_id"`
-	IdemKey     string `json:"idem_key"`
-	PayloadB64  string `json:"payload_b64"`
+	PartitionID   string `json:"partition_id"`
+	IdemKey       string `json:"idem_key"`
+	PayloadB64    string `json:"payload_b64"`
+	ExpectedEpoch uint64 `json:"expected_epoch,omitempty"`
+	RoutingKey    []byte `json:"routing_key,omitempty"`
 }
 
 type forwardSubmitResponse struct {
@@ -834,15 +836,29 @@ func (r *Router) forwardSubmitToPrimary(
 	payload []byte,
 	forceRefresh bool,
 ) (forwardResult, error) {
+	return r.forwardSubmitToPrimaryWithRange(ctx, partID, 0, nil, idemKey, payload, forceRefresh)
+}
+
+func (r *Router) forwardSubmitToPrimaryWithRange(
+	ctx context.Context,
+	partID string,
+	expectedEpoch uint64,
+	routingKey []byte,
+	idemKey string,
+	payload []byte,
+	forceRefresh bool,
+) (forwardResult, error) {
 	candidates := r.collectForwardCandidates(ctx, partID, forceRefresh)
 	if len(candidates) == 0 {
 		return forwardResult{}, retryableForwardError{err: fmt.Errorf("%w: %w for partition %q", virtuallog.ErrNotLeader, errNoPrimaryCandidates, partID)}
 	}
 
 	reqBytes, err := json.Marshal(forwardSubmitRequest{
-		PartitionID: partID,
-		IdemKey:     idemKey,
-		PayloadB64:  base64.StdEncoding.EncodeToString(payload),
+		PartitionID:   partID,
+		IdemKey:       idemKey,
+		PayloadB64:    base64.StdEncoding.EncodeToString(payload),
+		ExpectedEpoch: expectedEpoch,
+		RoutingKey:    routingKey,
 	})
 	if err != nil {
 		return forwardResult{}, fmt.Errorf("gateway: marshal forward submit request: %w", err)
@@ -936,6 +952,10 @@ func (r *Router) forwardSubmitToPrimary(
 			}
 		}
 
+		if resp.StatusCode == http.StatusConflict && decoded.Code == "range_epoch_mismatch" {
+			lastErr = retryableForwardError{err: fmt.Errorf("%w: %s", virtuallog.ErrRangeEpochMismatch, decoded.Error)}
+			continue
+		}
 		if resp.StatusCode == http.StatusServiceUnavailable ||
 			resp.StatusCode == http.StatusConflict ||
 			resp.StatusCode == http.StatusPreconditionFailed ||
@@ -1057,7 +1077,29 @@ func (r *Router) HandleGatewayForwardHTTP(w http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	res, err := host.Propose(req.Context(), fwd.IdemKey, payload, nil)
+	extractedKey, hasExtractedKey := ExtractPayloadRoutingKey(payload)
+	if bounds, hasBounds := host.RangeBounds(); hasBounds {
+		if host.IsRetired() {
+			writeForwardJSON(http.StatusConflict, forwardSubmitResponse{
+				Code:  "range_epoch_mismatch",
+				Error: virtuallog.ErrRangeRetired.Error(),
+			})
+			return
+		}
+		if hasExtractedKey && !bounds.ContainsKey(extractedKey) {
+			writeForwardJSON(http.StatusConflict, forwardSubmitResponse{
+				Code:  "range_epoch_mismatch",
+				Error: virtuallog.ErrRangeEpochMismatch.Error(),
+			})
+			return
+		}
+	}
+	routingKey := fwd.RoutingKey
+	if len(routingKey) == 0 && hasExtractedKey {
+		routingKey = extractedKey
+	}
+
+	res, err := host.ProposeWithRangeCheck(req.Context(), fwd.ExpectedEpoch, routingKey, fwd.IdemKey, payload, nil)
 	if err != nil {
 		hint := r.cachedPrimaryURL(partID)
 		var nlErr *virtuallog.NotLeaderError
@@ -1067,6 +1109,12 @@ func (r *Router) HandleGatewayForwardHTTP(w http.ResponseWriter, req *http.Reque
 		status := http.StatusServiceUnavailable
 		code := "propose_failed"
 		switch {
+		case errors.Is(err, virtuallog.ErrRangeEpochMismatch),
+			errors.Is(err, virtuallog.ErrRangeRetired),
+			errors.Is(err, virtuallog.ErrPendingBarrierUnpublished),
+			errors.Is(err, replication.ErrOutOfRangeBounds):
+			status = http.StatusConflict
+			code = "range_epoch_mismatch"
 		case errors.Is(err, virtuallog.ErrNotLeader), errors.Is(err, virtuallog.ErrReadOnlyReplica):
 			status = http.StatusServiceUnavailable
 			code = "not_primary"
@@ -1102,6 +1150,35 @@ func (r *Router) HandleGatewayForwardHTTP(w http.ResponseWriter, req *http.Reque
 // payload (nativewire/mongo CommandEntryV1 or replicated SQL statement).
 func IsGatewayPayload(raw []byte) bool {
 	return len(raw) >= 2 && raw[0] == gatewayCmdMagic && (raw[1] == gatewayOpNativeEntryV1 || raw[1] == gatewayOpSQLStmtV1)
+}
+
+// ExtractPayloadRoutingKey deterministically extracts the logical range
+// routing key encoded inside a replicated gateway payload ('G'-prefixed
+// nativewire/mongo or SQL envelope). Returns (nil, false) for non-gateway
+// payloads or malformed envelopes.
+func ExtractPayloadRoutingKey(raw []byte) ([]byte, bool) {
+	if !IsGatewayPayload(raw) {
+		return nil, false
+	}
+	switch raw[1] {
+	case gatewayOpNativeEntryV1:
+		entry, _, err := decodeNativeGatewayPayload(raw)
+		if err != nil {
+			return nil, false
+		}
+		return extractNativeRoutingKeyFromEntry(entry)
+	case gatewayOpSQLStmtV1:
+		var cmd sqlCommandPayload
+		if err := json.Unmarshal(raw[2:], &cmd); err != nil {
+			return nil, false
+		}
+		if len(cmd.RoutingKey) > 0 {
+			return append([]byte(nil), cmd.RoutingKey...), true
+		}
+		return extractSQLRoutingKeyFromQuery(cmd.Query)
+	default:
+		return nil, false
+	}
 }
 
 func encodeNativeGatewayPayload(entry []byte, meta nativewire.ClusterRequestMetadata) ([]byte, error) {
@@ -1330,9 +1407,10 @@ func (a sqlEncodedArg) decode() any {
 }
 
 type sqlCommandPayload struct {
-	Query    string          `json:"query"`
-	Args     []sqlEncodedArg `json:"args,omitempty"`
-	WantRows bool            `json:"want_rows,omitempty"`
+	Query      string          `json:"query"`
+	Args       []sqlEncodedArg `json:"args,omitempty"`
+	WantRows   bool            `json:"want_rows,omitempty"`
+	RoutingKey []byte          `json:"routing_key,omitempty"`
 }
 
 type sqlApplyResult struct {
