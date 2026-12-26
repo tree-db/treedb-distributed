@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/prince776/go-dst-kit/dst"
@@ -35,36 +36,71 @@ func shouldFenceOnMissing(ctx context.Context) bool {
 	return v
 }
 
+// DefaultStagingRecoveryGrace is the brief grace window readers/writers wait
+// on IntentWaitQueue when encountering a freshly staged TxnStaging intent
+// before launching synchronous RecoverStagingTxn. Waiting avoids thundering-herd
+// ProbeOrPreventIntent / FinalizeStagingRecord contention against the
+// coordinator's asyncResolveWorker while recovering crashed coordinators well
+// below DefaultTxnHeartbeatTTL.
+const DefaultStagingRecoveryGrace = 25 * time.Millisecond
+
 type IntentStoreConfig struct {
-	DB             *treedb.DB
-	MVCC           *mvcc.Store // single shared mvcc.Store per *treedb.DB
-	Latches        *LatchManager
-	WaitQueue      *IntentWaitQueue
-	Clock          *hlc.Clock
-	World          *dst.World
-	HeartbeatTTL   time.Duration
-	Durable        bool
-	PushTxnFunc    PushTxnFunc
-	OwnsAnchorFunc func(anchorKey []byte) bool
+	DB                   *treedb.DB
+	MVCC                 *mvcc.Store // single shared mvcc.Store per *treedb.DB
+	Latches              *LatchManager
+	WaitQueue            *IntentWaitQueue
+	Clock                *hlc.Clock
+	World                *dst.World
+	HeartbeatTTL         time.Duration
+	StagingRecoveryGrace time.Duration // 0 => DefaultStagingRecoveryGrace; <0 => disable grace wait
+	Durable              bool
+	PushTxnFunc          PushTxnFunc
+	OwnsAnchorFunc       func(anchorKey []byte) bool
+}
+
+// StagingRecoveryStats summarizes STAGING conflict grace-wait hits, coalesced
+// singleflight waits, and synchronous RecoverStagingTxn invocations.
+type StagingRecoveryStats struct {
+	GraceResolved    uint64
+	GraceTimeouts    uint64
+	SingleflightHits uint64
+	RecoveriesRun    uint64
+}
+
+type stagingRecoveryCall struct {
+	done         dst.Chan[struct{}]
+	rec          TxnRecord
+	err          error
+	leaderCtxErr error
+	panicked     bool
 }
 
 // IntentStore pairs a shared *treedb.DB and single *mvcc.Store with striped
 // latches, IntentWaitQueue, Wound-Wait resolution, and Heartbeat TTL recovery.
 type IntentStore struct {
-	db           *treedb.DB
-	mvcc         *mvcc.Store
-	latches      *LatchManager
-	waitQueue    *IntentWaitQueue
-	clock        *hlc.Clock
-	world        *dst.World
-	heartbeatTTL time.Duration
-	durable      bool
-	pushTxnFn    PushTxnFunc
-	ownsAnchorFn func([]byte) bool
+	db                   *treedb.DB
+	mvcc                 *mvcc.Store
+	latches              *LatchManager
+	waitQueue            *IntentWaitQueue
+	clock                *hlc.Clock
+	world                *dst.World
+	heartbeatTTL         time.Duration
+	stagingRecoveryGrace time.Duration
+	durable              bool
+	pushTxnFn            PushTxnFunc
+	ownsAnchorFn         func([]byte) bool
 
 	anchorMu     dst.Mutex
 	localAnchors map[TxnID][]byte
 	coalescer    *commitCoalescer
+
+	recoverMu  dst.Mutex
+	recovering map[TxnID]*stagingRecoveryCall
+
+	stagingGraceResolved    atomic.Uint64
+	stagingGraceTimeouts    atomic.Uint64
+	stagingSingleflightHits atomic.Uint64
+	stagingRecoveriesRun    atomic.Uint64
 }
 
 func NewIntentStore(cfg IntentStoreConfig) (*IntentStore, error) {
@@ -92,12 +128,22 @@ func NewIntentStore(cfg IntentStoreConfig) (*IntentStore, error) {
 	if ttl <= 0 {
 		ttl = DefaultTxnHeartbeatTTL
 	}
+	grace := cfg.StagingRecoveryGrace
+	if grace == 0 {
+		grace = DefaultStagingRecoveryGrace
+	} else if grace < 0 {
+		grace = 0
+	}
+	if grace > ttl {
+		grace = ttl
+	}
 	return &IntentStore{
 		db: cfg.DB, mvcc: mvccStore, latches: latches, waitQueue: wq,
-		clock: clk, world: w, heartbeatTTL: ttl, durable: cfg.Durable,
-		pushTxnFn: cfg.PushTxnFunc, ownsAnchorFn: cfg.OwnsAnchorFunc,
+		clock: clk, world: w, heartbeatTTL: ttl, stagingRecoveryGrace: grace,
+		durable: cfg.Durable, pushTxnFn: cfg.PushTxnFunc, ownsAnchorFn: cfg.OwnsAnchorFunc,
 		localAnchors: make(map[TxnID][]byte),
 		coalescer:    newCommitCoalescer(cfg.DB, mvccStore, w),
+		recovering:   make(map[TxnID]*stagingRecoveryCall),
 	}, nil
 }
 
@@ -105,6 +151,14 @@ func (s *IntentStore) Latches() *LatchManager             { return s.latches }
 func (s *IntentStore) WaitQueue() *IntentWaitQueue        { return s.waitQueue }
 func (s *IntentStore) MVCC() *mvcc.Store                  { return s.mvcc }
 func (s *IntentStore) GroupCommitStats() GroupCommitStats { return s.coalescer.stats() }
+func (s *IntentStore) StagingRecoveryStats() StagingRecoveryStats {
+	return StagingRecoveryStats{
+		GraceResolved:    s.stagingGraceResolved.Load(),
+		GraceTimeouts:    s.stagingGraceTimeouts.Load(),
+		SingleflightHits: s.stagingSingleflightHits.Load(),
+		RecoveriesRun:    s.stagingRecoveriesRun.Load(),
+	}
+}
 
 // WriteIntentBatch writes provisional intents (and local anchor TxnRecord),
 // resolving conflicting intents via Wound-Wait / IntentWaitQueue without holding

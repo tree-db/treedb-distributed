@@ -1486,9 +1486,13 @@ func (s *IntentStore) checkRefreshLocked(txnID TxnID, readMVCC, commitMVCC uint6
 }
 
 // resolveConflictWithRecoveryUnlocked extends resolveConflictUnlocked so that
-// encountering a TxnStaging holder invokes RecoverStagingTxn immediately rather
-// than waiting blindly for HeartbeatTTL expiry.
+// encountering a TxnStaging holder waits briefly (up to StagingRecoveryGrace)
+// on IntentWaitQueue for the coordinator's asyncResolveWorker before invoking
+// singleflight-coalesced RecoverStagingTxn.
 func (s *IntentStore) resolveConflictWithRecoveryUnlocked(ctx context.Context, rpc ShardRPC, pusher *TxnRecord, conflict WriteIntent, wound bool, wh *WaitHandle) (TxnRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if wh != nil && wh.hasRes && wh.res.State.IsTerminal() {
 		res := wh.res
 		return TxnRecord{ID: res.TxnID, State: res.State, CommitTS: res.CommitTS},
@@ -1512,9 +1516,79 @@ func (s *IntentStore) resolveConflictWithRecoveryUnlocked(ctx context.Context, r
 		return TxnRecord{}, err
 	}
 
+	// Refresh local clock after pushTxn so WAN RTT counts toward intent age.
+	now = s.clock.Now()
+
 	if holderRec.State == TxnStaging && rpc != nil {
+		if s.stagingRecoveryGrace > 0 {
+			baseTS := holderRec.LastHeartbeat
+			if baseTS.IsZero() {
+				baseTS = conflict.ProvisionalTS
+			}
+			age := time.Duration(now.WallTime - baseTS.WallTime)
+			if age < 0 {
+				age = 0
+			}
+			if age < s.stagingRecoveryGrace {
+				if wh == nil {
+					wh = s.waitQueue.RegisterWait(conflict.TxnID)
+				}
+				if wh.hasRes && wh.res.State.IsTerminal() {
+					res := wh.res
+					s.stagingGraceResolved.Add(1)
+					return TxnRecord{ID: res.TxnID, State: res.State, CommitTS: res.CommitTS},
+						s.resolveSingleIntent(ctx, conflict.TxnID, res.State, res.CommitTS, conflict.Key)
+				}
+				waitDur := s.stagingRecoveryGrace - age
+				graceCtx, cancel := dst.WithTimeout(s.world, ctx, waitDur)
+				res, werr := wh.Wait(graceCtx)
+				cancel()
+				wh = nil // Wait already closed wh via defer.
+				if werr == nil && res.State.IsTerminal() {
+					s.stagingGraceResolved.Add(1)
+					return TxnRecord{ID: res.TxnID, State: res.State, CommitTS: res.CommitTS},
+						s.resolveSingleIntent(ctx, conflict.TxnID, res.State, res.CommitTS, conflict.Key)
+				}
+				if ctx.Err() != nil {
+					return TxnRecord{}, ctx.Err()
+				}
+				s.stagingGraceTimeouts.Add(1)
+
+				// Re-check local intent presence and refresh anchor TxnRecord
+				// before running RecoverStagingTxn so a resolved or epoch-bumped
+				// txn is never probed with a stale pre-grace Epoch/CommitTS.
+				intentKey := EncodeIntentKey(conflict.Key)
+				rguard, lerr := s.latches.AcquirePoint(ctx, intentKey, false)
+				if lerr != nil {
+					return TxnRecord{}, lerr
+				}
+				stillPresent, found, gerr := s.getIntentRaw(conflict.Key)
+				rguard.Release()
+				if gerr != nil {
+					return TxnRecord{}, gerr
+				}
+				if !found || stillPresent.TxnID != conflict.TxnID {
+					return holderRec, nil
+				}
+				now = s.clock.Now()
+				refreshed, perr := s.pushTxn(ctx, pusher, conflict.AnchorKey, conflict.TxnID, now, s.heartbeatTTL)
+				if perr != nil && !errors.Is(perr, ErrTxnNotFound) {
+					return TxnRecord{}, perr
+				}
+				if perr == nil {
+					holderRec = refreshed
+					if holderRec.State.IsTerminal() {
+						return holderRec, s.resolveSingleIntent(ctx, conflict.TxnID, holderRec.State, holderRec.CommitTS, conflict.Key)
+					}
+					if holderRec.State != TxnStaging {
+						// State changed away from STAGING; let caller retry.
+						return holderRec, nil
+					}
+				}
+			}
+		}
 		wh.Close()
-		recovered, rerr := RecoverStagingTxn(ctx, rpc, holderRec)
+		recovered, rerr := s.recoverStagingSingleflight(ctx, rpc, holderRec)
 		if rerr != nil {
 			return TxnRecord{}, rerr
 		}
@@ -1533,7 +1607,7 @@ func (s *IntentStore) resolveConflictWithRecoveryUnlocked(ctx context.Context, r
 	res, werr := wh.Wait(waitCtx)
 	cancel()
 	if werr != nil {
-		if ctx != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return TxnRecord{}, ctx.Err()
 		}
 		return holderRec, nil
@@ -1542,6 +1616,77 @@ func (s *IntentStore) resolveConflictWithRecoveryUnlocked(ctx context.Context, r
 		return TxnRecord{ID: res.TxnID, State: res.State, CommitTS: res.CommitTS}, nil
 	}
 	return holderRec, nil
+}
+
+// recoverStagingSingleflight coalesces concurrent RecoverStagingTxn calls for
+// the same TxnID on this IntentStore so expired STAGING intents trigger one
+// ProbeOrPreventIntent / FinalizeStagingRecord sequence instead of a thundering
+// herd. If the active leader fails due to its own context cancellation while a
+// waiter's context is still active, the waiter refreshes the anchor record and
+// retries cleanly as the new leader.
+func (s *IntentStore) recoverStagingSingleflight(ctx context.Context, rpc ShardRPC, holderRec TxnRecord) (TxnRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cur := holderRec
+	for {
+		if err := ctx.Err(); err != nil {
+			return TxnRecord{}, err
+		}
+		s.recoverMu.Lock()
+		if call, ok := s.recovering[cur.ID]; ok {
+			s.recoverMu.Unlock()
+			s.stagingSingleflightHits.Add(1)
+			var ctxErr error
+			dst.Select2(
+				s.world,
+				dst.OnRecv(call.done, func(_ struct{}, _ bool) {}),
+				dst.OnDone(ctx, func() { ctxErr = ctx.Err() }),
+			)
+			if ctxErr != nil {
+				return TxnRecord{}, ctxErr
+			}
+			if (call.panicked || (call.err != nil && call.leaderCtxErr != nil)) && ctx.Err() == nil {
+				// Refresh anchor before taking over leadership in case Epoch/State advanced.
+				if refreshed, perr := s.pushTxn(ctx, nil, cur.AnchorKey, cur.ID, s.clock.Now(), s.heartbeatTTL); perr == nil {
+					if refreshed.State.IsTerminal() {
+						return refreshed, nil
+					}
+					if refreshed.State == TxnStaging {
+						cur = refreshed
+					}
+				}
+				continue
+			}
+			return call.rec.Clone(), call.err
+		}
+		call := &stagingRecoveryCall{done: dst.MakeChan[struct{}](s.world, 0)}
+		s.recovering[cur.ID] = call
+		s.recoverMu.Unlock()
+
+		s.stagingRecoveriesRun.Add(1)
+		rec, err := func() (rec TxnRecord, err error) {
+			panicked := true
+			defer func() {
+				call.rec = rec
+				call.err = err
+				call.leaderCtxErr = ctx.Err()
+				call.panicked = panicked
+				s.recoverMu.Lock()
+				delete(s.recovering, cur.ID)
+				s.recoverMu.Unlock()
+				call.done.Close()
+			}()
+			runCtx := ctx
+			if dst.Simulated(s.world) {
+				runCtx = dst.WithWorld(ctx, s.world)
+			}
+			rec, err = RecoverStagingTxn(runCtx, rpc, cur)
+			panicked = false
+			return rec, err
+		}()
+		return rec, err
+	}
 }
 
 func normalizeStagingIntents(txn *TxnRecord, intents []WriteIntent, provTS hlc.Timestamp) ([]WriteIntent, error) {
