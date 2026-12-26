@@ -1224,14 +1224,15 @@ func (l *Loglet) syncRecoveredPeerRoutes(
 		if !l.join && !inCS {
 			continue
 		}
-		// Seed addresses are static config fallbacks (index 0) and must never
-		// overwrite a consensus-indexed route or a removal tombstone at or above
-		// recoveredIdx. However, if recoveredIdx is strictly newer than a prior
-		// removal tombstone and id is present in confState (e.g. an addressless
-		// re-add after removal), restore the seed route at recoveredIdx.
+		// Seed addresses are static config fallbacks and must never overwrite
+		// authoritative state at or above recoveredIdx (nor overwrite an already
+		// populated committed route on a fresh index-0 startup). When inCS is
+		// true and recoveredIdx > committedIdx, fence the recovered seed route
+		// at recoveredIdx even when committedIdx == 0 so a lagging replica
+		// carrying an older removal tombstone cannot overwrite it later.
 		committedIdx := l.committedRouteIndex[id]
 		_, hasCommittedRoute := l.committedRoutes[id]
-		if committedIdx > 0 && (hasCommittedRoute || !inCS || recoveredIdx <= committedIdx) {
+		if (committedIdx > 0 && (!inCS || recoveredIdx <= committedIdx)) || (recoveredIdx == 0 && hasCommittedRoute) {
 			l.clearPendingSeedRouteLocked(localNodeID, id)
 			l.convergeStalePeerRouteLocked(localNodeID, id, pu, isScoped)
 			continue
@@ -1240,7 +1241,7 @@ func (l *Loglet) syncRecoveredPeerRoutes(
 		if inCS {
 			l.committedRoutes[id] = addr
 			delete(l.provisionalRoutes, id)
-			if committedIdx > 0 && recoveredIdx > committedIdx {
+			if recoveredIdx > committedIdx {
 				l.committedRouteIndex[id] = recoveredIdx
 				routeIdx = recoveredIdx
 			}

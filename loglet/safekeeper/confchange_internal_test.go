@@ -2420,3 +2420,136 @@ func TestSafekeeper_ConfChange_ProvisionalRollbackRespectsTombstoneAndInvalidate
 		}
 	})
 }
+
+func TestSafekeeper_ConfChange_SeedRouteFencedAcrossReverseRecoveryOrderings(t *testing.T) {
+	const (
+		seedPeerID       = uint64(3)
+		seedAddr         = "127.0.0.1:68503"
+		oldConsensusAddr = "127.0.0.1:68599"
+	)
+
+	t.Run("newer_index_30_starts_first_then_lagging_index_20_tombstone_rejected", func(t *testing.T) {
+		u1 := newMockPeerUpdater()
+		u2 := newMockPeerUpdater()
+		l := &Loglet{
+			seedPeerAddrs:        map[uint64]string{seedPeerID: seedAddr},
+			committedRoutes:      make(map[uint64]string),
+			committedRouteIndex:  make(map[uint64]uint64),
+			appliedRoutesByNode:  make(map[uint64]map[uint64]string),
+			scopedUpdaters:       make(map[uint64]PeerUpdater),
+			scopedInstalledPeers: make(map[uint64]map[uint64]struct{}),
+			cleanedRouteNodes:    make(map[uint64]struct{}),
+			provisionalRoutes:    make(map[uint64]provisionalPeerRoute),
+		}
+
+		// Replica 1 starts FIRST on a fresh Loglet at recoveredIdx=30 after
+		// remove@20 -> addressless re-add@30 (committedIdx==0, removedMembers empty,
+		// seedPeerID present in ConfState). Must fence committedRouteIndex[3] = 30!
+		l.syncRecoveredPeerRoutes(
+			1,
+			30,
+			&raftpb.ConfState{Voters: []uint64{1, 2, seedPeerID}},
+			map[uint64]string{},
+			nil,
+			u1,
+			false,
+		)
+		if gotIdx := l.committedRouteIndex[seedPeerID]; gotIdx != 30 {
+			t.Fatalf("committedRouteIndex[%d] after index-30 startup = %d, want 30", seedPeerID, gotIdx)
+		}
+		if got, ok := u1.get(seedPeerID); !ok || got != seedAddr {
+			t.Fatalf("u1 peer %d = (%q, %v), want (%q, true)", seedPeerID, got, ok, seedAddr)
+		}
+
+		// Lagging Replica 2 starts SECOND at recoveredIdx=20 carrying the older
+		// removal tombstone removedMembers[3]=20 (seedPeerID absent from ConfState):
+		// stale tombstone 20 < 30 MUST be rejected and u2 MUST converge to seedAddr!
+		l.syncRecoveredPeerRoutes(
+			2,
+			20,
+			&raftpb.ConfState{Voters: []uint64{1, 2}},
+			map[uint64]string{},
+			map[uint64]uint64{seedPeerID: 20},
+			u2,
+			false,
+		)
+		if got, ok := l.committedRoutes[seedPeerID]; !ok || got != seedAddr {
+			t.Fatalf("stale index-20 tombstone clobbered committedRoutes[%d]: got (%q, %v), want (%q, true)",
+				seedPeerID, got, ok, seedAddr)
+		}
+		if gotIdx := l.committedRouteIndex[seedPeerID]; gotIdx != 30 {
+			t.Fatalf("stale index-20 tombstone changed committedRouteIndex[%d] = %d, want 30", seedPeerID, gotIdx)
+		}
+		if got, ok := u2.get(seedPeerID); !ok || got != seedAddr {
+			t.Fatalf("lagging u2 did not converge to seedAddr %q: got (%q, %v)", seedAddr, got, ok)
+		}
+		if l.peerRouteRetryPending.Load() {
+			t.Fatalf("expected peerRouteRetryPending=false when both u1 and u2 hold seedAddr")
+		}
+	})
+
+	t.Run("lagging_index_10_consensus_addr_starts_first_then_newer_index_30_seed_replaces_it", func(t *testing.T) {
+		u1 := newMockPeerUpdater()
+		u2 := newMockPeerUpdater()
+		l := &Loglet{
+			seedPeerAddrs:        map[uint64]string{seedPeerID: seedAddr},
+			committedRoutes:      make(map[uint64]string),
+			committedRouteIndex:  make(map[uint64]uint64),
+			appliedRoutesByNode:  make(map[uint64]map[uint64]string),
+			scopedUpdaters:       make(map[uint64]PeerUpdater),
+			scopedInstalledPeers: make(map[uint64]map[uint64]struct{}),
+			cleanedRouteNodes:    make(map[uint64]struct{}),
+			provisionalRoutes:    make(map[uint64]provisionalPeerRoute),
+		}
+
+		// Lagging Replica 2 starts FIRST at recoveredIdx=10 with an old consensus
+		// address in memberAddrs (committedRouteIndex[3] = 10).
+		l.syncRecoveredPeerRoutes(
+			2,
+			10,
+			&raftpb.ConfState{Voters: []uint64{1, 2, seedPeerID}},
+			map[uint64]string{seedPeerID: oldConsensusAddr},
+			nil,
+			u2,
+			false,
+		)
+		if got, ok := u2.get(seedPeerID); !ok || got != oldConsensusAddr {
+			t.Fatalf("u2 initial peer %d = (%q, %v), want (%q, true)", seedPeerID, got, ok, oldConsensusAddr)
+		}
+
+		// Newer Replica 1 starts SECOND at recoveredIdx=30 after remove@20 ->
+		// addressless re-add@30 (seedPeerID in ConfState, absent from memberAddrs):
+		// MUST overwrite stale index-10 consensus route with seedAddr@30 and arm
+		// reconciliation for sibling u2!
+		l.syncRecoveredPeerRoutes(
+			1,
+			30,
+			&raftpb.ConfState{Voters: []uint64{1, 2, seedPeerID}},
+			map[uint64]string{},
+			nil,
+			u1,
+			false,
+		)
+		if got, ok := l.committedRoutes[seedPeerID]; !ok || got != seedAddr {
+			t.Fatalf("newer index-30 seed recovery did not replace stale index-10 route: got (%q, %v), want (%q, true)",
+				got, ok, seedAddr)
+		}
+		if gotIdx := l.committedRouteIndex[seedPeerID]; gotIdx != 30 {
+			t.Fatalf("committedRouteIndex[%d] = %d, want 30", seedPeerID, gotIdx)
+		}
+		if got, ok := u1.get(seedPeerID); !ok || got != seedAddr {
+			t.Fatalf("u1 peer %d = (%q, %v), want (%q, true)", seedPeerID, got, ok, seedAddr)
+		}
+		if !l.peerRouteRetryPending.Load() {
+			t.Fatalf("expected peerRouteRetryPending=true so sibling u2 replaces stale %q with %q", oldConsensusAddr, seedAddr)
+		}
+
+		l.reconcileCommittedPeerRoutes(2, u2, false)
+		if got, ok := u2.get(seedPeerID); !ok || got != seedAddr {
+			t.Fatalf("sibling u2 did not reconcile to %q: got (%q, %v)", seedAddr, got, ok)
+		}
+		if l.peerRouteRetryPending.Load() {
+			t.Fatalf("expected peerRouteRetryPending=false after both u1 and u2 converged to %q", seedAddr)
+		}
+	})
+}
