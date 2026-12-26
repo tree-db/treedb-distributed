@@ -681,9 +681,10 @@ func (c *distributedSQLConn) execCreateUniqueIndex(ctx context.Context, tx *txn.
 		}
 	}
 
-	// Validate existing rows transactionally and backfill secondary unique index entries.
+	// Validate existing rows transactionally (fenced even under REPEATABLE READ)
+	// and backfill secondary unique index entries.
 	prefix := sqlTablePrefix(def.Name)
-	entries, err := tx.Scan(ctx, prefix, sqlPrefixUpper(prefix))
+	entries, err := tx.ScanFenced(ctx, prefix, sqlPrefixUpper(prefix))
 	if err != nil {
 		return 0, err
 	}

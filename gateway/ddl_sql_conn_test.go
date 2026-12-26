@@ -17,6 +17,7 @@ import (
 	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/gateway"
 	"github.com/tree-db/treedb-distributed/rangedir"
+	"github.com/tree-db/treedb-distributed/txn"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
@@ -1270,6 +1271,90 @@ func TestPGWire_DistributedSQLConnector_RepeatableReadFencedAgainstConcurrentUni
 			assertPGWireSQLState(t, c1.SimpleQuery(`COMMIT`), pgwire.SQLStateSerializationFailure,
 				"REPEATABLE READ COMMIT after prior read + concurrent CREATE UNIQUE INDEX")
 			_ = c1.SimpleQuery(`ROLLBACK`)
+		}
+
+		// 8. Symmetric case: CREATE UNIQUE INDEX inside REPEATABLE READ must fence its
+		//    backfill scan against concurrent committed INSERTs (both inside and outside
+		//    the HLC uncertainty window) so an incomplete backfill never commits!
+		{
+			tbl := "rr_backfill_in_unc"
+			if _, err := db.ExecContext(ctx, `CREATE TABLE `+tbl+` (id TEXT PRIMARY KEY, email TEXT)`); err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tbl, err)
+			}
+			txIdx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+			if err != nil {
+				t.Fatalf("BeginTx REPEATABLE READ (%s): %v", tbl, err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO `+tbl+` (id, email) VALUES ('1', 'x')`); err != nil {
+				_ = txIdx.Rollback()
+				t.Fatalf("concurrent INSERT (%s): %v", tbl, err)
+			}
+			_, idxErr := txIdx.ExecContext(ctx, `CREATE UNIQUE INDEX idx_`+tbl+`_email ON `+tbl+` (email)`)
+			if idxErr != nil {
+				assertDriverSQLState(t, idxErr, pgwire.SQLStateSerializationFailure,
+					"REPEATABLE READ CREATE UNIQUE INDEX fenced against concurrent INSERT ("+tbl+")")
+				_ = txIdx.Rollback()
+			} else {
+				commitIdxErr := txIdx.Commit()
+				assertDriverSQLState(t, commitIdxErr, pgwire.SQLStateSerializationFailure,
+					"REPEATABLE READ CREATE UNIQUE INDEX COMMIT fenced against concurrent INSERT ("+tbl+")")
+			}
+			if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_`+tbl+`_email ON `+tbl+` (email)`); err != nil {
+				t.Fatalf("fresh CREATE UNIQUE INDEX (%s): %v", tbl, err)
+			}
+			_, postDupErr := db.ExecContext(ctx, `INSERT INTO `+tbl+` (id, email) VALUES ('2', 'x')`)
+			assertDriverSQLState(t, postDupErr, pgwire.SQLStateUniqueViolation,
+				"post-fresh-index duplicate INSERT ("+tbl+")")
+		}
+
+		// 9. Outside HLC uncertainty window: verify ScanFenced records readSpans so
+		//    ReadTSCache bump + commit-time span refresh aborts txIdx.Commit() with 40001!
+		{
+			shortUncCoord, err := txn.NewTxnCoordinator(txn.CoordinatorConfig{
+				RPC:            coord.RPC(),
+				Clock:          coord.Clock(),
+				MaxClockOffset: 5 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("NewTxnCoordinator(shortUnc): %v", err)
+			}
+			defer shortUncCoord.Close()
+			shortConn, err := gateway.NewDistributedSQLConnector(shortUncCoord)
+			if err != nil {
+				t.Fatalf("NewDistributedSQLConnector(shortUnc): %v", err)
+			}
+			shortDB := stdsql.OpenDB(shortConn)
+			shortDB.SetMaxOpenConns(4)
+			defer func() { _ = shortDB.Close() }()
+
+			tbl := "rr_backfill_past_unc"
+			if _, err := shortDB.ExecContext(ctx, `CREATE TABLE `+tbl+` (id TEXT PRIMARY KEY, email TEXT)`); err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tbl, err)
+			}
+			txIdx, err := shortDB.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+			if err != nil {
+				t.Fatalf("BeginTx REPEATABLE READ (%s): %v", tbl, err)
+			}
+			// Wait past MaxClockOffset (5ms) so concurrent INSERT lands outside txIdx's uncertainty window.
+			time.Sleep(15 * time.Millisecond)
+			if _, err := shortDB.ExecContext(ctx, `INSERT INTO `+tbl+` (id, email) VALUES ('1', 'x')`); err != nil {
+				_ = txIdx.Rollback()
+				t.Fatalf("concurrent INSERT (%s): %v", tbl, err)
+			}
+			if _, err := txIdx.ExecContext(ctx, `CREATE UNIQUE INDEX idx_`+tbl+`_email ON `+tbl+` (email)`); err != nil {
+				_ = txIdx.Rollback()
+				t.Fatalf("expected ScanFenced past uncertainty window to buffer CREATE UNIQUE INDEX, got %v", err)
+			}
+			commitIdxErr := txIdx.Commit()
+			assertDriverSQLState(t, commitIdxErr, pgwire.SQLStateSerializationFailure,
+				"REPEATABLE READ CREATE UNIQUE INDEX COMMIT past uncertainty window must abort with 40001")
+
+			if _, err := shortDB.ExecContext(ctx, `CREATE UNIQUE INDEX idx_`+tbl+`_email ON `+tbl+` (email)`); err != nil {
+				t.Fatalf("fresh CREATE UNIQUE INDEX (%s): %v", tbl, err)
+			}
+			_, postDupErr := shortDB.ExecContext(ctx, `INSERT INTO `+tbl+` (id, email) VALUES ('2', 'x')`)
+			assertDriverSQLState(t, postDupErr, pgwire.SQLStateUniqueViolation,
+				"post-fresh-index duplicate INSERT ("+tbl+")")
 		}
 	}
 

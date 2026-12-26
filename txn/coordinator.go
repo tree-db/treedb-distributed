@@ -441,13 +441,18 @@ func (tx *CoordinatorTx) recordPointRead(key []byte) {
 	tx.recordFencedPointRead(key)
 }
 
+func (tx *CoordinatorTx) recordFencedSpanRead(start, end []byte) {
+	tx.hasReadValue = true
+	tx.readSpans = append(tx.readSpans, KeySpan{Start: bytes.Clone(start), End: bytes.Clone(end)})
+}
+
 func (tx *CoordinatorTx) recordSpanRead(start, end []byte) {
 	tx.hasReadValue = true
 	if tx.isolation != IsolationSerializable {
 		// SI: zero ReadSet allocation!
 		return
 	}
-	tx.readSpans = append(tx.readSpans, KeySpan{Start: bytes.Clone(start), End: bytes.Clone(end)})
+	tx.recordFencedSpanRead(start, end)
 }
 
 // Get reads key at tx's consistent snapshot with Read-Your-Own-Writes and SSI
@@ -638,6 +643,81 @@ func (tx *CoordinatorTx) Scan(ctx context.Context, start, end []byte) ([]KVEntry
 		}
 
 		tx.recordSpanRead(start, end)
+		return tx.overlayWritesOnScan(merged, start, end), nil
+	}
+	tx.coord.serializationAborts.Add(1)
+	return nil, newSerializationError("exceeded HLC uncertainty scan refresh attempts", ErrReadRestart)
+}
+
+// ScanFenced reads all committed entries in [start, end) merged with local
+// Read-Your-Own-Writes using SSI-grade ReadTSCache span recording, HLC
+// uncertainty checks, and commit-time span refresh validation even inside an
+// IsolationSnapshot (REPEATABLE READ) read-write transaction. Intended for
+// fencing DDL backfill scans (such as CREATE UNIQUE INDEX) against concurrent
+// writers without adding read-set overhead to ordinary SI scans.
+func (tx *CoordinatorTx) ScanFenced(ctx context.Context, start, end []byte) ([]KVEntry, error) {
+	if tx.readOnly {
+		return tx.Scan(ctx, start, end)
+	}
+	if tx.closed {
+		return nil, ErrTxnAborted
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	for bump := 0; bump < tx.coord.maxCommitBumps; bump++ {
+		routes, err := tx.coord.rpc.RouteSpan(start, end)
+		if err != nil {
+			return nil, err
+		}
+		rec := tx.readRecord()
+		rec.Isolation = IsolationSerializable
+		if rec.LastHeartbeat.IsZero() {
+			rec.LastHeartbeat = tx.readTS.AddWall(tx.coord.maxClockOffset)
+		}
+		var (
+			merged    []KVEntry
+			uncTarget hlc.Timestamp
+			splitHit  bool
+		)
+		for _, rt := range routes {
+			entries, serr := tx.coord.rpc.ScanSpan(ctx, rt.ShardID, &rec, rt.Start, rt.End)
+			if serr != nil {
+				if errors.Is(serr, ErrRangeSplit) {
+					splitHit = true
+					break
+				}
+				var uncErr *UncertaintyBumpError
+				if errors.As(serr, &uncErr) {
+					if uncTarget.Less(uncErr.ObservedTS) {
+						uncTarget = uncErr.ObservedTS
+					}
+					break
+				}
+				if IsRetryableConflict(serr) {
+					tx.coord.serializationAborts.Add(1)
+				}
+				return nil, serr
+			}
+			merged = append(merged, entries...)
+		}
+		if splitHit {
+			continue
+		}
+		if !uncTarget.IsZero() {
+			if tx.isolation == IsolationSnapshot && tx.hasReadValue {
+				tx.coord.serializationAborts.Add(1)
+				return nil, newSerializationError("concurrent fenced scan conflict under snapshot isolation", ErrReadRestart)
+			}
+			if berr := tx.handleUncertaintyBump(ctx, uncTarget); berr != nil {
+				tx.coord.serializationAborts.Add(1)
+				return nil, berr
+			}
+			continue
+		}
+
+		tx.recordFencedSpanRead(start, end)
 		return tx.overlayWritesOnScan(merged, start, end), nil
 	}
 	tx.coord.serializationAborts.Add(1)
