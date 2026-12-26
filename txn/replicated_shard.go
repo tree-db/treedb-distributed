@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1994,11 +1993,14 @@ func (rs *ReplicatedTxnStore) ExecuteScanSpan(
 }
 
 // ExecuteScanSpanPage serves one bounded page of a linearizable transactional
-// range scan [start, end) on the owning range primary while recording [start,
-// end) in the range's ReadTSCache. When maxBytes > 0 and the estimated wire
-// size reaches maxBytes before exhausting [start, end), it returns (page,
-// nextStart, true, nil) so remote HTTP callers can paginate cleanly at the
-// exact same ReadTS without exceeding per-RPC payload limits.
+// range scan [start, end) on the owning range primary by streaming intents and
+// MVCC versions in lexicographical key order and stopping as soon as maxBytes
+// is reached (after emitting at least one entry). It records the exact
+// inspected interval in the range's ReadTSCache: [start, nextStart) when
+// more is true, or [start, end) when the scan reaches end. When maxBytes > 0
+// and the estimated wire size reaches maxBytes before exhausting [start, end),
+// it returns (page, nextStart, true, nil) so remote HTTP callers can paginate
+// cleanly at the exact same ReadTS without exceeding per-RPC payload limits.
 func (rs *ReplicatedTxnStore) ExecuteScanSpanPage(
 	ctx context.Context,
 	host *virtuallog.PartitionHost,
@@ -2073,120 +2075,163 @@ func (rs *ReplicatedTxnStore) ExecuteScanSpanPage(
 				boundsErr = ErrOutOfRangeBounds
 				return nil
 			}
-			intents, ierr := rs.store.ListIntentsInRange(start, end)
+			intentStart := []byte(IntentKeyPrefix)
+			if len(start) > 0 {
+				intentStart = EncodeIntentKey(start)
+			}
+			intentEnd := prefixUpperBound([]byte(IntentKeyPrefix))
+			if len(end) > 0 {
+				intentEnd = EncodeIntentKey(end)
+			}
+			iterMVCC := readMVCC
+			if maxUncMVCC > readMVCC {
+				iterMVCC = maxUncMVCC
+			}
+
+			iit, ierr := rs.store.db.Iterator(intentStart, intentEnd)
 			if ierr != nil {
 				return ierr
 			}
-			ownIntents := make(map[string]WriteIntent)
-			for i := range intents {
-				in := intents[i]
-				if !eff.ID.IsZero() && in.TxnID == eff.ID {
-					ownIntents[string(in.Key)] = in
-					continue
-				}
-				if eff.Isolation == IsolationSnapshot && eff.ReadTS.Less(in.ProvisionalTS) {
-					continue
-				}
-				if eff.Isolation == IsolationSerializable {
-					limit := eff.ReadTS
-					if !maxUncTS.IsZero() && limit.Less(maxUncTS) {
-						limit = maxUncTS
-					}
-					if limit.Less(in.ProvisionalTS) {
-						continue
-					}
-				}
-				cp := in.Clone()
-				blocker = &cp
-				wound = !eff.ID.IsZero() && ShouldWound(eff.Priority, eff.ID, in.Priority, in.TxnID)
-				if !wound {
-					wh = rs.store.waitQueue.RegisterWait(in.TxnID)
-				}
-				return nil
-			}
-
-			if maxUncMVCC > readMVCC {
-				uit, uerr := rs.store.mvcc.IterateVersions(mvcc.VersionIteratorOptions{
-					LowerBound:    start,
-					UpperBound:    end,
-					ReadTimestamp: maxUncMVCC,
-				})
-				if uerr != nil {
-					return uerr
-				}
-				var maxObs uint64
-				for ; uit.Valid(); uit.NextKey() {
-					ev := uit.EntryView()
-					if ev.Timestamp > readMVCC && ev.Timestamp > maxObs {
-						maxObs = ev.Timestamp
-					}
-				}
-				uiterErr := uit.Error()
-				_ = uit.Close()
-				if uiterErr != nil {
-					return uiterErr
-				}
-				if maxObs > 0 {
-					uncErr = &UncertaintyBumpError{ObservedTS: mvccUint64ToHLC(maxObs)}
-					return nil
-				}
-			}
-
-			it, ierr := rs.store.mvcc.IterateVersions(mvcc.VersionIteratorOptions{
+			mit, merr := rs.store.mvcc.IterateVersions(mvcc.VersionIteratorOptions{
 				LowerBound:    start,
 				UpperBound:    end,
-				ReadTimestamp: readMVCC,
+				ReadTimestamp: iterMVCC,
 			})
-			if ierr != nil {
-				return ierr
+			if merr != nil {
+				_ = iit.Close()
+				return merr
 			}
-			seen := make(map[string]struct{})
-			for ; it.Valid(); it.NextKey() {
-				ev := it.Entry()
-				if in, hasOwn := ownIntents[string(ev.Key)]; hasOwn {
-					seen[string(ev.Key)] = struct{}{}
-					if in.Op != IntentDelete {
-						out = append(out, KVEntry{Key: bytes.Clone(in.Key), Value: bytes.Clone(in.Value), CommitTS: in.ProvisionalTS})
+			closeIters := func() error {
+				return errors.Join(iit.Error(), mit.Error(), iit.Close(), mit.Close())
+			}
+
+			acc := 0
+			intentPrefix := []byte(IntentKeyPrefix)
+			for iit.Valid() || mit.Valid() {
+				var (
+					hasIntent bool
+					hasMVCC   bool
+					iKey      []byte
+					mv        mvcc.Version
+				)
+				if iit.Valid() {
+					rawKey := iit.Key()
+					if !bytes.HasPrefix(rawKey, intentPrefix) {
+						_ = closeIters()
+						return fmt.Errorf("%w: intent iterator key missing prefix", ErrInvalidRecord)
 					}
-					continue
+					hasIntent = true
+					iKey = rawKey[len(intentPrefix):]
 				}
-				if ev.State == mvcc.Present {
-					out = append(out, KVEntry{Key: ev.Key, Value: ev.Value, CommitTS: mvccUint64ToHLC(ev.Timestamp)})
+				if mit.Valid() {
+					hasMVCC = true
+					mv = mit.EntryView()
 				}
-			}
-			iterErr := it.Error()
-			_ = it.Close()
-			if iterErr != nil {
-				return iterErr
-			}
-			cache.RecordSpan(start, end, eff.ReadTS, eff.ID)
-			if len(ownIntents) > 0 {
-				ownKeys := make([]string, 0, len(ownIntents))
-				for k := range ownIntents {
-					ownKeys = append(ownKeys, k)
+
+				useIntent := hasIntent && (!hasMVCC || bytes.Compare(iKey, mv.Key) <= 0)
+				useMVCC := hasMVCC && (!hasIntent || bytes.Compare(mv.Key, iKey) <= 0)
+				curKey := iKey
+				if !useIntent {
+					curKey = mv.Key
 				}
-				sort.Strings(ownKeys)
-				for _, k := range ownKeys {
-					in := ownIntents[k]
-					if _, done := seen[k]; !done && in.Op != IntentDelete {
-						out = append(out, KVEntry{Key: bytes.Clone(in.Key), Value: bytes.Clone(in.Value), CommitTS: in.ProvisionalTS})
+
+				// Once the page budget is already exhausted (after emitting at
+				// least one row), stop immediately on the next key without
+				// decoding its intent or checking conflict/uncertainty.
+				if maxBytes > 0 && len(out) > 0 && acc >= maxBytes {
+					nextStart = bytes.Clone(curKey)
+					more = true
+					break
+				}
+
+				var (
+					hasOwn bool
+					ownIn  WriteIntent
+				)
+				if useIntent {
+					in, derr := DecodeWriteIntent(iit.Value())
+					if derr != nil {
+						_ = closeIters()
+						return derr
+					}
+					if !eff.ID.IsZero() && in.TxnID == eff.ID {
+						hasOwn = true
+						ownIn = in
+					} else {
+						skip := false
+						if eff.Isolation == IsolationSnapshot && eff.ReadTS.Less(in.ProvisionalTS) {
+							skip = true
+						}
+						if eff.Isolation == IsolationSerializable {
+							limit := eff.ReadTS
+							if !maxUncTS.IsZero() && limit.Less(maxUncTS) {
+								limit = maxUncTS
+							}
+							if limit.Less(in.ProvisionalTS) {
+								skip = true
+							}
+						}
+						if !skip {
+							cp := in.Clone()
+							blocker = &cp
+							wound = !eff.ID.IsZero() && ShouldWound(eff.Priority, eff.ID, in.Priority, in.TxnID)
+							if !wound {
+								wh = rs.store.waitQueue.RegisterWait(in.TxnID)
+							}
+							if cerr := closeIters(); cerr != nil {
+								return cerr
+							}
+							return nil
+						}
 					}
 				}
-			}
-			sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i].Key, out[j].Key) < 0 })
-			if maxBytes > 0 && len(out) > 1 {
-				acc := 0
-				for i := range out {
+
+				if useMVCC && maxUncMVCC > readMVCC && mv.Timestamp > readMVCC {
+					uncErr = &UncertaintyBumpError{ObservedTS: mvccUint64ToHLC(mv.Timestamp)}
+					if cerr := closeIters(); cerr != nil {
+						return cerr
+					}
+					return nil
+				}
+
+				if hasOwn {
+					if ownIn.Op != IntentDelete {
+						// Account conservatively for JSON + base64 expansion (~1.34x -> 2x).
+						entryEst := len(ownIn.Key)*2 + len(ownIn.Value)*2 + 96
+						if maxBytes > 0 && len(out) > 0 && acc+entryEst > maxBytes {
+							nextStart = bytes.Clone(curKey)
+							more = true
+							break
+						}
+						out = append(out, KVEntry{Key: ownIn.Key, Value: ownIn.Value, CommitTS: ownIn.ProvisionalTS})
+						acc += entryEst
+					}
+				} else if useMVCC && mv.State == mvcc.Present {
 					// Account conservatively for JSON + base64 expansion (~1.34x -> 2x).
-					entryEst := len(out[i].Key)*2 + len(out[i].Value)*2 + 96
-					if i > 0 && acc+entryEst > maxBytes {
-						nextStart = bytes.Clone(out[i].Key)
-						out = out[:i]
+					entryEst := len(mv.Key)*2 + len(mv.Value)*2 + 96
+					if maxBytes > 0 && len(out) > 0 && acc+entryEst > maxBytes {
+						nextStart = bytes.Clone(curKey)
 						more = true
 						break
 					}
+					out = append(out, KVEntry{Key: bytes.Clone(mv.Key), Value: bytes.Clone(mv.Value), CommitTS: mvccUint64ToHLC(mv.Timestamp)})
 					acc += entryEst
 				}
+
+				if useIntent {
+					iit.Next()
+				}
+				if useMVCC {
+					mit.NextKey()
+				}
+			}
+			if cerr := closeIters(); cerr != nil {
+				return cerr
+			}
+			if more {
+				cache.RecordSpan(start, nextStart, eff.ReadTS, eff.ID)
+			} else {
+				cache.RecordSpan(start, end, eff.ReadTS, eff.ID)
 			}
 			return nil
 		})

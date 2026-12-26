@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -1392,5 +1393,338 @@ func TestReplicatedTxnStore_CommitSingleRangeTimestampBumpRetryDoesNotReplayCach
 	val, found, err := rs.IntentStore().ReadKey(ctx, &TxnRecord{ReadTS: nextMVCCSafeTimestamp(gotTS)}, key)
 	if err != nil || !found || string(val) != "v2" {
 		t.Fatalf("read after attempt 2 = (%q, %v, %v), want (v2, true, nil)", val, found, err)
+	}
+}
+
+func TestReplicatedTxnStore_ExecuteScanSpanPageStreamsEarlyAndProtectsScannedInterval(t *testing.T) {
+	ctx := context.Background()
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-scan-stream")))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const partID = "range-1"
+	bounds := replication.RangeBounds{}
+	rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB: db,
+		BoundsForPartition: func(pid string) (replication.RangeBounds, bool) {
+			return bounds, pid == partID
+		},
+		IsLocalLeader: func(pid string) (bool, uint64) {
+			return pid == partID, 1
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore: %v", err)
+	}
+
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "node-1",
+		SharedDB:    db,
+		RangeBounds: &bounds,
+		Loglet:      &memTestLoglet{partitionID: partID, epoch: 1},
+		ApplyFunc:   rs.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	const total = 1000
+	writes := make([]WriteIntent, 0, total)
+	seedID := TxnID{0xA1}
+	anchor := []byte("row/0000")
+	for i := 0; i < total; i++ {
+		k := []byte(fmt.Sprintf("row/%04d", i))
+		v := bytes.Repeat([]byte{byte('a' + (i % 26))}, 40)
+		writes = append(writes, WriteIntent{TxnID: seedID, AnchorKey: anchor, Key: k, Value: v, Op: IntentPut})
+	}
+	seedTS := rs.Clock().Now()
+	commitTS, err := rs.ExecuteCommitSingleRange(ctx, host, nil, &TxnRecord{
+		ID: seedID, AnchorKey: anchor, Isolation: IsolationSerializable, ReadTS: seedTS, CommitTS: seedTS,
+	}, writes, nil, nil, false)
+	if err != nil {
+		t.Fatalf("seed ExecuteCommitSingleRange: %v", err)
+	}
+
+	// Stage a conflicting intent at row 500 (far past page 1) with higher priority
+	// so a reader encountering it cannot wound it and blocks until timeout.
+	row500 := []byte("row/0500")
+	readTS := nextMVCCSafeTimestamp(commitTS)
+	blockerID := TxnID{0xB2}
+	blockerRec := &TxnRecord{
+		ID:            blockerID,
+		AnchorKey:     row500,
+		State:         TxnPending,
+		Isolation:     IsolationSerializable,
+		Priority:      1000,
+		ReadTS:        readTS,
+		LastHeartbeat: readTS,
+	}
+	if err := rs.IntentStore().WriteIntentBatch(ctx, blockerRec, []WriteIntent{{
+		TxnID:     blockerID,
+		AnchorKey: row500,
+		Key:       row500,
+		Value:     []byte("uncommitted"),
+		Op:        IntentPut,
+	}}); err != nil {
+		t.Fatalf("WriteIntentBatch blocker row 500: %v", err)
+	}
+
+	// Place a newer committed version at row 750 inside an SSI uncertainty window
+	// above readTS to confirm page 1 also skips out-of-page uncertainty checks.
+	row750 := []byte("row/0750")
+	uncTS := nextMVCCSafeTimestamp(readTS)
+	uncID := TxnID{0xB3}
+	uncCommitTS, err := rs.ExecuteCommitSingleRange(ctx, host, nil, &TxnRecord{
+		ID: uncID, AnchorKey: row750, Isolation: IsolationSerializable, ReadTS: uncTS, CommitTS: uncTS,
+	}, []WriteIntent{{TxnID: uncID, AnchorKey: row750, Key: row750, Value: []byte("uncertain"), Op: IntentPut}}, nil, nil, false)
+	if err != nil {
+		t.Fatalf("commit uncertain row 750: %v", err)
+	}
+
+	readRec := &TxnRecord{
+		ID:            TxnID{0xB4},
+		Isolation:     IsolationSerializable,
+		Priority:      1,
+		ReadTS:        readTS,
+		LastHeartbeat: uncCommitTS,
+	}
+
+	// Page 1 with a small budget must stop early: it must NOT block on row 500's
+	// conflicting intent and must NOT bump on row 750's uncertain version.
+	const pageBytes = 1000
+	page1, nextStart, more, err := rs.ExecuteScanSpanPage(ctx, host, nil, readRec, []byte("row/"), []byte("row0"), pageBytes)
+	if err != nil {
+		t.Fatalf("ExecuteScanSpanPage page 1 failed (did it scan past page budget?): %v", err)
+	}
+	if !more || len(nextStart) == 0 || len(page1) == 0 || len(page1) >= 20 {
+		t.Fatalf("unexpected page 1 result: len=%d nextStart=%q more=%v", len(page1), nextStart, more)
+	}
+
+	// ReadTSCache must cover [row/, nextStart) and MUST NOT cover row 500 or nextStart itself.
+	cache := rs.primePrimaryCache(partID, 1, 1)
+	if got := cache.MaxReadExcluding(page1[0].Key, TxnID{0xFF}); got.Less(readTS) {
+		t.Fatalf("ReadTSCache missing scanned key %q: got %s, want >= %s", page1[0].Key, got, readTS)
+	}
+	gapKey := append(bytes.Clone(page1[0].Key), 0x00)
+	if got := cache.MaxReadExcluding(gapKey, TxnID{0xFF}); got.Less(readTS) {
+		t.Fatalf("ReadTSCache missing scanned gap %q: got %s, want >= %s", gapKey, got, readTS)
+	}
+	if got := cache.MaxReadExcluding(row500, TxnID{0xFF}); !got.Less(readTS) {
+		t.Fatalf("ReadTSCache unexpectedly covered uninspected row 500: got %s >= %s", got, readTS)
+	}
+	if got := cache.MaxReadExcluding(nextStart, TxnID{0xFF}); !got.Less(readTS) {
+		t.Fatalf("ReadTSCache unexpectedly covered exclusive nextStart %q: got %s >= %s", nextStart, got, readTS)
+	}
+
+	// Paginating forward from page 1 must hit row 500's conflict when reaching it.
+	shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	cur := nextStart
+	hitConflict := false
+	for i := 0; i < total; i++ {
+		_, ns, m, perr := rs.ExecuteScanSpanPage(shortCtx, host, nil, readRec, cur, []byte("row0"), pageBytes)
+		if errors.Is(perr, context.DeadlineExceeded) {
+			hitConflict = true
+			break
+		}
+		if perr != nil {
+			t.Fatalf("unexpected error while paging toward row 500: %v", perr)
+		}
+		if !m {
+			break
+		}
+		cur = ns
+	}
+	if !hitConflict {
+		t.Fatalf("expected multi-page scan to block on conflicting intent at row 500")
+	}
+
+	// Abort the blocker intent at row 500; paging from row 0 with ReadTS=readTS
+	// must now reach row 750 and return UncertaintyBumpError.
+	if err := rs.IntentStore().ResolveIntentBatch(ctx, blockerID, TxnAborted, hlc.Timestamp{}, [][]byte{row500}); err != nil {
+		t.Fatalf("abort blocker row 500: %v", err)
+	}
+	cur = []byte("row/")
+	hitUnc := false
+	for i := 0; i < total; i++ {
+		_, ns, m, perr := rs.ExecuteScanSpanPage(ctx, host, nil, readRec, cur, []byte("row0"), pageBytes)
+		var uncErr *UncertaintyBumpError
+		if errors.As(perr, &uncErr) {
+			if uncErr.ObservedTS != uncCommitTS {
+				t.Fatalf("UncertaintyBumpError.ObservedTS = %s, want %s", uncErr.ObservedTS, uncCommitTS)
+			}
+			hitUnc = true
+			break
+		}
+		if perr != nil {
+			t.Fatalf("unexpected error while paging toward row 750: %v", perr)
+		}
+		if !m {
+			break
+		}
+		cur = ns
+	}
+	if !hitUnc {
+		t.Fatalf("expected multi-page scan to hit UncertaintyBumpError at row 750")
+	}
+
+	// With ReadTS past uncCommitTS, full multi-page scan must match all 1,000 rows exactly.
+	finalRec := &TxnRecord{ID: TxnID{0xB5}, Isolation: IsolationSerializable, ReadTS: nextMVCCSafeTimestamp(uncCommitTS)}
+	var paged []KVEntry
+	cur = []byte("row/")
+	pages := 0
+	for {
+		chunk, ns, m, perr := rs.ExecuteScanSpanPage(ctx, host, nil, finalRec, cur, []byte("row0"), pageBytes)
+		if perr != nil {
+			t.Fatalf("final ExecuteScanSpanPage page %d: %v", pages, perr)
+		}
+		pages++
+		paged = append(paged, chunk...)
+		if !m {
+			break
+		}
+		if len(ns) == 0 || bytes.Compare(ns, cur) <= 0 {
+			t.Fatalf("non-monotonic nextStart %q <= %q", ns, cur)
+		}
+		cur = ns
+	}
+	if pages < 100 || len(paged) != total {
+		t.Fatalf("final paginated scan = (%d rows across %d pages), want %d rows across >=100 pages", len(paged), pages, total)
+	}
+	for i := 0; i < total; i++ {
+		wantKey := []byte(fmt.Sprintf("row/%04d", i))
+		wantVal := bytes.Repeat([]byte{byte('a' + (i % 26))}, 40)
+		if i == 750 {
+			wantVal = []byte("uncertain")
+		}
+		if !bytes.Equal(paged[i].Key, wantKey) || !bytes.Equal(paged[i].Value, wantVal) {
+			t.Fatalf("row %d mismatch: got (%q,%q) want (%q,%q)", i, paged[i].Key, paged[i].Value, wantKey, wantVal)
+		}
+	}
+}
+
+func TestReplicatedTxnStore_ExecuteScanSpanPageOwnIntentsAndOversizedRow(t *testing.T) {
+	ctx := context.Background()
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-scan-own")))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const partID = "range-1"
+	bounds := replication.RangeBounds{}
+	rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB: db,
+		BoundsForPartition: func(pid string) (replication.RangeBounds, bool) {
+			return bounds, pid == partID
+		},
+		IsLocalLeader: func(pid string) (bool, uint64) {
+			return pid == partID, 1
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore: %v", err)
+	}
+
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "node-1",
+		SharedDB:    db,
+		RangeBounds: &bounds,
+		Loglet:      &memTestLoglet{partitionID: partID, epoch: 1},
+		ApplyFunc:   rs.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	// Seed committed rows k/01, k/03, k/05, k/07, k/09, k/11.
+	seedID := TxnID{0xC1}
+	seedWrites := make([]WriteIntent, 0, 6)
+	for _, s := range []string{"k/01", "k/03", "k/05", "k/07", "k/09", "k/11"} {
+		k := []byte(s)
+		seedWrites = append(seedWrites, WriteIntent{
+			TxnID: seedID, AnchorKey: []byte("k/01"), Key: k, Value: bytes.Repeat([]byte("v"), 60), Op: IntentPut,
+		})
+	}
+	now := rs.Clock().Now()
+	commitTS, err := rs.ExecuteCommitSingleRange(ctx, host, nil, &TxnRecord{
+		ID: seedID, AnchorKey: []byte("k/01"), Isolation: IsolationSerializable, ReadTS: now, CommitTS: now,
+	}, seedWrites, nil, nil, false)
+	if err != nil {
+		t.Fatalf("seed commit: %v", err)
+	}
+
+	// Stage own intents: inserts (k/00, k/04, k/12), normal update (k/03),
+	// oversized update (k/07 > maxBytes), and deletes (k/01, k/05, k/11).
+	ownID := TxnID{0xC2}
+	readTS := nextMVCCSafeTimestamp(commitTS)
+	ownRec := &TxnRecord{
+		ID:            ownID,
+		AnchorKey:     []byte("k/00"),
+		State:         TxnPending,
+		Isolation:     IsolationSerializable,
+		ReadTS:        readTS,
+		LastHeartbeat: readTS,
+	}
+	oversizedVal := bytes.Repeat([]byte("X"), 600)
+	ownIntents := []WriteIntent{
+		{TxnID: ownID, AnchorKey: []byte("k/00"), Key: []byte("k/00"), Value: []byte("ins-first"), Op: IntentPut},
+		{TxnID: ownID, AnchorKey: []byte("k/00"), Key: []byte("k/01"), Op: IntentDelete},
+		{TxnID: ownID, AnchorKey: []byte("k/00"), Key: []byte("k/03"), Value: []byte("upd-03"), Op: IntentPut},
+		{TxnID: ownID, AnchorKey: []byte("k/00"), Key: []byte("k/04"), Value: []byte("ins-mid"), Op: IntentPut},
+		{TxnID: ownID, AnchorKey: []byte("k/00"), Key: []byte("k/05"), Op: IntentDelete},
+		{TxnID: ownID, AnchorKey: []byte("k/00"), Key: []byte("k/07"), Value: oversizedVal, Op: IntentPut},
+		{TxnID: ownID, AnchorKey: []byte("k/00"), Key: []byte("k/11"), Op: IntentDelete},
+		{TxnID: ownID, AnchorKey: []byte("k/00"), Key: []byte("k/12"), Value: []byte("ins-last"), Op: IntentPut},
+	}
+	if err := rs.IntentStore().WriteIntentBatch(ctx, ownRec, ownIntents); err != nil {
+		t.Fatalf("WriteIntentBatch own intents: %v", err)
+	}
+
+	full, err := rs.ExecuteScanSpan(ctx, host, nil, ownRec, []byte("k/"), []byte("k0"))
+	if err != nil {
+		t.Fatalf("ExecuteScanSpan full: %v", err)
+	}
+
+	const maxBytes = 350
+	var paged []KVEntry
+	cur := []byte("k/")
+	sawOversizedSoloPage := false
+	for {
+		chunk, ns, more, perr := rs.ExecuteScanSpanPage(ctx, host, nil, ownRec, cur, []byte("k0"), maxBytes)
+		if perr != nil {
+			t.Fatalf("ExecuteScanSpanPage(%q): %v", cur, perr)
+		}
+		if len(chunk) == 1 && bytes.Equal(chunk[0].Key, []byte("k/07")) {
+			sawOversizedSoloPage = true
+			if !more {
+				t.Fatalf("expected oversized row page k/07 to set more=true")
+			}
+		}
+		paged = append(paged, chunk...)
+		if !more {
+			break
+		}
+		if len(ns) == 0 || bytes.Compare(ns, cur) <= 0 {
+			t.Fatalf("non-monotonic nextStart %q <= %q", ns, cur)
+		}
+		cur = ns
+	}
+	if !sawOversizedSoloPage {
+		t.Fatalf("expected oversized row k/07 to be emitted alone on its own page")
+	}
+	if len(paged) != len(full) {
+		t.Fatalf("paginated count = %d, want %d", len(paged), len(full))
+	}
+	for i := range full {
+		if !bytes.Equal(paged[i].Key, full[i].Key) || !bytes.Equal(paged[i].Value, full[i].Value) {
+			t.Fatalf("entry %d mismatch: got (%q,%d) want (%q,%d)", i, paged[i].Key, len(paged[i].Value), full[i].Key, len(full[i].Value))
+		}
 	}
 }
