@@ -45,11 +45,12 @@ type nativePreparedTxn struct {
 // with TrackReadSet OCC/SSI verification) and direct single-range 1-phase fast
 // path / multi-range 1-RTT Parallel Commit ExecuteBatch calls.
 type NativeTxnHandler struct {
-	coord     *txn.TxnCoordinator
-	routes    map[string]string
-	fallback  nativewire.ClusterSubmitter
-	lsnSeq    atomic.Uint64
-	isolation txn.IsolationLevel
+	coord        *txn.TxnCoordinator
+	routes       map[string]string
+	staticGroups map[string]bool
+	fallback     nativewire.ClusterSubmitter
+	lsnSeq       atomic.Uint64
+	isolation    txn.IsolationLevel
 
 	mu             sync.Mutex
 	active         map[string]*nativePreparedTxn
@@ -71,15 +72,22 @@ func NewNativeTxnHandler(coord *txn.TxnCoordinator, routes map[string]string) (*
 		return nil, fmt.Errorf("%w: nil TxnCoordinator", txn.ErrInvalidConfig)
 	}
 	cpRoutes := make(map[string]string, len(routes))
+	staticGroups := make(map[string]bool, len(routes))
 	for k, v := range routes {
-		cpRoutes[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		tk := strings.TrimSpace(k)
+		tv := strings.TrimSpace(v)
+		cpRoutes[tk] = tv
+		if tv != "" {
+			staticGroups[tv] = true
+		}
 	}
 	return &NativeTxnHandler{
-		coord:     coord,
-		routes:    cpRoutes,
-		isolation: txn.IsolationSerializable,
-		active:    make(map[string]*nativePreparedTxn),
-		completed: make(map[string]bool),
+		coord:        coord,
+		routes:       cpRoutes,
+		staticGroups: staticGroups,
+		isolation:    txn.IsolationSerializable,
+		active:       make(map[string]*nativePreparedTxn),
+		completed:    make(map[string]bool),
 	}, nil
 }
 
@@ -97,6 +105,17 @@ func nativeDocKey(groupID, collection string, docID []byte) []byte {
 	copy(out, prefix)
 	copy(out[len(prefix):], docID)
 	return out
+}
+
+func (h *NativeTxnHandler) docKey(groupID, collection string, docID []byte) []byte {
+	if len(h.routes) == 0 || !h.staticGroups[groupID] {
+		prefix := "native/" + collection + "/"
+		out := make([]byte, len(prefix)+len(docID))
+		copy(out, prefix)
+		copy(out[len(prefix):], docID)
+		return out
+	}
+	return nativeDocKey(groupID, collection, docID)
 }
 
 func (h *NativeTxnHandler) resolveGroup(dbName, collection string) (string, error) {
@@ -120,12 +139,17 @@ func (h *NativeTxnHandler) ExecuteBatch(ctx context.Context, isolation txn.Isola
 	}
 	tx := h.coord.Begin(isolation)
 	for _, op := range ops {
-		gid, err := h.resolveGroup("", op.Collection)
-		if err != nil {
-			_ = tx.Abort(ctx)
-			return hlc.Timestamp{}, err
+		var k []byte
+		if len(h.routes) == 0 {
+			k = h.docKey("", op.Collection, op.Key)
+		} else {
+			gid, err := h.resolveGroup("", op.Collection)
+			if err != nil {
+				_ = tx.Abort(ctx)
+				return hlc.Timestamp{}, err
+			}
+			k = h.docKey(gid, op.Collection, op.Key)
 		}
-		k := nativeDocKey(gid, op.Collection, op.Key)
 		if op.Delete {
 			if err := tx.Delete(k); err != nil {
 				_ = tx.Abort(ctx)
@@ -178,7 +202,7 @@ func (h *NativeTxnHandler) ResolveRouteGroup(ctx context.Context, dbName, collec
 func (h *NativeTxnHandler) GetShardDocument(ctx context.Context, groupID, collection string, docID []byte) ([]byte, bool, error) {
 	tx := h.coord.Begin(txn.IsolationSnapshot)
 	defer func() { _ = tx.Abort(ctx) }()
-	val, found, err := tx.Get(ctx, nativeDocKey(groupID, collection, docID))
+	val, found, err := tx.Get(ctx, h.docKey(groupID, collection, docID))
 	if err != nil {
 		return nil, false, mapMongoTxnErr(err)
 	}
@@ -218,7 +242,7 @@ func (h *NativeTxnHandler) PrepareShardTransaction(
 	var firstShardID string
 
 	for _, w := range writes {
-		key := nativeDocKey(groupID, w.Collection, w.DocumentID)
+		key := h.docKey(groupID, w.Collection, w.DocumentID)
 		sid, err := h.coord.RPC().RouteKey(key)
 		if err != nil {
 			return nativewire.ShardPrepareReceipt{}, err

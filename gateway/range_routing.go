@@ -1312,10 +1312,20 @@ func StartRangeProtocolServers(ctx context.Context, rr *RangeRouter, cfg Protoco
 		if err != nil {
 			return nil, fmt.Errorf("gateway: listen nativewire %q: %w", addr, err)
 		}
+		var submitter nativewire.ClusterSubmitter = &rangeSubmitterAdapter{rr: rr}
+		if cfg.TxnCoordinator != nil {
+			nativeHandler, herr := NewNativeTxnHandler(cfg.TxnCoordinator, nil)
+			if herr != nil {
+				_ = ln.Close()
+				return nil, fmt.Errorf("gateway: init nativewire multi-shard txn handler: %w", herr)
+			}
+			nativeHandler.SetFallbackSubmitter(&rangeSubmitterAdapter{rr: rr})
+			submitter = nativeHandler
+		}
 		srv := nativewire.NewServer(nativewire.ServerOptions{
 			Collections:            mgr,
 			Backend:                backend,
-			ClusterSubmitter:       &rangeSubmitterAdapter{rr: rr},
+			ClusterSubmitter:       submitter,
 			ClusterReadCoordinator: rr,
 		})
 		ps.nativeSrv = srv
@@ -1337,23 +1347,38 @@ func StartRangeProtocolServers(ctx context.Context, rr *RangeRouter, cfg Protoco
 		if cfg.TLSConfig != nil {
 			ln = &pgSSLListener{Listener: rawLn, tlsCfg: cfg.TLSConfig}
 		}
-		var sqlOpts []tdbsql.Option
-		if cfg.PGDefaultFormat != "" {
-			sqlOpts = append(sqlOpts, tdbsql.WithDefaultFormat(cfg.PGDefaultFormat))
+		var (
+			localConn *tdbsql.Connector
+			replDB    *stdsql.DB
+		)
+		if cfg.TxnCoordinator != nil {
+			sqlConn, serr := NewDistributedSQLConnector(cfg.TxnCoordinator)
+			if serr != nil {
+				_ = ln.Close()
+				return nil, fmt.Errorf("gateway: init distributed SQL connector: %w", serr)
+			}
+			sqlConn.SetMetadataStore(cfg.MetadataStore)
+			sqlConn.SetBranchManager(cfg.BranchManager)
+			replDB = stdsql.OpenDB(sqlConn)
+		} else {
+			var sqlOpts []tdbsql.Option
+			if cfg.PGDefaultFormat != "" {
+				sqlOpts = append(sqlOpts, tdbsql.WithDefaultFormat(cfg.PGDefaultFormat))
+			}
+			localConn = tdbsql.NewConnector(mgr, sqlOpts...)
+			var trackerKey any = rr
+			if mgr != nil {
+				trackerKey = mgr
+			}
+			replDB = stdsql.OpenDB(&rangeSQLConnector{
+				rr:            rr,
+				local:         localConn,
+				branchMgr:     cfg.BranchManager,
+				metadataStore: cfg.MetadataStore,
+				collections:   mgr,
+				schemaTracker: sharedSchemaConstraintTracker(trackerKey),
+			})
 		}
-		localConn := tdbsql.NewConnector(mgr, sqlOpts...)
-		var trackerKey any = rr
-		if mgr != nil {
-			trackerKey = mgr
-		}
-		replDB := stdsql.OpenDB(&rangeSQLConnector{
-			rr:            rr,
-			local:         localConn,
-			branchMgr:     cfg.BranchManager,
-			metadataStore: cfg.MetadataStore,
-			collections:   mgr,
-			schemaTracker: sharedSchemaConstraintTracker(trackerKey),
-		})
 		srv := pgwire.New(nil, pgwire.Config{
 			DefaultEngine: cfg.PGDefaultEngine,
 			DefaultFormat: cfg.PGDefaultFormat,
@@ -1376,26 +1401,40 @@ func StartRangeProtocolServers(ctx context.Context, rr *RangeRouter, cfg Protoco
 		if err != nil {
 			return nil, fmt.Errorf("gateway: listen mongo_gateway %q: %w", addr, err)
 		}
-		barrierLn := &rangeMongoReadBarrierListener{
-			Listener: ln,
-			ctx:      serveCtx,
-			rr:       rr,
-		}
 		srv := mongogateway.NewServer()
 		srv.Collections = mgr
 		srv.DefaultCollectionOptions = collections.CollectionOptions{
 			DocumentFormat: collections.DocumentFormatBSON,
 		}
-		srv.ClusterSubmitter = &rangeSubmitterAdapter{rr: rr}
 		srv.ClusterCatalogVersion = rr.CatalogVersion
 
+		var serveLn net.Listener = ln
+		if cfg.TxnCoordinator != nil {
+			mongoAdapter, merr := NewMongoMultiShardTxnAdapter(cfg.TxnCoordinator, nil)
+			if merr != nil {
+				_ = ln.Close()
+				return nil, fmt.Errorf("gateway: init mongo multi-shard txn adapter: %w", merr)
+			}
+			mongoAdapter.SetFallbackSubmitter(&rangeSubmitterAdapter{rr: rr})
+			// MongoMultiShardTxnAdapter implements ClusterSubmitter,
+			// ClusterMultiShardTxnProvider, and ClusterMultiShardQueryProvider.
+			srv.ClusterSubmitter = mongoAdapter
+		} else {
+			serveLn = &rangeMongoReadBarrierListener{
+				Listener: ln,
+				ctx:      serveCtx,
+				rr:       rr,
+			}
+			srv.ClusterSubmitter = &rangeSubmitterAdapter{rr: rr}
+		}
+
 		ps.mongoSrv = srv
-		ps.mongoLn = barrierLn
-		ps.mongoAddr = barrierLn.Addr().String()
+		ps.mongoLn = serveLn
+		ps.mongoAddr = serveLn.Addr().String()
 		ps.wg.Add(1)
 		go func() {
 			defer ps.wg.Done()
-			_ = srv.Serve(serveCtx, barrierLn)
+			_ = srv.Serve(serveCtx, serveLn)
 		}()
 	}
 

@@ -24,6 +24,7 @@ import (
 	tdbsql "treedb.dev/sql"
 
 	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/txn"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
@@ -56,6 +57,12 @@ type ProtocolConfig struct {
 	// StartProtocolServers and StartRangeProtocolServers. Leaving this nil
 	// fails closed with SQLSTATE 0A000.
 	MetadataStore controlplane.MetadataStore
+	// TxnCoordinator is an optional distributed ACID transaction coordinator
+	// (SSI / SI, 1-RTT Parallel Commit + single-range 1-phase fast path). When
+	// non-nil on StartRangeProtocolServers, pgwire mounts
+	// DistributedSQLConnector, mongo_gateway mounts MongoMultiShardTxnAdapter,
+	// and nativewire mounts NativeTxnHandler over dynamic RangeCache routing.
+	TxnCoordinator *txn.TxnCoordinator
 }
 
 // Enabled reports whether at least one wire protocol listener is configured.

@@ -106,6 +106,7 @@ type DistributedSQLConnector struct {
 	mu            sync.RWMutex
 	tables        map[string]*sqlTableDef
 	metadataStore controlplane.MetadataStore
+	branchMgr     *controlplane.PITRBranchManager
 	schemaTracker *schemaConstraintTracker
 }
 
@@ -142,6 +143,27 @@ func (c *DistributedSQLConnector) getMetadataStore() controlplane.MetadataStore 
 	st := c.metadataStore
 	c.mu.RUnlock()
 	return st
+}
+
+// SetBranchManager configures the optional PITRBranchManager used by
+// zero-copy SQL CLONE DATABASE DDL statements over pgwire.
+func (c *DistributedSQLConnector) SetBranchManager(bm *controlplane.PITRBranchManager) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.branchMgr = bm
+	c.mu.Unlock()
+}
+
+func (c *DistributedSQLConnector) getBranchManager() *controlplane.PITRBranchManager {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	bm := c.branchMgr
+	c.mu.RUnlock()
+	return bm
 }
 
 // NewDistributedPGServer mounts a real PostgreSQL wire v3 server (pgwire.Server)
@@ -408,7 +430,27 @@ func (c *distributedSQLConn) resolveDurableSchema(ctx context.Context, target, _
 	return def.schemaConstraintsSnapshot(canonicalPolicyTarget(def.Name)), true, nil
 }
 
+func (c *distributedSQLConn) execCloneDatabaseDDL(ctx context.Context, query string, args []driver.NamedValue) error {
+	if c.activeTx != nil && c.activeTx.readOnly {
+		return tdbsql.ErrReadOnlyTransaction
+	}
+	if len(args) > 0 {
+		return &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: "parameterized CLONE DATABASE DDL is not supported",
+		}
+	}
+	_, err := ExecuteCloneDatabaseDDL(ctx, c.connector.getBranchManager(), query, time.Now().UTC())
+	return err
+}
+
 func (c *distributedSQLConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if IsCloneDatabaseDDL(query) {
+		if err := c.execCloneDatabaseDDL(ctx, query, args); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+	}
 	inReadOnlyTx := c.activeTx != nil && c.activeTx.readOnly
 	inActiveTx := c.activeTx != nil
 	if handled, err := tryExecClusterPolicyDDL(ctx, c.connector.getMetadataStore(), c.connector.schemaTracker, c.resolveDurableSchema, inReadOnlyTx, inActiveTx, query, args); handled {
@@ -495,6 +537,12 @@ func (c *distributedSQLConn) ExecContext(ctx context.Context, query string, args
 }
 
 func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if IsCloneDatabaseDDL(query) {
+		if err := c.execCloneDatabaseDDL(ctx, query, args); err != nil {
+			return nil, err
+		}
+		return &distributedSQLRows{}, nil
+	}
 	inReadOnlyTx := c.activeTx != nil && c.activeTx.readOnly
 	inActiveTx := c.activeTx != nil
 	if handled, err := tryExecClusterPolicyDDL(ctx, c.connector.getMetadataStore(), c.connector.schemaTracker, c.resolveDurableSchema, inReadOnlyTx, inActiveTx, query, args); handled {
@@ -621,6 +669,37 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 			}
 			matched = append(matched, row)
 		}
+	}
+
+	if sel.orderByCol != "" && len(matched) > 1 {
+		colKey := strings.ToLower(sel.orderByCol)
+		desc := sel.orderByDesc
+		slices.SortStableFunc(matched, func(a, b map[string]*string) int {
+			ap, aok := a[colKey]
+			bp, bok := b[colKey]
+			aNull := !aok || ap == nil
+			bNull := !bok || bp == nil
+			if aNull && bNull {
+				return 0
+			}
+			if aNull {
+				if desc {
+					return -1
+				}
+				return 1
+			}
+			if bNull {
+				if desc {
+					return 1
+				}
+				return -1
+			}
+			cmp := strings.Compare(*ap, *bp)
+			if desc {
+				return -cmp
+			}
+			return cmp
+		})
 	}
 
 	rows := make([][]driver.Value, 0, len(matched))
@@ -1834,6 +1913,8 @@ type parsedSelect struct {
 	whereCol    string
 	whereVal    string
 	whereIsNull bool
+	orderByCol  string
+	orderByDesc bool
 	forUpdate   bool
 	hasAsOf     bool
 	asOfTS      hlc.Timestamp
@@ -1846,6 +1927,19 @@ func parseSelectQuery(q string, args []driver.NamedValue) (parsedSelect, error) 
 	// Strip trailing FOR UPDATE
 	if idx := strings.LastIndex(strings.ToUpper(work), " FOR UPDATE"); idx >= 0 && strings.TrimSpace(work[idx+len(" FOR UPDATE"):]) == "" {
 		out.forUpdate = true
+		work = strings.TrimSpace(work[:idx])
+	}
+
+	// Strip trailing ORDER BY <col> [ASC|DESC]
+	if idx := strings.LastIndex(strings.ToUpper(work), " ORDER BY "); idx >= 0 {
+		orderExpr := strings.TrimSpace(work[idx+len(" ORDER BY "):])
+		fields := strings.Fields(orderExpr)
+		if len(fields) >= 1 {
+			out.orderByCol = strings.ToLower(unquoteSQLScalar(strings.TrimSuffix(fields[0], ",")))
+			if len(fields) >= 2 && strings.EqualFold(fields[1], "DESC") {
+				out.orderByDesc = true
+			}
+		}
 		work = strings.TrimSpace(work[:idx])
 	}
 

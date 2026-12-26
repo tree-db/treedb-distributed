@@ -1,0 +1,2601 @@
+package txn
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/prince776/go-dst-kit/dst"
+	treedb "treedb.dev"
+	"treedb.dev/engine/mvcc"
+	"treedb.dev/replication"
+
+	"github.com/tree-db/treedb-distributed/hlc"
+	"github.com/tree-db/treedb-distributed/virtuallog"
+)
+
+const (
+	// ReplicatedTxnAppliedKeyPrefix stores a single O(1) crash-idempotency
+	// marker per range ("\x00sys/txn_applied/<partitionID>") so
+	// CommitSingleRange replays after a crash prior to watermark commit are
+	// strictly idempotent without accumulating per-txn keys.
+	ReplicatedTxnAppliedKeyPrefix = "\x00sys/txn_applied/"
+
+	replicatedTxnAppliedRecordLen = 1 + 8 + 8 + 16 + hlc.EncodedBytesLen
+	replicatedTxnAppliedVersionV1 = byte(1)
+)
+
+// replicatedTxnMagic tags Raft command envelopes carrying deterministic
+// IntentStore mutations. Its leading byte 'T' (0x54) is strictly disjoint from
+// Split/Merge barriers (0x00), raw KV commands (0x01), and gateway payloads
+// ('G' = 0x47).
+var replicatedTxnMagic = [4]byte{'T', 'X', 'N', 0x01}
+
+// ErrOutOfRangeBounds indicates a transaction command or linearizable read
+// targeted a key or span outside the range's active [StartKey, EndKey) bounds.
+// Wrapping replication.ErrOutOfRangeBounds integrates directly with
+// virtuallog.PartitionHost's deterministic no-op watermark advance and
+// RangeEpochMismatchError hint generation.
+var ErrOutOfRangeBounds = fmt.Errorf("txn: %w", replication.ErrOutOfRangeBounds)
+
+// ReplicatedTxnOp identifies the deterministic IntentStore mutation carried in
+// a Raft command envelope.
+type ReplicatedTxnOp uint8
+
+const (
+	ReplicatedOpStageIntentBatch ReplicatedTxnOp = iota + 1
+	ReplicatedOpCommitSingleRange
+	ReplicatedOpResolveIntentBatch
+	ReplicatedOpProbeOrPreventIntent
+	ReplicatedOpFinalizeStagingRecord
+	ReplicatedOpPushTxnRecord
+)
+
+// ReplicatedTxnCommand is the deterministic Raft payload for all durable
+// MVCC / WriteIntent / TxnRecord / PreventIntentGuard state mutations.
+// All timestamps (NowTS, ReadTS, CommitTS) are fixed by the proposer so leader
+// and follower state-machine applies produce bit-identical state without ever
+// calling time.Now() inside Apply.
+type ReplicatedTxnCommand struct {
+	Op            ReplicatedTxnOp `json:"op"`
+	NowTS         hlc.Timestamp   `json:"now_ts"`
+	Txn           *TxnRecord      `json:"txn,omitempty"`
+	Pusher        *TxnRecord      `json:"pusher,omitempty"`
+	Intents       []WriteIntent   `json:"intents,omitempty"`
+	StageAnchor   bool            `json:"stage_anchor,omitempty"`
+	ReadKeys      [][]byte        `json:"read_keys,omitempty"`
+	ReadSpans     []KeySpan       `json:"read_spans,omitempty"`
+	HasRemoteRead bool            `json:"has_remote_read,omitempty"`
+	TxnID         TxnID           `json:"txn_id,omitempty"`
+	State         TxnState        `json:"state,omitempty"`
+	CommitTS      hlc.Timestamp   `json:"commit_ts,omitempty"`
+	Keys          [][]byte        `json:"keys,omitempty"`
+	Key           []byte          `json:"key,omitempty"`
+	AnchorKey     []byte          `json:"anchor_key,omitempty"`
+	ExpectedEpoch uint32          `json:"expected_epoch,omitempty"`
+	TTL           time.Duration   `json:"ttl,omitempty"`
+	FenceMissing  bool            `json:"fence_missing,omitempty"`
+}
+
+// EncodedTxnError losslessly carries structured transaction errors across Raft
+// apply responses and inter-node HTTP/mTLS ShardRPC calls.
+type EncodedTxnError struct {
+	Kind       string        `json:"kind,omitempty"`
+	CauseKind  string        `json:"cause_kind,omitempty"`
+	Message    string        `json:"message,omitempty"`
+	MinCommit  hlc.Timestamp `json:"min_commit,omitempty"`
+	ObservedTS hlc.Timestamp `json:"observed_ts,omitempty"`
+}
+
+const (
+	errKindSerialization   = "serialization"
+	errKindWriteTooOld     = "write_too_old"
+	errKindReadRestart     = "read_restart"
+	errKindTxnAborted      = "txn_aborted"
+	errKindTxnWounded      = "txn_wounded"
+	errKindIntentConflict  = "intent_conflict"
+	errKindIntentPrevented = "intent_prevented"
+	errKindTxnNotFound     = "txn_not_found"
+	errKindInvalidRecord   = "invalid_record"
+	errKindInvalidConfig   = "invalid_config"
+	errKindCommitTSBumped  = "commit_ts_bumped"
+	errKindUncertaintyBump = "uncertainty_bump"
+	errKindRangeSplit      = "range_split"
+	errKindOutOfRange      = "out_of_range"
+	errKindGeneric         = "generic"
+)
+
+// EncodeTxnError converts a Go error into a lossless wire representation.
+func EncodeTxnError(err error) *EncodedTxnError {
+	if err == nil {
+		return nil
+	}
+	var bumpErr *CommitTSBumpedError
+	if errors.As(err, &bumpErr) {
+		return &EncodedTxnError{
+			Kind:      errKindCommitTSBumped,
+			Message:   err.Error(),
+			MinCommit: bumpErr.MinCommitTS,
+		}
+	}
+	var uncErr *UncertaintyBumpError
+	if errors.As(err, &uncErr) {
+		return &EncodedTxnError{
+			Kind:       errKindUncertaintyBump,
+			Message:    err.Error(),
+			ObservedTS: uncErr.ObservedTS,
+		}
+	}
+	var serErr *SerializationError
+	if errors.As(err, &serErr) {
+		return &EncodedTxnError{
+			Kind:      errKindSerialization,
+			CauseKind: classifyBaseTxnErr(serErr.Cause),
+			Message:   serErr.Msg,
+		}
+	}
+	return &EncodedTxnError{
+		Kind:    classifyBaseTxnErr(err),
+		Message: err.Error(),
+	}
+}
+
+func classifyBaseTxnErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, ErrIntentPrevented):
+		return errKindIntentPrevented
+	case errors.Is(err, ErrTxnWounded):
+		return errKindTxnWounded
+	case errors.Is(err, ErrWriteTooOld):
+		return errKindWriteTooOld
+	case errors.Is(err, ErrReadRestart):
+		return errKindReadRestart
+	case errors.Is(err, ErrIntentConflict):
+		return errKindIntentConflict
+	case errors.Is(err, ErrTxnAborted):
+		return errKindTxnAborted
+	case errors.Is(err, ErrTxnNotFound):
+		return errKindTxnNotFound
+	case errors.Is(err, ErrRangeSplit):
+		return errKindRangeSplit
+	case errors.Is(err, ErrOutOfRangeBounds), errors.Is(err, replication.ErrOutOfRangeBounds):
+		return errKindOutOfRange
+	case errors.Is(err, ErrInvalidRecord):
+		return errKindInvalidRecord
+	case errors.Is(err, ErrInvalidConfig):
+		return errKindInvalidConfig
+	default:
+		return errKindGeneric
+	}
+}
+
+func baseErrFromKind(kind, msg string) error {
+	switch kind {
+	case "":
+		return nil
+	case errKindIntentPrevented:
+		return ErrIntentPrevented
+	case errKindTxnWounded:
+		return fmt.Errorf("%w: %w", ErrTxnWounded, ErrTxnAborted)
+	case errKindWriteTooOld:
+		return ErrWriteTooOld
+	case errKindReadRestart:
+		return ErrReadRestart
+	case errKindIntentConflict:
+		return ErrIntentConflict
+	case errKindTxnAborted:
+		return ErrTxnAborted
+	case errKindTxnNotFound:
+		return ErrTxnNotFound
+	case errKindRangeSplit:
+		return ErrRangeSplit
+	case errKindOutOfRange:
+		return ErrOutOfRangeBounds
+	case errKindInvalidRecord:
+		if msg != "" {
+			return fmt.Errorf("%w: %s", ErrInvalidRecord, msg)
+		}
+		return ErrInvalidRecord
+	case errKindInvalidConfig:
+		if msg != "" {
+			return fmt.Errorf("%w: %s", ErrInvalidConfig, msg)
+		}
+		return ErrInvalidConfig
+	default:
+		if msg == "" {
+			return errors.New("txn: remote error")
+		}
+		return errors.New(msg)
+	}
+}
+
+// DecodeTxnError reconstructs the typed Go error from an EncodedTxnError.
+func DecodeTxnError(e *EncodedTxnError) error {
+	if e == nil || e.Kind == "" {
+		return nil
+	}
+	switch e.Kind {
+	case errKindCommitTSBumped:
+		return &CommitTSBumpedError{MinCommitTS: e.MinCommit}
+	case errKindUncertaintyBump:
+		return &UncertaintyBumpError{ObservedTS: e.ObservedTS}
+	case errKindSerialization:
+		msg := e.Message
+		if msg == "" {
+			msg = "serialization failure; retry transaction"
+		}
+		return newSerializationError(msg, baseErrFromKind(e.CauseKind, ""))
+	default:
+		return baseErrFromKind(e.Kind, e.Message)
+	}
+}
+
+// ReplicatedTxnOutcome is the deterministic result returned in
+// AppendResult.Response by ReplicatedTxnStore.Apply so the proposing range
+// primary captures exact return values without leaking external waiters while
+// Raft log replay on followers never wedges on logical transaction errors.
+type ReplicatedTxnOutcome struct {
+	CommitTS       hlc.Timestamp     `json:"commit_ts,omitempty"`
+	Record         *TxnRecord        `json:"record,omitempty"`
+	ProbeStatus    ProbeIntentStatus `json:"probe_status,omitempty"`
+	ConflictIntent *WriteIntent      `json:"conflict_intent,omitempty"`
+	Err            *EncodedTxnError  `json:"err,omitempty"`
+}
+
+// IsReplicatedTxnPayload reports whether raw is a tagged deterministic
+// ReplicatedTxnCommand envelope.
+func IsReplicatedTxnPayload(raw []byte) bool {
+	return len(raw) > len(replicatedTxnMagic) &&
+		raw[0] == replicatedTxnMagic[0] &&
+		raw[1] == replicatedTxnMagic[1] &&
+		raw[2] == replicatedTxnMagic[2] &&
+		raw[3] == replicatedTxnMagic[3]
+}
+
+// EncodeReplicatedTxnCommand encodes cmd into a tagged deterministic Raft
+// payload.
+func EncodeReplicatedTxnCommand(cmd ReplicatedTxnCommand) ([]byte, error) {
+	body, err := json.Marshal(cmd)
+	if err != nil {
+		return nil, fmt.Errorf("txn: encode replicated command: %w", err)
+	}
+	out := make([]byte, len(replicatedTxnMagic)+len(body))
+	copy(out[:len(replicatedTxnMagic)], replicatedTxnMagic[:])
+	copy(out[len(replicatedTxnMagic):], body)
+	return out, nil
+}
+
+// DecodeReplicatedTxnCommand decodes a tagged deterministic Raft payload.
+func DecodeReplicatedTxnCommand(raw []byte) (ReplicatedTxnCommand, error) {
+	if !IsReplicatedTxnPayload(raw) {
+		return ReplicatedTxnCommand{}, fmt.Errorf("%w: not a replicated txn payload", ErrInvalidRecord)
+	}
+	var cmd ReplicatedTxnCommand
+	if err := json.Unmarshal(raw[len(replicatedTxnMagic):], &cmd); err != nil {
+		return ReplicatedTxnCommand{}, fmt.Errorf("%w: decode replicated txn command: %v", ErrInvalidRecord, err)
+	}
+	return cmd, nil
+}
+
+func encodeReplicatedOutcome(out ReplicatedTxnOutcome) ([]byte, error) {
+	return json.Marshal(out)
+}
+
+func decodeReplicatedOutcome(raw []byte) (ReplicatedTxnOutcome, error) {
+	if len(raw) == 0 {
+		return ReplicatedTxnOutcome{}, fmt.Errorf("%w: empty replicated txn apply response", ErrInvalidRecord)
+	}
+	var out ReplicatedTxnOutcome
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return ReplicatedTxnOutcome{}, fmt.Errorf("%w: decode replicated txn apply response: %v", ErrInvalidRecord, err)
+	}
+	return out, nil
+}
+
+// FenceMissingFromContext reports whether ctx carries the missing-anchor
+// tombstone fencing flag used by PushTxnRecord during conflict resolution.
+func FenceMissingFromContext(ctx context.Context) bool {
+	return shouldFenceOnMissing(ctx)
+}
+
+// WithFenceMissing returns a derived context requesting PushTxnRecord to write
+// an ABORTED tombstone if the target anchor TxnRecord does not yet exist.
+func WithFenceMissing(ctx context.Context) context.Context {
+	return withFenceOnMissing(ctx)
+}
+
+// RaiseLowWater monotonically raises c's low-water floor to at least ts so a
+// newly promoted range primary or restarted node protects prior SSI/SI read
+// timestamps across failovers without Raft-logging every read.
+func (c *ReadTSCache) RaiseLowWater(ts hlc.Timestamp) {
+	if c == nil || ts.IsZero() {
+		return
+	}
+	c.mu.Lock()
+	if c.lowWater.Less(ts) {
+		c.lowWater = ts
+	}
+	c.mu.Unlock()
+}
+
+// LowWater returns the current conservative low-water floor of c.
+func (c *ReadTSCache) LowWater() hlc.Timestamp {
+	if c == nil {
+		return hlc.Timestamp{}
+	}
+	c.mu.RLock()
+	lw := c.lowWater
+	c.mu.RUnlock()
+	return lw
+}
+
+// ReplicatedTxnStoreConfig configures a node-wide ReplicatedTxnStore mounted
+// over a RangeManager's SharedDB.
+type ReplicatedTxnStoreConfig struct {
+	DB                   *treedb.DB
+	MVCC                 *mvcc.Store
+	Clock                *hlc.Clock
+	World                *dst.World
+	HeartbeatTTL         time.Duration
+	StagingRecoveryGrace time.Duration
+	// BoundsForPartition resolves the active [StartKey, EndKey) bounds for a
+	// range partition ID (e.g. "range-1") during Raft Apply and linearizable
+	// reads. Returning (_, false) allows unbounded execution (e.g. single-host
+	// unit tests or pre-split initial replay).
+	BoundsForPartition func(partitionID string) (replication.RangeBounds, bool)
+	// IsLocalLeader optionally verifies that this node is currently the active
+	// Raft leader for partitionID (returning the current Raft term if known).
+	// When nil, any RolePrimary PartitionHost is accepted as leader.
+	IsLocalLeader func(partitionID string) (isLeader bool, term uint64)
+}
+
+type rangeReadCacheEntry struct {
+	cache            *ReadTSCache
+	primed           bool
+	lastLeaderTerm   uint64
+	lastLeaderEpoch  uint64
+	lastLeaderChange uint64
+}
+
+// ReplicatedTxnStore wraps ONE node-wide *mvcc.Store + *txn.IntentStore over a
+// RangeManager's SharedDB, applying all durable transaction state mutations
+// deterministically through each owning range's Raft log while serving
+// linearizable reads and volatile per-range ReadTSCache protection on range
+// primaries.
+type ReplicatedTxnStore struct {
+	db                 *treedb.DB
+	store              *IntentStore
+	clock              *hlc.Clock
+	world              *dst.World
+	boundsForPartition func(partitionID string) (replication.RangeBounds, bool)
+	isLocalLeader      func(partitionID string) (bool, uint64)
+
+	rpcMu      sync.RWMutex
+	clusterRPC ShardRPC
+
+	cacheMu     sync.Mutex
+	rangeCaches map[string]*rangeReadCacheEntry
+
+	nonce   string
+	propSeq atomic.Uint64
+}
+
+// NewReplicatedTxnStore constructs a node-wide ReplicatedTxnStore over cfg.DB.
+func NewReplicatedTxnStore(cfg ReplicatedTxnStoreConfig) (*ReplicatedTxnStore, error) {
+	if cfg.DB == nil {
+		return nil, fmt.Errorf("%w: nil DB", ErrInvalidConfig)
+	}
+	w := dst.Or(cfg.World)
+	clk := cfg.Clock
+	if clk == nil {
+		var err error
+		clk, err = hlc.NewClock(hlc.Config{Source: hlc.NewDSTClockSource(w, hlc.DefaultMaxOffset)})
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
+	}
+	mvccStore := cfg.MVCC
+	if mvccStore == nil {
+		mvccStore = mvcc.New(cfg.DB)
+	}
+	var nonceBuf [8]byte
+	if _, err := rand.Read(nonceBuf[:]); err != nil {
+		binary.BigEndian.PutUint64(nonceBuf[:], uint64(clk.Now().WallTime))
+	}
+
+	rs := &ReplicatedTxnStore{
+		db:                 cfg.DB,
+		clock:              clk,
+		world:              w,
+		boundsForPartition: cfg.BoundsForPartition,
+		isLocalLeader:      cfg.IsLocalLeader,
+		rangeCaches:        make(map[string]*rangeReadCacheEntry),
+		nonce:              hex.EncodeToString(nonceBuf[:]),
+	}
+
+	st, err := NewIntentStore(IntentStoreConfig{
+		DB:                   cfg.DB,
+		MVCC:                 mvccStore,
+		Clock:                clk,
+		World:                w,
+		HeartbeatTTL:         cfg.HeartbeatTTL,
+		StagingRecoveryGrace: cfg.StagingRecoveryGrace,
+		Durable:              false, // Raft GroupWAL provides durability; SharedDB applies deterministically.
+		PushTxnFunc:          rs.pushTxnViaClusterRPC,
+	})
+	if err != nil {
+		return nil, err
+	}
+	rs.store = st
+	return rs, nil
+}
+
+// IntentStore returns the underlying shared *IntentStore.
+func (rs *ReplicatedTxnStore) IntentStore() *IntentStore { return rs.store }
+
+// MVCC returns the underlying shared *mvcc.Store.
+func (rs *ReplicatedTxnStore) MVCC() *mvcc.Store { return rs.store.MVCC() }
+
+// Clock returns the node's HLC clock.
+func (rs *ReplicatedTxnStore) Clock() *hlc.Clock { return rs.clock }
+
+// SetClusterRPC attaches the cluster-wide ShardRPC used when conflict
+// resolution needs to push remote anchors or recover STAGING transactions.
+func (rs *ReplicatedTxnStore) SetClusterRPC(rpc ShardRPC) {
+	rs.rpcMu.Lock()
+	rs.clusterRPC = rpc
+	rs.rpcMu.Unlock()
+}
+
+func (rs *ReplicatedTxnStore) getClusterRPC() ShardRPC {
+	rs.rpcMu.RLock()
+	rpc := rs.clusterRPC
+	rs.rpcMu.RUnlock()
+	return rpc
+}
+
+func (rs *ReplicatedTxnStore) pushTxnViaClusterRPC(
+	ctx context.Context,
+	pusher *TxnRecord,
+	targetAnchor []byte,
+	targetID TxnID,
+	now hlc.Timestamp,
+	ttl time.Duration,
+) (TxnRecord, error) {
+	rpc := rs.getClusterRPC()
+	if rpc == nil {
+		return rs.store.PushTxnRecord(ctx, pusher, targetAnchor, targetID, now, ttl)
+	}
+	sid, err := rpc.RouteKey(targetAnchor)
+	if err != nil {
+		return TxnRecord{}, err
+	}
+	return rpc.PushTxnRecord(ctx, sid, pusher, targetAnchor, targetID, now, ttl)
+}
+
+func (rs *ReplicatedTxnStore) nextIdemKey(op string, txnID TxnID) string {
+	return fmt.Sprintf("txn:%s:%s:%s:%d", op, txnID.String(), rs.nonce, rs.propSeq.Add(1))
+}
+
+func (rs *ReplicatedTxnStore) getOrCreateCacheEntry(partID string) *rangeReadCacheEntry {
+	rs.cacheMu.Lock()
+	defer rs.cacheMu.Unlock()
+	e := rs.rangeCaches[partID]
+	if e == nil {
+		e = &rangeReadCacheEntry{cache: NewReadTSCache()}
+		rs.rangeCaches[partID] = e
+	}
+	return e
+}
+
+// SplitReadTSCache clones parentPartID's ReadTSCache into rightPartID so
+// mid-flight range splits preserve reader timestamps on the newly booted child.
+func (rs *ReplicatedTxnStore) SplitReadTSCache(parentPartID, rightPartID string) {
+	if rs == nil || parentPartID == "" || rightPartID == "" {
+		return
+	}
+	rs.cacheMu.Lock()
+	defer rs.cacheMu.Unlock()
+	parent := rs.rangeCaches[parentPartID]
+	if parent == nil {
+		return
+	}
+	cloned := parent.cache.Clone()
+	if existing := rs.rangeCaches[rightPartID]; existing != nil {
+		existing.cache.RaiseLowWater(cloned.LowWater())
+		return
+	}
+	rs.rangeCaches[rightPartID] = &rangeReadCacheEntry{
+		cache: cloned,
+	}
+}
+
+// MarkNotLeader clears the primary-primed bit for partID so that if this node
+// later regains Raft leadership (even after a zero-write term on another node),
+// its next read or write re-syncs linearizably and bumps ReadTSCache low-water.
+func (rs *ReplicatedTxnStore) MarkNotLeader(partID string) {
+	if rs == nil || partID == "" {
+		return
+	}
+	rs.cacheMu.Lock()
+	if e := rs.rangeCaches[partID]; e != nil {
+		e.primed = false
+	}
+	rs.cacheMu.Unlock()
+}
+
+// checkSpanWithinBounds reports whether half-open interval [start, end) lies
+// completely inside bounds [bounds.StartKey, bounds.EndKey).
+func checkSpanWithinBounds(bounds replication.RangeBounds, start, end []byte) bool {
+	if len(bounds.StartKey) > 0 {
+		if len(start) == 0 || bytes.Compare(start, bounds.StartKey) < 0 {
+			return false
+		}
+	}
+	if len(bounds.EndKey) > 0 {
+		if len(end) == 0 || bytes.Compare(end, bounds.EndKey) > 0 {
+			return false
+		}
+	}
+	if len(end) > 0 && len(start) > 0 && bytes.Compare(start, end) > 0 {
+		return false
+	}
+	return true
+}
+
+func checkCommandBounds(bounds replication.RangeBounds, cmd *ReplicatedTxnCommand) bool {
+	switch cmd.Op {
+	case ReplicatedOpStageIntentBatch:
+		for i := range cmd.Intents {
+			if !bounds.ContainsKey(cmd.Intents[i].Key) {
+				return false
+			}
+		}
+		if cmd.StageAnchor && cmd.Txn != nil && len(cmd.Txn.AnchorKey) > 0 {
+			if !bounds.ContainsKey(cmd.Txn.AnchorKey) {
+				return false
+			}
+		}
+		return true
+
+	case ReplicatedOpCommitSingleRange:
+		for i := range cmd.Intents {
+			if !bounds.ContainsKey(cmd.Intents[i].Key) {
+				return false
+			}
+		}
+		for _, rk := range cmd.ReadKeys {
+			if !bounds.ContainsKey(rk) {
+				return false
+			}
+		}
+		for _, sp := range cmd.ReadSpans {
+			if !checkSpanWithinBounds(bounds, sp.Start, sp.End) {
+				return false
+			}
+		}
+		return true
+
+	case ReplicatedOpResolveIntentBatch:
+		for _, k := range cmd.Keys {
+			if !bounds.ContainsKey(k) {
+				return false
+			}
+		}
+		return true
+
+	case ReplicatedOpProbeOrPreventIntent:
+		return bounds.ContainsKey(cmd.Key)
+
+	case ReplicatedOpFinalizeStagingRecord, ReplicatedOpPushTxnRecord:
+		return bounds.ContainsKey(cmd.AnchorKey)
+
+	default:
+		return false
+	}
+}
+
+// observeDeterministicTimestamps advances the node's HLC clock using only the
+// deterministic timestamps carried inside cmd so followers remain monotonically
+// >= all committed entries without ever calling time.Now() inside Raft apply.
+func (rs *ReplicatedTxnStore) observeDeterministicTimestamps(cmd *ReplicatedTxnCommand) {
+	if rs.clock == nil || cmd == nil {
+		return
+	}
+	bump := func(ts hlc.Timestamp) {
+		if !ts.IsZero() {
+			_, _ = rs.clock.Update(ts)
+		}
+	}
+	bump(cmd.NowTS)
+	bump(cmd.CommitTS)
+	if cmd.Txn != nil {
+		bump(cmd.Txn.ReadTS)
+		bump(cmd.Txn.CommitTS)
+		bump(cmd.Txn.LastHeartbeat)
+	}
+	if cmd.Pusher != nil {
+		bump(cmd.Pusher.ReadTS)
+		bump(cmd.Pusher.CommitTS)
+	}
+}
+
+// Apply deterministically executes a committed ReplicatedTxnCommand envelope
+// on both range leaders and followers inside PartitionHost's StateApplier.
+//
+// Invariants:
+//   - Never invokes time.Now(), network RPCs, or blocking waits.
+//   - Enforces [StartKey, EndKey) bounds via ErrOutOfRangeBounds so concurrent
+//     splits/merges deterministically reject out-of-range proposals without
+//     mutating state.
+//   - Encodes all logical transaction errors in the returned response bytes
+//     with a nil Go error so follower log replay never wedges.
+func (rs *ReplicatedTxnStore) Apply(_ treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+	cmd, err := DecodeReplicatedTxnCommand(env.Payload)
+	if err != nil {
+		return encodeReplicatedOutcome(ReplicatedTxnOutcome{Err: EncodeTxnError(err)})
+	}
+
+	if rs.boundsForPartition != nil && env.Watermark.PartitionID != "" {
+		if bounds, hasBounds := rs.boundsForPartition(env.Watermark.PartitionID); hasBounds {
+			if !checkCommandBounds(bounds, &cmd) {
+				return nil, ErrOutOfRangeBounds
+			}
+		}
+	}
+
+	rs.observeDeterministicTimestamps(&cmd)
+
+	var out ReplicatedTxnOutcome
+	switch cmd.Op {
+	case ReplicatedOpStageIntentBatch:
+		out, err = rs.applyStageIntentBatch(&cmd)
+	case ReplicatedOpCommitSingleRange:
+		out, err = rs.applyCommitSingleRange(env.Watermark, &cmd)
+	case ReplicatedOpResolveIntentBatch:
+		out, err = rs.applyResolveIntentBatch(&cmd)
+	case ReplicatedOpProbeOrPreventIntent:
+		out, err = rs.applyProbeOrPreventIntent(&cmd)
+	case ReplicatedOpFinalizeStagingRecord:
+		out, err = rs.applyFinalizeStagingRecord(&cmd)
+	case ReplicatedOpPushTxnRecord:
+		out, err = rs.applyPushTxnRecord(&cmd)
+	default:
+		out = ReplicatedTxnOutcome{
+			Err: EncodeTxnError(fmt.Errorf("%w: unknown replicated txn op %d", ErrInvalidRecord, cmd.Op)),
+		}
+	}
+	if err != nil {
+		// Fatal storage I/O error (e.g. treedb.ErrClosed).
+		return nil, err
+	}
+	return encodeReplicatedOutcome(out)
+}
+
+func isStorageFatalErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, treedb.ErrClosed) || errors.Is(err, virtuallog.ErrClosed)
+}
+
+func (rs *ReplicatedTxnStore) applyStageIntentBatch(cmd *ReplicatedTxnCommand) (ReplicatedTxnOutcome, error) {
+	s := rs.store
+	txnRec := cmd.Txn
+	if txnRec == nil || txnRec.ID.IsZero() || len(cmd.Intents) == 0 {
+		return ReplicatedTxnOutcome{
+			Err: EncodeTxnError(fmt.Errorf("%w: txn, ID, and >=1 intent required", ErrInvalidRecord)),
+		}, nil
+	}
+	if txnRec.State == TxnAborted {
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(ErrTxnAborted)}, nil
+	}
+	commitTS := txnRec.CommitTS
+	if commitTS.IsZero() {
+		commitTS = txnRec.ReadTS
+	}
+	if commitTS.IsZero() {
+		commitTS = cmd.NowTS
+	}
+	readTS := txnRec.ReadTS
+	if readTS.IsZero() {
+		readTS = commitTS
+	}
+	readMVCC, err := readTS.ToMVCCUint64()
+	if err != nil {
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+	}
+	commitMVCC, err := commitTS.ToMVCCUint64()
+	if err != nil {
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+	}
+	norm, err := normalizeStagingIntents(txnRec, cmd.Intents, commitTS)
+	if err != nil {
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+	}
+
+	// 1. Check PreventIntentGuard for every key before anything else.
+	for i := range norm {
+		prevented, perr := s.HasPreventIntentGuard(txnRec.ID, norm[i].Key)
+		if perr != nil {
+			if isStorageFatalErr(perr) {
+				return ReplicatedTxnOutcome{}, perr
+			}
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(perr)}, nil
+		}
+		if prevented {
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(ErrIntentPrevented)}, nil
+		}
+	}
+
+	// 2. Check existing anchor TxnRecord if staging anchor.
+	var existingOwn *TxnRecord
+	if cmd.StageAnchor {
+		rec, found, rerr := s.getTxnRecordRaw(txnRec.AnchorKey, txnRec.ID)
+		if rerr != nil {
+			if isStorageFatalErr(rerr) {
+				return ReplicatedTxnOutcome{}, rerr
+			}
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(rerr)}, nil
+		}
+		if found {
+			switch rec.State {
+			case TxnAborted:
+				return ReplicatedTxnOutcome{
+					Err: EncodeTxnError(newSerializationError("transaction aborted/wounded", ErrTxnAborted)),
+				}, nil
+			case TxnCommitted:
+				return ReplicatedTxnOutcome{CommitTS: rec.CommitTS}, nil
+			case TxnStaging:
+				if txnRec.Epoch < rec.Epoch {
+					return ReplicatedTxnOutcome{Err: EncodeTxnError(ErrTxnAborted)}, nil
+				}
+			}
+			existingOwn = &rec
+		}
+	}
+
+	// 3. Check conflicting intents on all keys (non-blocking: return conflict to leader!).
+	for i := range norm {
+		ex, found, rerr := s.getIntentRaw(norm[i].Key)
+		if rerr != nil {
+			if isStorageFatalErr(rerr) {
+				return ReplicatedTxnOutcome{}, rerr
+			}
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(rerr)}, nil
+		}
+		if found && ex.TxnID != txnRec.ID {
+			cp := ex.Clone()
+			return ReplicatedTxnOutcome{ConflictIntent: &cp}, nil
+		}
+	}
+
+	// 4. First-committer-wins MVCC write-write conflict check.
+	var bumpTS hlc.Timestamp
+	for i := range norm {
+		latest, gerr := s.mvcc.GetAt(norm[i].Key, math.MaxUint64)
+		if gerr != nil {
+			if isStorageFatalErr(gerr) {
+				return ReplicatedTxnOutcome{}, gerr
+			}
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(gerr)}, nil
+		}
+		if latest.State != mvcc.Absent {
+			if latest.Timestamp > readMVCC {
+				return ReplicatedTxnOutcome{
+					Err: EncodeTxnError(newSerializationError("first-committer-wins write-write conflict", ErrWriteTooOld)),
+				}, nil
+			}
+			if latest.Timestamp >= commitMVCC {
+				cand := nextMVCCSafeTimestamp(mvccUint64ToHLC(latest.Timestamp))
+				if bumpTS.Less(cand) {
+					bumpTS = cand
+				}
+			}
+		}
+	}
+	if !bumpTS.IsZero() {
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(&CommitTSBumpedError{MinCommitTS: bumpTS})}, nil
+	}
+
+	// 5. Atomically persist intents (+ STAGING TxnRecord on anchor shard).
+	ops := make([]intentKVOp, 0, len(norm)+1)
+	if cmd.StageAnchor {
+		rec := txnRec.Clone()
+		rec.State = TxnStaging
+		rec.CommitTS = commitTS
+		if rec.LastHeartbeat.Less(cmd.NowTS) {
+			rec.LastHeartbeat = cmd.NowTS
+		}
+		if existingOwn != nil {
+			rec.Participants = mergeParticipants(existingOwn.Participants, rec.Participants)
+		}
+		for i := range norm {
+			rec.Participants = mergeParticipants(rec.Participants, [][]byte{norm[i].Key})
+		}
+		raw, merr := rec.MarshalBinary()
+		if merr != nil {
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
+		}
+		ops = append(ops, intentKVOp{key: EncodeTxnRecordKey(rec.AnchorKey, rec.ID), val: raw})
+	}
+	for i := range norm {
+		raw, merr := norm[i].MarshalBinary()
+		if merr != nil {
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
+		}
+		ops = append(ops, intentKVOp{key: EncodeIntentKey(norm[i].Key), val: raw})
+	}
+	if werr := s.writeRawOps(ops); werr != nil {
+		if isStorageFatalErr(werr) {
+			return ReplicatedTxnOutcome{}, werr
+		}
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(werr)}, nil
+	}
+	if cmd.StageAnchor {
+		s.rememberAnchor(txnRec.ID, txnRec.AnchorKey)
+	}
+	return ReplicatedTxnOutcome{CommitTS: commitTS}, nil
+}
+
+func encodeSingleRangeAppliedKey(partitionID string) []byte {
+	out := make([]byte, len(ReplicatedTxnAppliedKeyPrefix)+len(partitionID))
+	copy(out, ReplicatedTxnAppliedKeyPrefix)
+	copy(out[len(ReplicatedTxnAppliedKeyPrefix):], partitionID)
+	return out
+}
+
+func encodeSingleRangeAppliedVal(epoch, index uint64, txnID TxnID, commitTS hlc.Timestamp) []byte {
+	buf := make([]byte, 0, replicatedTxnAppliedRecordLen)
+	buf = append(buf, replicatedTxnAppliedVersionV1)
+	buf = binary.BigEndian.AppendUint64(buf, epoch)
+	buf = binary.BigEndian.AppendUint64(buf, index)
+	buf = append(buf, txnID[:]...)
+	buf = commitTS.AppendBytes(buf)
+	return buf
+}
+
+func decodeSingleRangeAppliedVal(raw []byte) (epoch, index uint64, txnID TxnID, commitTS hlc.Timestamp, ok bool) {
+	if len(raw) != replicatedTxnAppliedRecordLen || raw[0] != replicatedTxnAppliedVersionV1 {
+		return 0, 0, TxnID{}, hlc.Timestamp{}, false
+	}
+	epoch = binary.BigEndian.Uint64(raw[1:9])
+	index = binary.BigEndian.Uint64(raw[9:17])
+	copy(txnID[:], raw[17:33])
+	ts, err := hlc.DecodeBytes(raw[33:])
+	if err != nil {
+		return 0, 0, TxnID{}, hlc.Timestamp{}, false
+	}
+	return epoch, index, txnID, ts, true
+}
+
+func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, cmd *ReplicatedTxnCommand) (ReplicatedTxnOutcome, error) {
+	s := rs.store
+	txnRec := cmd.Txn
+	if txnRec == nil || txnRec.ID.IsZero() || len(cmd.Intents) == 0 {
+		return ReplicatedTxnOutcome{
+			Err: EncodeTxnError(fmt.Errorf("%w: single-range commit requires txn and >=1 write", ErrInvalidRecord)),
+		}, nil
+	}
+	readTS := txnRec.ReadTS
+	if readTS.IsZero() {
+		readTS = cmd.NowTS
+	}
+	commitTS := txnRec.CommitTS
+	if commitTS.IsZero() || commitTS.Less(readTS) {
+		commitTS = readTS
+	}
+	readMVCC, err := readTS.ToMVCCUint64()
+	if err != nil {
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+	}
+	norm, err := normalizeStagingIntents(txnRec, cmd.Intents, commitTS)
+	if err != nil {
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+	}
+
+	// Crash-idempotency check: if this exact (PartitionID, Epoch, Index, TxnID)
+	// already persisted its commit marker before a crash prior to watermark
+	// commit, finish MVCC idempotently at the exact stored commitTS.
+	var markerKey []byte
+	if wm.PartitionID != "" && wm.Index > 0 {
+		markerKey = encodeSingleRangeAppliedKey(wm.PartitionID)
+		rawMarker, merr := s.db.Get(markerKey)
+		if merr != nil && !errors.Is(merr, treedb.ErrKeyNotFound) {
+			if isStorageFatalErr(merr) {
+				return ReplicatedTxnOutcome{}, merr
+			}
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
+		}
+		if len(rawMarker) > 0 {
+			mEpoch, mIndex, mTxnID, mCommitTS, ok := decodeSingleRangeAppliedVal(rawMarker)
+			if ok && mEpoch == wm.Epoch && mIndex == wm.Index && mTxnID == txnRec.ID {
+				effMVCC, cerr := mCommitTS.ToMVCCUint64()
+				if cerr != nil {
+					return ReplicatedTxnOutcome{Err: EncodeTxnError(cerr)}, nil
+				}
+				muts := make([]mvcc.Mutation, len(norm))
+				for i := range norm {
+					muts[i] = mvcc.Mutation{
+						Key:    norm[i].Key,
+						Value:  norm[i].Value,
+						Delete: norm[i].Op == IntentDelete,
+					}
+				}
+				if cerr := s.commitMVCCIdempotent(effMVCC, muts); cerr != nil {
+					if isStorageFatalErr(cerr) {
+						return ReplicatedTxnOutcome{}, cerr
+					}
+					return ReplicatedTxnOutcome{Err: EncodeTxnError(cerr)}, nil
+				}
+				return ReplicatedTxnOutcome{CommitTS: mCommitTS}, nil
+			}
+		}
+	}
+
+	// 1. Check conflicting intents on write keys.
+	for i := range norm {
+		ex, found, rerr := s.getIntentRaw(norm[i].Key)
+		if rerr != nil {
+			if isStorageFatalErr(rerr) {
+				return ReplicatedTxnOutcome{}, rerr
+			}
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(rerr)}, nil
+		}
+		if found && ex.TxnID != txnRec.ID {
+			cp := ex.Clone()
+			return ReplicatedTxnOutcome{ConflictIntent: &cp}, nil
+		}
+	}
+
+	// 2. Check MVCC write-write conflicts & compute deterministic effCommitTS.
+	effCommitTS := commitTS
+	for i := range norm {
+		latest, gerr := s.mvcc.GetAt(norm[i].Key, math.MaxUint64)
+		if gerr != nil {
+			if isStorageFatalErr(gerr) {
+				return ReplicatedTxnOutcome{}, gerr
+			}
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(gerr)}, nil
+		}
+		if latest.State != mvcc.Absent {
+			if latest.Timestamp > readMVCC {
+				return ReplicatedTxnOutcome{
+					Err: EncodeTxnError(newSerializationError("first-committer-wins write-write conflict", ErrWriteTooOld)),
+				}, nil
+			}
+			effMVCC, _ := effCommitTS.ToMVCCUint64()
+			if latest.Timestamp >= effMVCC {
+				cand := nextMVCCSafeTimestamp(mvccUint64ToHLC(latest.Timestamp))
+				if effCommitTS.Less(cand) {
+					effCommitTS = cand
+				}
+			}
+		}
+	}
+
+	// 3. Validate tracked reads if effCommitTS > refreshedTS.
+	hasTrackedReads := txnRec.Isolation == IsolationSerializable || len(cmd.ReadKeys) > 0 || len(cmd.ReadSpans) > 0 || cmd.HasRemoteRead
+	refreshedTS := readTS
+	if !txnRec.LastHeartbeat.IsZero() && refreshedTS.Less(txnRec.LastHeartbeat) {
+		refreshedTS = txnRec.LastHeartbeat
+	}
+	if hasTrackedReads && refreshedTS.Less(effCommitTS) {
+		if cmd.HasRemoteRead {
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(&CommitTSBumpedError{MinCommitTS: effCommitTS})}, nil
+		}
+		refMVCC, merr := refreshedTS.ToMVCCUint64()
+		if merr != nil {
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
+		}
+		effMVCC, merr := effCommitTS.ToMVCCUint64()
+		if merr != nil {
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
+		}
+		conflictIntent, dirty, rerr := s.checkRefreshLocked(txnRec.ID, refMVCC, effMVCC, effCommitTS, cmd.ReadKeys, cmd.ReadSpans)
+		if rerr != nil {
+			if isStorageFatalErr(rerr) {
+				return ReplicatedTxnOutcome{}, rerr
+			}
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(rerr)}, nil
+		}
+		if conflictIntent != nil {
+			cp := conflictIntent.Clone()
+			return ReplicatedTxnOutcome{ConflictIntent: &cp}, nil
+		}
+		if dirty {
+			return ReplicatedTxnOutcome{
+				Err: EncodeTxnError(newSerializationError("SSI read refresh detected concurrent write", ErrReadRestart)),
+			}, nil
+		}
+	}
+
+	// 4. Persist O(1) crash-idempotency marker BEFORE committing MVCC writes.
+	effMVCC, merr := effCommitTS.ToMVCCUint64()
+	if merr != nil {
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
+	}
+	if len(markerKey) > 0 {
+		markerVal := encodeSingleRangeAppliedVal(wm.Epoch, wm.Index, txnRec.ID, effCommitTS)
+		if werr := s.setRaw(markerKey, markerVal); werr != nil {
+			if isStorageFatalErr(werr) {
+				return ReplicatedTxnOutcome{}, werr
+			}
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(werr)}, nil
+		}
+	}
+	muts := make([]mvcc.Mutation, len(norm))
+	for i := range norm {
+		muts[i] = mvcc.Mutation{
+			Key:    norm[i].Key,
+			Value:  norm[i].Value,
+			Delete: norm[i].Op == IntentDelete,
+		}
+	}
+	if cerr := s.commitMVCCIdempotent(effMVCC, muts); cerr != nil {
+		if isStorageFatalErr(cerr) {
+			return ReplicatedTxnOutcome{}, cerr
+		}
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(cerr)}, nil
+	}
+	return ReplicatedTxnOutcome{CommitTS: effCommitTS}, nil
+}
+
+func (rs *ReplicatedTxnStore) applyResolveIntentBatch(cmd *ReplicatedTxnCommand) (ReplicatedTxnOutcome, error) {
+	s := rs.store
+	txnID := cmd.TxnID
+	state := cmd.State
+	commitTS := cmd.CommitTS
+	keys := cmd.Keys
+	if txnID.IsZero() || !state.IsTerminal() {
+		return ReplicatedTxnOutcome{
+			Err: EncodeTxnError(fmt.Errorf("%w: non-zero txnID and terminal state required", ErrInvalidRecord)),
+		}, nil
+	}
+
+	anchorKey := s.discoverLocalAnchor(txnID, keys)
+	var rec *TxnRecord
+	alreadyCommitted := false
+	if len(anchorKey) > 0 {
+		existing, found, rerr := s.getTxnRecordRaw(anchorKey, txnID)
+		if rerr != nil {
+			if isStorageFatalErr(rerr) {
+				return ReplicatedTxnOutcome{}, rerr
+			}
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(rerr)}, nil
+		}
+		if found {
+			switch {
+			case state == TxnCommitted && existing.State == TxnAborted:
+				state, commitTS = TxnAborted, hlc.Timestamp{}
+			case state == TxnCommitted && existing.State == TxnCommitted:
+				alreadyCommitted = true
+				if !existing.CommitTS.IsZero() {
+					commitTS = existing.CommitTS
+				}
+			case state == TxnAborted && existing.State == TxnCommitted:
+				return ReplicatedTxnOutcome{
+					Err: EncodeTxnError(fmt.Errorf("%w: cannot abort committed txn", ErrInvalidRecord)),
+				}, nil
+			}
+			rec = &existing
+		}
+	}
+
+	mutations, deleteKeys, maxProvTS, err := s.collectIntentsToResolve(txnID, state, keys)
+	if err != nil {
+		if isStorageFatalErr(err) {
+			return ReplicatedTxnOutcome{}, err
+		}
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+	}
+
+	if state == TxnCommitted {
+		if commitTS.IsZero() {
+			commitTS = maxProvTS
+		}
+		if commitTS.IsZero() {
+			commitTS = cmd.NowTS
+		}
+		commitMVCC, cerr := commitTS.ToMVCCUint64()
+		if cerr != nil {
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(cerr)}, nil
+		}
+		if rec != nil && !alreadyCommitted {
+			rec.State = TxnCommitted
+			rec.CommitTS = commitTS
+			rawRec, merr := rec.MarshalBinary()
+			if merr == nil {
+				merr = s.setRaw(EncodeTxnRecordKey(rec.AnchorKey, rec.ID), rawRec)
+			}
+			if merr != nil {
+				if isStorageFatalErr(merr) {
+					return ReplicatedTxnOutcome{}, merr
+				}
+				return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
+			}
+		}
+		if len(mutations) > 0 {
+			if cerr := s.commitMVCCIdempotent(commitMVCC, mutations); cerr != nil {
+				if isStorageFatalErr(cerr) {
+					return ReplicatedTxnOutcome{}, cerr
+				}
+				return ReplicatedTxnOutcome{Err: EncodeTxnError(cerr)}, nil
+			}
+		}
+		if derr := s.deleteIntentKeysLocked(deleteKeys); derr != nil {
+			if isStorageFatalErr(derr) {
+				return ReplicatedTxnOutcome{}, derr
+			}
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(derr)}, nil
+		}
+	} else {
+		if perr := s.persistAbortLocked(rec, deleteKeys); perr != nil {
+			if isStorageFatalErr(perr) {
+				return ReplicatedTxnOutcome{}, perr
+			}
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(perr)}, nil
+		}
+	}
+
+	if len(anchorKey) > 0 {
+		s.forgetAnchor(txnID)
+	}
+	s.waitQueue.NotifyResolved(txnID, TxnResolution{TxnID: txnID, State: state, CommitTS: commitTS})
+	return ReplicatedTxnOutcome{CommitTS: commitTS}, nil
+}
+
+func (rs *ReplicatedTxnStore) applyProbeOrPreventIntent(cmd *ReplicatedTxnCommand) (ReplicatedTxnOutcome, error) {
+	s := rs.store
+	if cmd.TxnID.IsZero() || len(cmd.Key) == 0 {
+		return ReplicatedTxnOutcome{
+			Err: EncodeTxnError(fmt.Errorf("%w: probe requires txnID and key", ErrInvalidRecord)),
+		}, nil
+	}
+	if _, err := cmd.CommitTS.ToMVCCUint64(); err != nil {
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+	}
+	in, found, err := s.getIntentRaw(cmd.Key)
+	if err != nil {
+		if isStorageFatalErr(err) {
+			return ReplicatedTxnOutcome{}, err
+		}
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+	}
+	if found && in.TxnID == cmd.TxnID {
+		if in.ProvisionalTS.LessEq(cmd.CommitTS) {
+			return ReplicatedTxnOutcome{ProbeStatus: ProbeIntentPresent}, nil
+		}
+		return ReplicatedTxnOutcome{ProbeStatus: ProbeIntentNewerEpoch}, nil
+	}
+
+	g := PreventIntentGuard{
+		TxnID:     cmd.TxnID,
+		Key:       bytes.Clone(cmd.Key),
+		CreatedAt: cmd.NowTS,
+	}
+	raw, merr := g.MarshalBinary()
+	if merr != nil {
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
+	}
+	if serr := s.setRaw(EncodePreventIntentKey(cmd.TxnID, cmd.Key), raw); serr != nil {
+		if isStorageFatalErr(serr) {
+			return ReplicatedTxnOutcome{}, serr
+		}
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(serr)}, nil
+	}
+	return ReplicatedTxnOutcome{ProbeStatus: ProbeIntentPrevented}, nil
+}
+
+func (rs *ReplicatedTxnStore) applyFinalizeStagingRecord(cmd *ReplicatedTxnCommand) (ReplicatedTxnOutcome, error) {
+	s := rs.store
+	if cmd.TxnID.IsZero() || len(cmd.AnchorKey) == 0 || !cmd.State.IsTerminal() {
+		return ReplicatedTxnOutcome{
+			Err: EncodeTxnError(fmt.Errorf("%w: finalize requires anchor, txnID, terminal state", ErrInvalidRecord)),
+		}, nil
+	}
+	recKey := EncodeTxnRecordKey(cmd.AnchorKey, cmd.TxnID)
+	rec, found, err := s.getTxnRecordRaw(cmd.AnchorKey, cmd.TxnID)
+	if err != nil {
+		if isStorageFatalErr(err) {
+			return ReplicatedTxnOutcome{}, err
+		}
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+	}
+	if !found {
+		rec = TxnRecord{
+			ID:            cmd.TxnID,
+			AnchorKey:     bytes.Clone(cmd.AnchorKey),
+			State:         cmd.State,
+			CommitTS:      cmd.CommitTS,
+			LastHeartbeat: cmd.NowTS,
+		}
+		if cmd.State == TxnCommitted && rec.CommitTS.IsZero() {
+			rec.CommitTS = cmd.NowTS
+		}
+	} else if rec.State.IsTerminal() {
+		cp := rec.Clone()
+		return ReplicatedTxnOutcome{Record: &cp}, nil
+	} else if cmd.State == TxnAborted && cmd.ExpectedEpoch > 0 &&
+		(rec.Epoch > cmd.ExpectedEpoch || (!cmd.CommitTS.IsZero() && cmd.CommitTS.Less(rec.CommitTS))) {
+		cp := rec.Clone()
+		return ReplicatedTxnOutcome{Record: &cp}, nil
+	} else {
+		rec.State = cmd.State
+		if cmd.State == TxnCommitted {
+			if !cmd.CommitTS.IsZero() && rec.CommitTS.Less(cmd.CommitTS) {
+				rec.CommitTS = cmd.CommitTS
+			}
+			if rec.CommitTS.IsZero() {
+				rec.CommitTS = cmd.NowTS
+			}
+		}
+	}
+
+	raw, merr := rec.MarshalBinary()
+	if merr != nil {
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
+	}
+	if serr := s.setRaw(recKey, raw); serr != nil {
+		if isStorageFatalErr(serr) {
+			return ReplicatedTxnOutcome{}, serr
+		}
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(serr)}, nil
+	}
+	s.waitQueue.NotifyResolved(cmd.TxnID, TxnResolution{TxnID: cmd.TxnID, State: rec.State, CommitTS: rec.CommitTS})
+	cp := rec.Clone()
+	return ReplicatedTxnOutcome{Record: &cp}, nil
+}
+
+func (rs *ReplicatedTxnStore) applyPushTxnRecord(cmd *ReplicatedTxnCommand) (ReplicatedTxnOutcome, error) {
+	s := rs.store
+	if cmd.TxnID.IsZero() {
+		return ReplicatedTxnOutcome{
+			Err: EncodeTxnError(fmt.Errorf("%w: zero target txnID", ErrInvalidRecord)),
+		}, nil
+	}
+	ttl := cmd.TTL
+	if ttl <= 0 {
+		ttl = s.heartbeatTTL
+	}
+	now := cmd.NowTS
+	recKey := EncodeTxnRecordKey(cmd.AnchorKey, cmd.TxnID)
+	rec, found, err := s.getTxnRecordRaw(cmd.AnchorKey, cmd.TxnID)
+	if err != nil {
+		if isStorageFatalErr(err) {
+			return ReplicatedTxnOutcome{}, err
+		}
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+	}
+
+	shouldAbort := func(r TxnRecord) bool {
+		if r.State != TxnPending {
+			return false
+		}
+		return now.WallTime-r.LastHeartbeat.WallTime > int64(ttl) ||
+			(cmd.Pusher != nil && !cmd.Pusher.ID.IsZero() && cmd.Pusher.ID != r.ID &&
+				ShouldWound(cmd.Pusher.Priority, cmd.Pusher.ID, r.Priority, r.ID))
+	}
+
+	if !found {
+		if !cmd.FenceMissing {
+			return ReplicatedTxnOutcome{Err: EncodeTxnError(ErrTxnNotFound)}, nil
+		}
+		rec = TxnRecord{
+			ID:            cmd.TxnID,
+			AnchorKey:     bytes.Clone(cmd.AnchorKey),
+			State:         TxnAborted,
+			LastHeartbeat: now,
+		}
+	} else {
+		if rec.State != TxnPending || !shouldAbort(rec) {
+			cp := rec.Clone()
+			return ReplicatedTxnOutcome{Record: &cp}, nil
+		}
+		rec.State = TxnAborted
+	}
+
+	raw, merr := rec.MarshalBinary()
+	if merr != nil {
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
+	}
+	if serr := s.setRaw(recKey, raw); serr != nil {
+		if isStorageFatalErr(serr) {
+			return ReplicatedTxnOutcome{}, serr
+		}
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(serr)}, nil
+	}
+	s.waitQueue.NotifyResolved(cmd.TxnID, TxnResolution{TxnID: cmd.TxnID, State: TxnAborted})
+	cp := rec.Clone()
+	return ReplicatedTxnOutcome{Record: &cp}, nil
+}
+
+// --- Leader-Side Linearizable Execution Helpers ---
+
+// ensureLinearizableLeader verifies leadership, catches up local SharedDB state
+// to the range's linearizable Raft watermark, and conservatively raises the
+// range's ReadTSCache floor whenever the range is opened or promoted to a new
+// Raft term.
+func (rs *ReplicatedTxnStore) ensureLinearizableLeader(ctx context.Context, host *virtuallog.PartitionHost) (*ReadTSCache, replication.RangeBounds, bool, error) {
+	if host == nil {
+		return nil, replication.RangeBounds{}, false, virtuallog.ErrNoActiveLoglet
+	}
+	if host.Role() != virtuallog.RolePrimary {
+		return nil, replication.RangeBounds{}, false, virtuallog.ErrReadOnlyReplica
+	}
+	if host.IsRetired() {
+		return nil, replication.RangeBounds{}, false, ErrOutOfRangeBounds
+	}
+
+	partID := hostPartitionID(host)
+	var term uint64
+	if rs.isLocalLeader != nil {
+		isLead, t := rs.isLocalLeader(partID)
+		if !isLead {
+			return nil, replication.RangeBounds{}, false, virtuallog.ErrNotLeader
+		}
+		term = t
+	}
+
+	var wm replication.Watermark
+	err := host.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(_ *treedb.DB) error {
+		if host.IsRetired() {
+			return ErrOutOfRangeBounds
+		}
+		if ap := host.Applier(); ap != nil && partID != "" {
+			if gotWM, werr := ap.AppliedWatermark(partID); werr == nil {
+				wm = gotWM
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, replication.RangeBounds{}, false, err
+	}
+
+	if rs.isLocalLeader != nil {
+		isLead, t := rs.isLocalLeader(partID)
+		if !isLead {
+			return nil, replication.RangeBounds{}, false, virtuallog.ErrNotLeader
+		}
+		if t > term {
+			term = t
+		}
+	}
+	if wm.Term > term {
+		term = wm.Term
+	}
+	epoch := wm.Epoch
+	if vl := host.VirtualLog(); vl != nil {
+		if vl.Epoch() > epoch {
+			epoch = vl.Epoch()
+		}
+	}
+
+	bounds, hasBounds := host.RangeBounds()
+	cache := rs.primePrimaryCache(partID, epoch, term)
+	return cache, bounds, hasBounds, nil
+}
+
+// ensureLeaderReadyForWrite ensures a newly opened or newly promoted range
+// primary has replayed all prior-term committed entries and raised its
+// ReadTSCache low-water floor BEFORE serving writes.
+func (rs *ReplicatedTxnStore) ensureLeaderReadyForWrite(ctx context.Context, host *virtuallog.PartitionHost) (*ReadTSCache, replication.RangeBounds, bool, uint64, error) {
+	if host == nil {
+		return nil, replication.RangeBounds{}, false, 0, virtuallog.ErrNoActiveLoglet
+	}
+	if host.Role() != virtuallog.RolePrimary {
+		return nil, replication.RangeBounds{}, false, 0, virtuallog.ErrReadOnlyReplica
+	}
+	if host.IsRetired() {
+		return nil, replication.RangeBounds{}, false, 0, ErrOutOfRangeBounds
+	}
+	partID := hostPartitionID(host)
+	var term uint64
+	if rs.isLocalLeader != nil {
+		isLead, t := rs.isLocalLeader(partID)
+		if !isLead {
+			return nil, replication.RangeBounds{}, false, 0, virtuallog.ErrNotLeader
+		}
+		term = t
+	}
+	var epoch uint64
+	if vl := host.VirtualLog(); vl != nil {
+		epoch = vl.Epoch()
+	}
+
+	entry := rs.getOrCreateCacheEntry(partID)
+	rs.cacheMu.Lock()
+	needsPrime := !entry.primed || term > entry.lastLeaderTerm || epoch > entry.lastLeaderEpoch
+	rs.cacheMu.Unlock()
+
+	if needsPrime {
+		cache, bounds, hasBounds, err := rs.ensureLinearizableLeader(ctx, host)
+		if err != nil {
+			return nil, replication.RangeBounds{}, false, 0, err
+		}
+		return cache, bounds, hasBounds, host.RangeEpoch(), nil
+	}
+
+	bounds, hasBounds := host.RangeBounds()
+	return entry.cache, bounds, hasBounds, host.RangeEpoch(), nil
+}
+
+func (rs *ReplicatedTxnStore) primePrimaryCache(partID string, epoch, term uint64) *ReadTSCache {
+	entry := rs.getOrCreateCacheEntry(partID)
+	rs.cacheMu.Lock()
+	defer rs.cacheMu.Unlock()
+	if !entry.primed || term > entry.lastLeaderTerm || epoch > entry.lastLeaderEpoch {
+		entry.cache.RaiseLowWater(rs.clock.Now())
+		entry.primed = true
+		if term > entry.lastLeaderTerm {
+			entry.lastLeaderTerm = term
+		}
+		if epoch > entry.lastLeaderEpoch {
+			entry.lastLeaderEpoch = epoch
+		}
+	}
+	return entry.cache
+}
+
+func hostPartitionID(host *virtuallog.PartitionHost) string {
+	if host == nil {
+		return ""
+	}
+	if vl := host.VirtualLog(); vl != nil {
+		return vl.PartitionID()
+	}
+	return ""
+}
+
+// resolveConflictReplicated resolves a blocking intent strictly outside
+// ApplyFunc, dbMu, and LatchManager, routing ALL durable mutations (PushTxn,
+// RecoverStagingTxn, and ResolveIntentBatch) through rpc (and therefore Raft).
+func (rs *ReplicatedTxnStore) resolveConflictReplicated(
+	ctx context.Context,
+	rpc ShardRPC,
+	pusher *TxnRecord,
+	conflict WriteIntent,
+	wound bool,
+	wh *WaitHandle,
+) (TxnRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s := rs.store
+	resolveSingleViaRPC := func(id TxnID, state TxnState, commitTS hlc.Timestamp, key []byte) error {
+		if rpc == nil {
+			return s.resolveSingleIntent(ctx, id, state, commitTS, key)
+		}
+		sid, rerr := rpc.RouteKey(key)
+		if rerr != nil {
+			return rerr
+		}
+		return rpc.ResolveIntentBatch(ctx, sid, id, state, commitTS, [][]byte{key})
+	}
+
+	if wh != nil && wh.hasRes && wh.res.State.IsTerminal() {
+		res := wh.res
+		return TxnRecord{ID: res.TxnID, State: res.State, CommitTS: res.CommitTS},
+			resolveSingleViaRPC(conflict.TxnID, res.State, res.CommitTS, conflict.Key)
+	}
+
+	now := s.clock.Now()
+	holderRec, err := s.pushTxn(ctx, pusher, conflict.AnchorKey, conflict.TxnID, now, s.heartbeatTTL)
+	if errors.Is(err, ErrTxnNotFound) {
+		if now.WallTime-conflict.ProvisionalTS.WallTime > int64(s.heartbeatTTL) || wound {
+			fenced, ferr := s.pushTxn(withFenceOnMissing(ctx), pusher, conflict.AnchorKey, conflict.TxnID, now, s.heartbeatTTL)
+			if ferr != nil {
+				wh.Close()
+				return TxnRecord{}, ferr
+			}
+			holderRec = fenced
+		} else {
+			holderRec = TxnRecord{ID: conflict.TxnID, State: TxnPending, LastHeartbeat: conflict.ProvisionalTS}
+		}
+	} else if err != nil {
+		wh.Close()
+		return TxnRecord{}, err
+	}
+
+	now = s.clock.Now()
+	if holderRec.State == TxnStaging && rpc != nil {
+		if s.stagingRecoveryGrace > 0 {
+			baseTS := holderRec.LastHeartbeat
+			if baseTS.IsZero() {
+				baseTS = conflict.ProvisionalTS
+			}
+			age := time.Duration(now.WallTime - baseTS.WallTime)
+			if age < 0 {
+				age = 0
+			}
+			if age < s.stagingRecoveryGrace {
+				if wh == nil {
+					wh = s.waitQueue.RegisterWait(conflict.TxnID)
+				}
+				if wh.hasRes && wh.res.State.IsTerminal() {
+					res := wh.res
+					s.stagingGraceResolved.Add(1)
+					return TxnRecord{ID: res.TxnID, State: res.State, CommitTS: res.CommitTS},
+						resolveSingleViaRPC(conflict.TxnID, res.State, res.CommitTS, conflict.Key)
+				}
+				waitDur := s.stagingRecoveryGrace - age
+				graceCtx, cancel := dst.WithTimeout(s.world, ctx, waitDur)
+				res, werr := wh.Wait(graceCtx)
+				cancel()
+				wh = nil
+				if werr == nil && res.State.IsTerminal() {
+					s.stagingGraceResolved.Add(1)
+					return TxnRecord{ID: res.TxnID, State: res.State, CommitTS: res.CommitTS},
+						resolveSingleViaRPC(conflict.TxnID, res.State, res.CommitTS, conflict.Key)
+				}
+				if ctx.Err() != nil {
+					return TxnRecord{}, ctx.Err()
+				}
+				s.stagingGraceTimeouts.Add(1)
+
+				intentKey := EncodeIntentKey(conflict.Key)
+				rguard, lerr := s.latches.AcquirePoint(ctx, intentKey, false)
+				if lerr != nil {
+					return TxnRecord{}, lerr
+				}
+				stillPresent, found, gerr := s.getIntentRaw(conflict.Key)
+				rguard.Release()
+				if gerr != nil {
+					return TxnRecord{}, gerr
+				}
+				if !found || stillPresent.TxnID != conflict.TxnID {
+					return holderRec, nil
+				}
+				now = s.clock.Now()
+				refreshed, perr := s.pushTxn(ctx, pusher, conflict.AnchorKey, conflict.TxnID, now, s.heartbeatTTL)
+				if perr != nil && !errors.Is(perr, ErrTxnNotFound) {
+					return TxnRecord{}, perr
+				}
+				if perr == nil {
+					holderRec = refreshed
+					if holderRec.State.IsTerminal() {
+						return holderRec, resolveSingleViaRPC(conflict.TxnID, holderRec.State, holderRec.CommitTS, conflict.Key)
+					}
+					if holderRec.State != TxnStaging {
+						return holderRec, nil
+					}
+				}
+			}
+		}
+		wh.Close()
+		recovered, rerr := s.recoverStagingSingleflight(ctx, rpc, holderRec)
+		if rerr != nil {
+			return TxnRecord{}, rerr
+		}
+		return recovered, resolveSingleViaRPC(conflict.TxnID, recovered.State, recovered.CommitTS, conflict.Key)
+	}
+
+	if holderRec.State.IsTerminal() {
+		wh.Close()
+		return holderRec, resolveSingleViaRPC(conflict.TxnID, holderRec.State, holderRec.CommitTS, conflict.Key)
+	}
+
+	if wh == nil {
+		wh = s.waitQueue.RegisterWait(conflict.TxnID)
+	}
+	rem := max(s.heartbeatTTL-time.Duration(now.WallTime-holderRec.LastHeartbeat.WallTime), 10*time.Millisecond)
+	waitCtx, cancel := dst.WithTimeout(s.world, ctx, rem+time.Millisecond)
+	res, werr := wh.Wait(waitCtx)
+	cancel()
+	if werr != nil {
+		if ctx.Err() != nil {
+			return TxnRecord{}, ctx.Err()
+		}
+		return holderRec, nil
+	}
+	if res.State.IsTerminal() {
+		return TxnRecord{ID: res.TxnID, State: res.State, CommitTS: res.CommitTS}, nil
+	}
+	return holderRec, nil
+}
+
+// ExecuteReadKey serves a linearizable transactional point read on the owning
+// range primary while protecting the read timestamp in the range's ReadTSCache.
+func (rs *ReplicatedTxnStore) ExecuteReadKey(
+	ctx context.Context,
+	host *virtuallog.PartitionHost,
+	rpc ShardRPC,
+	txnRec *TxnRecord,
+	key []byte,
+) ([]byte, bool, hlc.Timestamp, error) {
+	if len(key) == 0 {
+		return nil, false, hlc.Timestamp{}, fmt.Errorf("%w: empty key", ErrInvalidRecord)
+	}
+	eff := TxnRecord{Isolation: IsolationSerializable}
+	if txnRec != nil {
+		eff = *txnRec
+	}
+	if eff.ReadTS.IsZero() {
+		eff.ReadTS = rs.clock.Now()
+	} else {
+		_, _ = rs.clock.Update(eff.ReadTS)
+	}
+	readMVCC, err := eff.ReadTS.ToMVCCUint64()
+	if err != nil {
+		return nil, false, hlc.Timestamp{}, err
+	}
+	var maxUncTS hlc.Timestamp
+	var maxUncMVCC uint64
+	if eff.Isolation == IsolationSerializable && !eff.ReadTS.IsZero() && !eff.LastHeartbeat.IsZero() {
+		maxUncTS = eff.LastHeartbeat
+		if eff.ReadTS.Less(maxUncTS) {
+			maxUncMVCC, _ = maxUncTS.ToMVCCUint64()
+		}
+	}
+
+	latchKey := EncodeIntentKey(key)
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, false, hlc.Timestamp{}, ctx.Err()
+		}
+		cache, bounds, hasBounds, err := rs.ensureLinearizableLeader(ctx, host)
+		if err != nil {
+			return nil, false, hlc.Timestamp{}, err
+		}
+		if hasBounds && !bounds.ContainsKey(key) {
+			return nil, false, hlc.Timestamp{}, ErrOutOfRangeBounds
+		}
+
+		guard, err := rs.store.latches.AcquirePoint(ctx, latchKey, false)
+		if err != nil {
+			return nil, false, hlc.Timestamp{}, err
+		}
+
+		var (
+			val       []byte
+			found     bool
+			commitTS  hlc.Timestamp
+			conflict  *WriteIntent
+			wh        *WaitHandle
+			wound     bool
+			uncErr    *UncertaintyBumpError
+			boundsErr error
+		)
+		rerr := host.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(_ *treedb.DB) error {
+			if host.IsRetired() {
+				boundsErr = ErrOutOfRangeBounds
+				return nil
+			}
+			if curBounds, ok := host.RangeBounds(); ok && !curBounds.ContainsKey(key) {
+				boundsErr = ErrOutOfRangeBounds
+				return nil
+			}
+			intent, hasIntent, ierr := rs.store.getIntentRaw(key)
+			if ierr != nil {
+				return ierr
+			}
+			if hasIntent {
+				if !eff.ID.IsZero() && intent.TxnID == eff.ID {
+					val = bytes.Clone(intent.Value)
+					found = intent.Op != IntentDelete
+					commitTS = intent.ProvisionalTS
+					return nil
+				}
+				skipIntent := false
+				if eff.Isolation == IsolationSnapshot && eff.ReadTS.Less(intent.ProvisionalTS) {
+					skipIntent = true
+				} else if eff.Isolation == IsolationSerializable && maxUncMVCC > 0 {
+					if provMVCC, perr := intent.ProvisionalTS.ToMVCCUint64(); perr == nil && provMVCC > maxUncMVCC {
+						skipIntent = true
+					}
+				} else if eff.Isolation == IsolationSerializable && maxUncMVCC == 0 && eff.ReadTS.Less(intent.ProvisionalTS) {
+					skipIntent = true
+				}
+				if !skipIntent {
+					cp := intent.Clone()
+					conflict = &cp
+					wound = !eff.ID.IsZero() && ShouldWound(eff.Priority, eff.ID, intent.Priority, intent.TxnID)
+					if !wound {
+						wh = rs.store.waitQueue.RegisterWait(intent.TxnID)
+					}
+					return nil
+				}
+			}
+
+			if maxUncMVCC > readMVCC {
+				uncRes, uerr := rs.store.mvcc.GetAt(key, maxUncMVCC)
+				if uerr != nil {
+					return uerr
+				}
+				if uncRes.State != mvcc.Absent && uncRes.Timestamp > readMVCC {
+					uncErr = &UncertaintyBumpError{ObservedTS: mvccUint64ToHLC(uncRes.Timestamp)}
+					return nil
+				}
+			}
+
+			res, gerr := rs.store.mvcc.GetAt(key, readMVCC)
+			if gerr != nil {
+				return gerr
+			}
+			cache.RecordPoint(key, eff.ReadTS, eff.ID)
+			if res.State == mvcc.Present {
+				val = res.Value
+				found = true
+				commitTS = mvccUint64ToHLC(res.Timestamp)
+			}
+			return nil
+		})
+		guard.Release()
+
+		if rerr != nil {
+			wh.Close()
+			return nil, false, hlc.Timestamp{}, rerr
+		}
+		if boundsErr != nil {
+			wh.Close()
+			return nil, false, hlc.Timestamp{}, boundsErr
+		}
+		if uncErr != nil {
+			wh.Close()
+			return nil, false, hlc.Timestamp{}, uncErr
+		}
+		if conflict != nil {
+			holderRec, herr := rs.resolveConflictReplicated(ctx, rpc, &eff, *conflict, wound, wh)
+			if herr != nil {
+				return nil, false, hlc.Timestamp{}, herr
+			}
+			if eff.Isolation == IsolationSerializable && holderRec.State == TxnCommitted && eff.ReadTS.Less(holderRec.CommitTS) {
+				if maxUncTS.IsZero() || holderRec.CommitTS.LessEq(maxUncTS) {
+					return nil, false, hlc.Timestamp{}, &UncertaintyBumpError{ObservedTS: holderRec.CommitTS}
+				}
+			}
+			continue
+		}
+		return val, found, commitTS, nil
+	}
+}
+
+// ExecuteScanSpan serves a linearizable transactional range scan on the owning
+// range primary while recording [start, end) in the range's ReadTSCache.
+func (rs *ReplicatedTxnStore) ExecuteScanSpan(
+	ctx context.Context,
+	host *virtuallog.PartitionHost,
+	rpc ShardRPC,
+	txnRec *TxnRecord,
+	start, end []byte,
+) ([]KVEntry, error) {
+	eff := TxnRecord{Isolation: IsolationSerializable}
+	if txnRec != nil {
+		eff = *txnRec
+	}
+	if eff.ReadTS.IsZero() {
+		eff.ReadTS = rs.clock.Now()
+	} else {
+		_, _ = rs.clock.Update(eff.ReadTS)
+	}
+	readMVCC, err := eff.ReadTS.ToMVCCUint64()
+	if err != nil {
+		return nil, err
+	}
+	var maxUncTS hlc.Timestamp
+	var maxUncMVCC uint64
+	if eff.Isolation == IsolationSerializable && !eff.ReadTS.IsZero() && !eff.LastHeartbeat.IsZero() {
+		maxUncTS = eff.LastHeartbeat
+		if eff.ReadTS.Less(maxUncTS) {
+			maxUncMVCC, _ = maxUncTS.ToMVCCUint64()
+		}
+	}
+
+	spanStart := EncodeIntentKey(start)
+	var spanEnd []byte
+	if len(end) > 0 {
+		spanEnd = EncodeIntentKey(end)
+	} else {
+		spanEnd = prefixUpperBound([]byte(IntentKeyPrefix))
+	}
+
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		cache, bounds, hasBounds, err := rs.ensureLinearizableLeader(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if hasBounds && !checkSpanWithinBounds(bounds, start, end) {
+			return nil, ErrOutOfRangeBounds
+		}
+
+		guard, err := rs.store.latches.AcquireSpan(ctx, spanStart, spanEnd, false)
+		if err != nil {
+			return nil, err
+		}
+
+		var (
+			out       []KVEntry
+			blocker   *WriteIntent
+			wh        *WaitHandle
+			wound     bool
+			uncErr    *UncertaintyBumpError
+			boundsErr error
+		)
+		rerr := host.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(_ *treedb.DB) error {
+			if host.IsRetired() {
+				boundsErr = ErrOutOfRangeBounds
+				return nil
+			}
+			if curBounds, ok := host.RangeBounds(); ok && !checkSpanWithinBounds(curBounds, start, end) {
+				boundsErr = ErrOutOfRangeBounds
+				return nil
+			}
+			intents, ierr := rs.store.ListIntentsInRange(start, end)
+			if ierr != nil {
+				return ierr
+			}
+			ownIntents := make(map[string]WriteIntent)
+			for i := range intents {
+				in := intents[i]
+				if !eff.ID.IsZero() && in.TxnID == eff.ID {
+					ownIntents[string(in.Key)] = in
+					continue
+				}
+				if eff.Isolation == IsolationSnapshot && eff.ReadTS.Less(in.ProvisionalTS) {
+					continue
+				}
+				if eff.Isolation == IsolationSerializable {
+					limit := eff.ReadTS
+					if !maxUncTS.IsZero() && limit.Less(maxUncTS) {
+						limit = maxUncTS
+					}
+					if limit.Less(in.ProvisionalTS) {
+						continue
+					}
+				}
+				cp := in.Clone()
+				blocker = &cp
+				wound = !eff.ID.IsZero() && ShouldWound(eff.Priority, eff.ID, in.Priority, in.TxnID)
+				if !wound {
+					wh = rs.store.waitQueue.RegisterWait(in.TxnID)
+				}
+				return nil
+			}
+
+			if maxUncMVCC > readMVCC {
+				uit, uerr := rs.store.mvcc.IterateVersions(mvcc.VersionIteratorOptions{
+					LowerBound:    start,
+					UpperBound:    end,
+					ReadTimestamp: maxUncMVCC,
+				})
+				if uerr != nil {
+					return uerr
+				}
+				var maxObs uint64
+				for ; uit.Valid(); uit.NextKey() {
+					ev := uit.EntryView()
+					if ev.Timestamp > readMVCC && ev.Timestamp > maxObs {
+						maxObs = ev.Timestamp
+					}
+				}
+				uiterErr := uit.Error()
+				_ = uit.Close()
+				if uiterErr != nil {
+					return uiterErr
+				}
+				if maxObs > 0 {
+					uncErr = &UncertaintyBumpError{ObservedTS: mvccUint64ToHLC(maxObs)}
+					return nil
+				}
+			}
+
+			it, ierr := rs.store.mvcc.IterateVersions(mvcc.VersionIteratorOptions{
+				LowerBound:    start,
+				UpperBound:    end,
+				ReadTimestamp: readMVCC,
+			})
+			if ierr != nil {
+				return ierr
+			}
+			seen := make(map[string]struct{})
+			for ; it.Valid(); it.NextKey() {
+				ev := it.Entry()
+				if in, hasOwn := ownIntents[string(ev.Key)]; hasOwn {
+					seen[string(ev.Key)] = struct{}{}
+					if in.Op != IntentDelete {
+						out = append(out, KVEntry{Key: bytes.Clone(in.Key), Value: bytes.Clone(in.Value), CommitTS: in.ProvisionalTS})
+					}
+					continue
+				}
+				if ev.State == mvcc.Present {
+					out = append(out, KVEntry{Key: ev.Key, Value: ev.Value, CommitTS: mvccUint64ToHLC(ev.Timestamp)})
+				}
+			}
+			iterErr := it.Error()
+			_ = it.Close()
+			if iterErr != nil {
+				return iterErr
+			}
+			cache.RecordSpan(start, end, eff.ReadTS, eff.ID)
+			if len(ownIntents) > 0 {
+				ownKeys := make([]string, 0, len(ownIntents))
+				for k := range ownIntents {
+					ownKeys = append(ownKeys, k)
+				}
+				sort.Strings(ownKeys)
+				for _, k := range ownKeys {
+					in := ownIntents[k]
+					if _, done := seen[k]; !done && in.Op != IntentDelete {
+						out = append(out, KVEntry{Key: bytes.Clone(in.Key), Value: bytes.Clone(in.Value), CommitTS: in.ProvisionalTS})
+					}
+				}
+			}
+			sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i].Key, out[j].Key) < 0 })
+			return nil
+		})
+		guard.Release()
+
+		if rerr != nil {
+			wh.Close()
+			return nil, rerr
+		}
+		if boundsErr != nil {
+			wh.Close()
+			return nil, boundsErr
+		}
+		if uncErr != nil {
+			wh.Close()
+			return nil, uncErr
+		}
+		if blocker != nil {
+			holderRec, herr := rs.resolveConflictReplicated(ctx, rpc, &eff, *blocker, wound, wh)
+			if herr != nil {
+				return nil, herr
+			}
+			if eff.Isolation == IsolationSerializable && holderRec.State == TxnCommitted && eff.ReadTS.Less(holderRec.CommitTS) {
+				if maxUncTS.IsZero() || holderRec.CommitTS.LessEq(maxUncTS) {
+					return nil, &UncertaintyBumpError{ObservedTS: holderRec.CommitTS}
+				}
+			}
+			continue
+		}
+		return out, nil
+	}
+}
+
+// ExecuteRefreshReadSpans validates SSI read spans in (readTS, commitTS] on
+// the owning range primary and advances ReadTSCache to commitTS.
+func (rs *ReplicatedTxnStore) ExecuteRefreshReadSpans(
+	ctx context.Context,
+	host *virtuallog.PartitionHost,
+	rpc ShardRPC,
+	txnID TxnID,
+	readTS, commitTS hlc.Timestamp,
+	keys [][]byte,
+	spans []KeySpan,
+) error {
+	if !readTS.Less(commitTS) {
+		return nil
+	}
+	_, _ = rs.clock.Update(commitTS)
+	readMVCC, err := readTS.ToMVCCUint64()
+	if err != nil {
+		return err
+	}
+	commitMVCC, err := commitTS.ToMVCCUint64()
+	if err != nil {
+		return err
+	}
+	pusher := &TxnRecord{ID: txnID, Isolation: IsolationSerializable, ReadTS: readTS}
+	latchKeys := make([][]byte, 0, len(keys))
+	for _, k := range keys {
+		latchKeys = append(latchKeys, EncodeIntentKey(k))
+	}
+
+	checkRefreshBounds := func(bounds replication.RangeBounds) bool {
+		for _, k := range keys {
+			if !bounds.ContainsKey(k) {
+				return false
+			}
+		}
+		for _, sp := range spans {
+			if !checkSpanWithinBounds(bounds, sp.Start, sp.End) {
+				return false
+			}
+		}
+		return true
+	}
+
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		cache, bounds, hasBounds, err := rs.ensureLinearizableLeader(ctx, host)
+		if err != nil {
+			return err
+		}
+		if hasBounds && !checkRefreshBounds(bounds) {
+			return ErrOutOfRangeBounds
+		}
+
+		var guard LatchGuard
+		if len(spans) > 0 {
+			guard, err = rs.store.latches.AcquireSpan(ctx, []byte(IntentKeyPrefix), prefixUpperBound([]byte(IntentKeyPrefix)), false)
+		} else {
+			guard, err = rs.store.latches.AcquirePoints(ctx, latchKeys, false)
+		}
+		if err != nil {
+			return err
+		}
+
+		var (
+			conflict  *WriteIntent
+			wh        *WaitHandle
+			wound     bool
+			dirty     bool
+			boundsErr error
+		)
+		rerr := host.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(_ *treedb.DB) error {
+			if host.IsRetired() {
+				boundsErr = ErrOutOfRangeBounds
+				return nil
+			}
+			if curBounds, ok := host.RangeBounds(); ok && !checkRefreshBounds(curBounds) {
+				boundsErr = ErrOutOfRangeBounds
+				return nil
+			}
+			c, d, cerr := rs.store.checkRefreshLocked(txnID, readMVCC, commitMVCC, commitTS, keys, spans)
+			if cerr != nil {
+				return cerr
+			}
+			if c != nil {
+				cp := c.Clone()
+				conflict = &cp
+				wound = ShouldWound(pusher.Priority, pusher.ID, c.Priority, c.TxnID)
+				if !wound {
+					wh = rs.store.waitQueue.RegisterWait(c.TxnID)
+				}
+				return nil
+			}
+			dirty = d
+			if !dirty {
+				for _, k := range keys {
+					cache.RecordPoint(k, commitTS, txnID)
+				}
+				for _, sp := range spans {
+					cache.RecordSpan(sp.Start, sp.End, commitTS, txnID)
+				}
+			}
+			return nil
+		})
+		guard.Release()
+
+		if rerr != nil {
+			wh.Close()
+			return rerr
+		}
+		if boundsErr != nil {
+			wh.Close()
+			return boundsErr
+		}
+		if conflict != nil {
+			if _, herr := rs.resolveConflictReplicated(ctx, rpc, pusher, *conflict, wound, wh); herr != nil {
+				return herr
+			}
+			continue
+		}
+		if dirty {
+			return newSerializationError("SSI read refresh detected concurrent write", ErrReadRestart)
+		}
+		return nil
+	}
+}
+
+// ExecuteStageIntentBatch checks the primary's ReadTSCache under exclusive
+// latches and proposes a deterministic StageIntentBatch command through Raft.
+func (rs *ReplicatedTxnStore) ExecuteStageIntentBatch(
+	ctx context.Context,
+	host *virtuallog.PartitionHost,
+	rpc ShardRPC,
+	txnRec *TxnRecord,
+	intents []WriteIntent,
+	stageAnchor bool,
+) (hlc.Timestamp, error) {
+	if txnRec == nil || txnRec.ID.IsZero() || len(intents) == 0 {
+		return hlc.Timestamp{}, fmt.Errorf("%w: txn, ID, and >=1 intent required", ErrInvalidRecord)
+	}
+	if txnRec.State == TxnAborted {
+		return hlc.Timestamp{}, ErrTxnAborted
+	}
+	commitTS := txnRec.CommitTS
+	if commitTS.IsZero() {
+		commitTS = txnRec.ReadTS
+	}
+	if commitTS.IsZero() {
+		commitTS = rs.clock.Now()
+	} else {
+		_, _ = rs.clock.Update(commitTS)
+	}
+	readTS := txnRec.ReadTS
+	if readTS.IsZero() {
+		readTS = commitTS
+	}
+	norm, err := normalizeStagingIntents(txnRec, intents, commitTS)
+	if err != nil {
+		return hlc.Timestamp{}, err
+	}
+	latchKeys := buildLatchKeys(stageAnchor, txnRec.AnchorKey, txnRec.ID, norm)
+
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return hlc.Timestamp{}, ctx.Err()
+		}
+		cache, bounds, hasBounds, rangeEpoch, err := rs.ensureLeaderReadyForWrite(ctx, host)
+		if err != nil {
+			return hlc.Timestamp{}, err
+		}
+		if hasBounds {
+			for i := range norm {
+				if !bounds.ContainsKey(norm[i].Key) {
+					return hlc.Timestamp{}, ErrOutOfRangeBounds
+				}
+			}
+			if stageAnchor && len(txnRec.AnchorKey) > 0 && !bounds.ContainsKey(txnRec.AnchorKey) {
+				return hlc.Timestamp{}, ErrOutOfRangeBounds
+			}
+		}
+
+		guard, err := rs.store.latches.AcquirePoints(ctx, latchKeys, true)
+		if err != nil {
+			return hlc.Timestamp{}, err
+		}
+
+		// Enforce volatile ReadTSCache strictly under exclusive write latch BEFORE
+		// proposing to Raft so leader & follower Apply remain 100% deterministic.
+		var bumpTS hlc.Timestamp
+		for i := range norm {
+			if rt := cache.MaxReadExcluding(norm[i].Key, txnRec.ID); !rt.IsZero() && !rt.Less(commitTS) {
+				cand := nextMVCCSafeTimestamp(rt)
+				if bumpTS.Less(cand) {
+					bumpTS = cand
+				}
+			}
+		}
+		if !bumpTS.IsZero() {
+			guard.Release()
+			return hlc.Timestamp{}, &CommitTSBumpedError{MinCommitTS: bumpTS}
+		}
+
+		txnCopy := txnRec.Clone()
+		txnCopy.ReadTS = readTS
+		txnCopy.CommitTS = commitTS
+		payload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
+			Op:          ReplicatedOpStageIntentBatch,
+			NowTS:       rs.clock.Now(),
+			Txn:         &txnCopy,
+			Intents:     norm,
+			StageAnchor: stageAnchor,
+		})
+		if err != nil {
+			guard.Release()
+			return hlc.Timestamp{}, err
+		}
+
+		res, perr := host.ProposeWithRangeCheck(ctx, rangeEpoch, norm[0].Key, rs.nextIdemKey("stage", txnRec.ID), payload, nil)
+		if perr != nil {
+			guard.Release()
+			return hlc.Timestamp{}, perr
+		}
+		outcome, derr := decodeReplicatedOutcome(res.Response)
+		if derr != nil {
+			guard.Release()
+			return hlc.Timestamp{}, derr
+		}
+		if outcome.ConflictIntent != nil {
+			conflict := *outcome.ConflictIntent
+			wound := ShouldWound(txnRec.Priority, txnRec.ID, conflict.Priority, conflict.TxnID)
+			var wh *WaitHandle
+			if !wound {
+				wh = rs.store.waitQueue.RegisterWait(conflict.TxnID)
+			}
+			guard.Release()
+			holderRec, herr := rs.resolveConflictReplicated(ctx, rpc, txnRec, conflict, wound, wh)
+			if herr != nil {
+				return hlc.Timestamp{}, herr
+			}
+			if holderRec.State == TxnCommitted && readTS.Less(holderRec.CommitTS) {
+				return hlc.Timestamp{}, newSerializationError("write-write conflict", ErrWriteTooOld)
+			}
+			continue
+		}
+		guard.Release()
+		if outcome.Err != nil {
+			return hlc.Timestamp{}, DecodeTxnError(outcome.Err)
+		}
+		return outcome.CommitTS, nil
+	}
+}
+
+// ExecuteCommitSingleRange runs the 1-phase single-range fast path on the range
+// primary through Raft while enforcing ReadTSCache under exclusive latches.
+func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
+	ctx context.Context,
+	host *virtuallog.PartitionHost,
+	rpc ShardRPC,
+	txnRec *TxnRecord,
+	writes []WriteIntent,
+	localReadKeys [][]byte,
+	localReadSpans []KeySpan,
+	hasRemoteReads bool,
+) (hlc.Timestamp, error) {
+	if txnRec == nil || txnRec.ID.IsZero() || len(writes) == 0 {
+		return hlc.Timestamp{}, fmt.Errorf("%w: single-range commit requires txn and >=1 write", ErrInvalidRecord)
+	}
+	readTS := txnRec.ReadTS
+	if readTS.IsZero() {
+		readTS = rs.clock.Now()
+	} else {
+		_, _ = rs.clock.Update(readTS)
+	}
+	commitTS := txnRec.CommitTS
+	if commitTS.IsZero() || commitTS.Less(readTS) {
+		commitTS = readTS
+	} else {
+		_, _ = rs.clock.Update(commitTS)
+	}
+	norm, err := normalizeStagingIntents(txnRec, writes, commitTS)
+	if err != nil {
+		return hlc.Timestamp{}, err
+	}
+
+	hasTrackedReads := txnRec.Isolation == IsolationSerializable || len(localReadKeys) > 0 || len(localReadSpans) > 0 || hasRemoteReads
+	useSpanLatch := hasTrackedReads && len(localReadSpans) > 0
+	var (
+		latchKeys            [][]byte
+		unionStart, unionEnd []byte
+	)
+	if useSpanLatch {
+		unionStart, unionEnd = computeEncodedIntentUnionSpan(norm, localReadKeys, localReadSpans)
+	} else {
+		latchKeys = make([][]byte, 0, len(norm)+len(localReadKeys))
+		for i := range norm {
+			latchKeys = append(latchKeys, EncodeIntentKey(norm[i].Key))
+		}
+		if hasTrackedReads {
+			for _, rk := range localReadKeys {
+				latchKeys = append(latchKeys, EncodeIntentKey(rk))
+			}
+		}
+	}
+
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return hlc.Timestamp{}, ctx.Err()
+		}
+		cache, bounds, hasBounds, rangeEpoch, err := rs.ensureLeaderReadyForWrite(ctx, host)
+		if err != nil {
+			return hlc.Timestamp{}, err
+		}
+		if hasBounds {
+			for i := range norm {
+				if !bounds.ContainsKey(norm[i].Key) {
+					return hlc.Timestamp{}, ErrOutOfRangeBounds
+				}
+			}
+			for _, rk := range localReadKeys {
+				if !bounds.ContainsKey(rk) {
+					return hlc.Timestamp{}, ErrOutOfRangeBounds
+				}
+			}
+			for _, sp := range localReadSpans {
+				if !checkSpanWithinBounds(bounds, sp.Start, sp.End) {
+					return hlc.Timestamp{}, ErrOutOfRangeBounds
+				}
+			}
+		}
+
+		var guard LatchGuard
+		if useSpanLatch {
+			guard, err = rs.store.latches.AcquireSpan(ctx, unionStart, unionEnd, true)
+		} else {
+			guard, err = rs.store.latches.AcquirePoints(ctx, latchKeys, true)
+		}
+		if err != nil {
+			return hlc.Timestamp{}, err
+		}
+
+		effCommitTS := commitTS
+		for i := range norm {
+			if rt := cache.MaxReadExcluding(norm[i].Key, txnRec.ID); !rt.IsZero() && !rt.Less(effCommitTS) {
+				cand := nextMVCCSafeTimestamp(rt)
+				if effCommitTS.Less(cand) {
+					effCommitTS = cand
+				}
+			}
+		}
+		refreshedTS := readTS
+		if !txnRec.LastHeartbeat.IsZero() && refreshedTS.Less(txnRec.LastHeartbeat) {
+			refreshedTS = txnRec.LastHeartbeat
+		}
+		if hasTrackedReads && refreshedTS.Less(effCommitTS) && hasRemoteReads {
+			guard.Release()
+			return hlc.Timestamp{}, &CommitTSBumpedError{MinCommitTS: effCommitTS}
+		}
+
+		txnCopy := txnRec.Clone()
+		txnCopy.ReadTS = readTS
+		txnCopy.CommitTS = effCommitTS
+		payload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
+			Op:            ReplicatedOpCommitSingleRange,
+			NowTS:         rs.clock.Now(),
+			Txn:           &txnCopy,
+			Intents:       norm,
+			ReadKeys:      localReadKeys,
+			ReadSpans:     localReadSpans,
+			HasRemoteRead: hasRemoteReads,
+		})
+		if err != nil {
+			guard.Release()
+			return hlc.Timestamp{}, err
+		}
+
+		res, perr := host.ProposeWithRangeCheck(ctx, rangeEpoch, norm[0].Key, rs.nextIdemKey("commit1p", txnRec.ID), payload, nil)
+		if perr != nil {
+			guard.Release()
+			return hlc.Timestamp{}, perr
+		}
+		outcome, derr := decodeReplicatedOutcome(res.Response)
+		if derr != nil {
+			guard.Release()
+			return hlc.Timestamp{}, derr
+		}
+		if outcome.ConflictIntent != nil {
+			conflict := *outcome.ConflictIntent
+			wound := ShouldWound(txnRec.Priority, txnRec.ID, conflict.Priority, conflict.TxnID)
+			var wh *WaitHandle
+			if !wound {
+				wh = rs.store.waitQueue.RegisterWait(conflict.TxnID)
+			}
+			guard.Release()
+			holderRec, herr := rs.resolveConflictReplicated(ctx, rpc, txnRec, conflict, wound, wh)
+			if herr != nil {
+				return hlc.Timestamp{}, herr
+			}
+			if holderRec.State == TxnCommitted && readTS.Less(holderRec.CommitTS) {
+				return hlc.Timestamp{}, newSerializationError("write-write conflict", ErrWriteTooOld)
+			}
+			continue
+		}
+		if outcome.Err == nil && hasTrackedReads && refreshedTS.Less(outcome.CommitTS) {
+			for _, rk := range localReadKeys {
+				cache.RecordPoint(rk, outcome.CommitTS, txnRec.ID)
+			}
+			for _, sp := range localReadSpans {
+				cache.RecordSpan(sp.Start, sp.End, outcome.CommitTS, txnRec.ID)
+			}
+		}
+		guard.Release()
+		if outcome.Err != nil {
+			return hlc.Timestamp{}, DecodeTxnError(outcome.Err)
+		}
+		return outcome.CommitTS, nil
+	}
+}
+
+// ExecuteResolveIntentBatch proposes a deterministic ResolveIntentBatch through
+// the owning range's Raft log.
+func (rs *ReplicatedTxnStore) ExecuteResolveIntentBatch(
+	ctx context.Context,
+	host *virtuallog.PartitionHost,
+	txnID TxnID,
+	state TxnState,
+	commitTS hlc.Timestamp,
+	keys [][]byte,
+) error {
+	if txnID.IsZero() || !state.IsTerminal() {
+		return fmt.Errorf("%w: non-zero txnID and terminal state required", ErrInvalidRecord)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	_, bounds, hasBounds, rangeEpoch, err := rs.ensureLeaderReadyForWrite(ctx, host)
+	if err != nil {
+		return err
+	}
+	if hasBounds {
+		for _, k := range keys {
+			if !bounds.ContainsKey(k) {
+				return ErrOutOfRangeBounds
+			}
+		}
+	}
+	if !commitTS.IsZero() {
+		_, _ = rs.clock.Update(commitTS)
+	}
+	payload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
+		Op:       ReplicatedOpResolveIntentBatch,
+		NowTS:    rs.clock.Now(),
+		TxnID:    txnID,
+		State:    state,
+		CommitTS: commitTS,
+		Keys:     cloneKeys(keys),
+	})
+	if err != nil {
+		return err
+	}
+	res, err := host.ProposeWithRangeCheck(ctx, rangeEpoch, keys[0], rs.nextIdemKey("resolve", txnID), payload, nil)
+	if err != nil {
+		return err
+	}
+	outcome, err := decodeReplicatedOutcome(res.Response)
+	if err != nil {
+		return err
+	}
+	return DecodeTxnError(outcome.Err)
+}
+
+// ExecuteProbeOrPreventIntent proposes a deterministic ProbeOrPreventIntent
+// through the owning range's Raft log.
+func (rs *ReplicatedTxnStore) ExecuteProbeOrPreventIntent(
+	ctx context.Context,
+	host *virtuallog.PartitionHost,
+	txnID TxnID,
+	key []byte,
+	commitTS hlc.Timestamp,
+) (ProbeIntentStatus, error) {
+	if txnID.IsZero() || len(key) == 0 {
+		return 0, fmt.Errorf("%w: probe requires txnID and key", ErrInvalidRecord)
+	}
+	_, bounds, hasBounds, rangeEpoch, err := rs.ensureLeaderReadyForWrite(ctx, host)
+	if err != nil {
+		return 0, err
+	}
+	if hasBounds && !bounds.ContainsKey(key) {
+		return 0, ErrOutOfRangeBounds
+	}
+	if !commitTS.IsZero() {
+		_, _ = rs.clock.Update(commitTS)
+	}
+	payload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
+		Op:       ReplicatedOpProbeOrPreventIntent,
+		NowTS:    rs.clock.Now(),
+		TxnID:    txnID,
+		Key:      bytes.Clone(key),
+		CommitTS: commitTS,
+	})
+	if err != nil {
+		return 0, err
+	}
+	res, err := host.ProposeWithRangeCheck(ctx, rangeEpoch, key, rs.nextIdemKey("probe", txnID), payload, nil)
+	if err != nil {
+		return 0, err
+	}
+	outcome, err := decodeReplicatedOutcome(res.Response)
+	if err != nil {
+		return 0, err
+	}
+	if outcome.Err != nil {
+		return 0, DecodeTxnError(outcome.Err)
+	}
+	return outcome.ProbeStatus, nil
+}
+
+// ExecuteFinalizeStagingRecord proposes a deterministic FinalizeStagingRecord
+// through the owning range's Raft log.
+func (rs *ReplicatedTxnStore) ExecuteFinalizeStagingRecord(
+	ctx context.Context,
+	host *virtuallog.PartitionHost,
+	anchorKey []byte,
+	txnID TxnID,
+	state TxnState,
+	commitTS hlc.Timestamp,
+	expectedEpoch uint32,
+) (TxnRecord, error) {
+	if txnID.IsZero() || len(anchorKey) == 0 || !state.IsTerminal() {
+		return TxnRecord{}, fmt.Errorf("%w: finalize requires anchor, txnID, terminal state", ErrInvalidRecord)
+	}
+	_, bounds, hasBounds, rangeEpoch, err := rs.ensureLeaderReadyForWrite(ctx, host)
+	if err != nil {
+		return TxnRecord{}, err
+	}
+	if hasBounds && !bounds.ContainsKey(anchorKey) {
+		return TxnRecord{}, ErrOutOfRangeBounds
+	}
+	if !commitTS.IsZero() {
+		_, _ = rs.clock.Update(commitTS)
+	}
+	payload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
+		Op:            ReplicatedOpFinalizeStagingRecord,
+		NowTS:         rs.clock.Now(),
+		AnchorKey:     bytes.Clone(anchorKey),
+		TxnID:         txnID,
+		State:         state,
+		CommitTS:      commitTS,
+		ExpectedEpoch: expectedEpoch,
+	})
+	if err != nil {
+		return TxnRecord{}, err
+	}
+	res, err := host.ProposeWithRangeCheck(ctx, rangeEpoch, anchorKey, rs.nextIdemKey("finalize", txnID), payload, nil)
+	if err != nil {
+		return TxnRecord{}, err
+	}
+	outcome, err := decodeReplicatedOutcome(res.Response)
+	if err != nil {
+		return TxnRecord{}, err
+	}
+	if outcome.Err != nil {
+		return TxnRecord{}, DecodeTxnError(outcome.Err)
+	}
+	if outcome.Record == nil {
+		return TxnRecord{}, nil
+	}
+	return outcome.Record.Clone(), nil
+}
+
+// ExecutePushTxnRecord proposes a deterministic PushTxnRecord through the
+// owning range's Raft log.
+func (rs *ReplicatedTxnStore) ExecutePushTxnRecord(
+	ctx context.Context,
+	host *virtuallog.PartitionHost,
+	pusher *TxnRecord,
+	anchorKey []byte,
+	txnID TxnID,
+	now hlc.Timestamp,
+	ttl time.Duration,
+) (TxnRecord, error) {
+	if txnID.IsZero() {
+		return TxnRecord{}, fmt.Errorf("%w: zero target txnID", ErrInvalidRecord)
+	}
+	_, bounds, hasBounds, rangeEpoch, err := rs.ensureLeaderReadyForWrite(ctx, host)
+	if err != nil {
+		return TxnRecord{}, err
+	}
+	if hasBounds && !bounds.ContainsKey(anchorKey) {
+		return TxnRecord{}, ErrOutOfRangeBounds
+	}
+	if now.IsZero() {
+		now = rs.clock.Now()
+	} else {
+		_, _ = rs.clock.Update(now)
+	}
+	var pusherCopy *TxnRecord
+	if pusher != nil {
+		cp := pusher.Clone()
+		pusherCopy = &cp
+	}
+	payload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
+		Op:           ReplicatedOpPushTxnRecord,
+		NowTS:        now,
+		Pusher:       pusherCopy,
+		AnchorKey:    bytes.Clone(anchorKey),
+		TxnID:        txnID,
+		TTL:          ttl,
+		FenceMissing: shouldFenceOnMissing(ctx),
+	})
+	if err != nil {
+		return TxnRecord{}, err
+	}
+	res, err := host.ProposeWithRangeCheck(ctx, rangeEpoch, anchorKey, rs.nextIdemKey("push", txnID), payload, nil)
+	if err != nil {
+		return TxnRecord{}, err
+	}
+	outcome, err := decodeReplicatedOutcome(res.Response)
+	if err != nil {
+		return TxnRecord{}, err
+	}
+	if outcome.Err != nil {
+		return TxnRecord{}, DecodeTxnError(outcome.Err)
+	}
+	if outcome.Record == nil {
+		return TxnRecord{}, nil
+	}
+	return outcome.Record.Clone(), nil
+}
