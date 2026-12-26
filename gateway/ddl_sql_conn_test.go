@@ -1370,3 +1370,65 @@ func TestPGWire_DistributedSQLConnector_RepeatableReadFencedAgainstConcurrentUni
 		})
 	})
 }
+
+func TestPGWire_DistributedSQLConnector_UniqueIndexSlashQuotedNamesNoCollision(t *testing.T) {
+	ctx := t.Context()
+	coord, _ := buildGatewayMultiShardCoordinator(t, [][]byte{
+		[]byte("sql_uidx/"),
+		[]byte("sys/"),
+	})
+	conn, err := gateway.NewDistributedSQLConnector(coord)
+	if err != nil {
+		t.Fatalf("NewDistributedSQLConnector: %v", err)
+	}
+	db := stdsql.OpenDB(conn)
+	defer func() { _ = db.Close() }()
+
+	// Table "a/b" with index "c" vs table "a" with index "b/c" must occupy
+	// completely disjoint MVCC row, schema, and unique-index keyspaces.
+	for _, q := range []string{
+		`CREATE TABLE "a/b" (id TEXT PRIMARY KEY, email TEXT)`,
+		`CREATE UNIQUE INDEX "c" ON "a/b" (email)`,
+		`CREATE TABLE "a" (id TEXT PRIMARY KEY, email TEXT)`,
+		`CREATE UNIQUE INDEX "b/c" ON "a" (email)`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+
+	// Inserting the same email 'shared@example.com' into BOTH tables must succeed!
+	if _, err := db.ExecContext(ctx, `INSERT INTO "a/b" (id, email) VALUES ('1', 'shared@example.com')`); err != nil {
+		t.Fatalf(`INSERT "a/b": %v`, err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "a" (id, email) VALUES ('1', 'shared@example.com')`); err != nil {
+		t.Fatalf(`INSERT "a": %v`, err)
+	}
+
+	// Duplicates within each table still fail with SQLSTATE 23505.
+	_, dupAB := db.ExecContext(ctx, `INSERT INTO "a/b" (id, email) VALUES ('2', 'shared@example.com')`)
+	assertDriverSQLState(t, dupAB, pgwire.SQLStateUniqueViolation, `duplicate in "a/b"`)
+	_, dupA := db.ExecContext(ctx, `INSERT INTO "a" (id, email) VALUES ('2', 'shared@example.com')`)
+	assertDriverSQLState(t, dupA, pgwire.SQLStateUniqueViolation, `duplicate in "a"`)
+
+	// Updating or deleting from "a" must NOT erase uniqueness enforcement on "a/b"!
+	if _, err := db.ExecContext(ctx, `UPDATE "a" SET email = 'other@example.com' WHERE id = '1'`); err != nil {
+		t.Fatalf(`UPDATE "a": %v`, err)
+	}
+	_, stillDupAB := db.ExecContext(ctx, `INSERT INTO "a/b" (id, email) VALUES ('2', 'shared@example.com')`)
+	assertDriverSQLState(t, stillDupAB, pgwire.SQLStateUniqueViolation, `still duplicate in "a/b" after UPDATE on "a"`)
+
+	if _, err := db.ExecContext(ctx, `DELETE FROM "a" WHERE id = '1'`); err != nil {
+		t.Fatalf(`DELETE "a": %v`, err)
+	}
+	_, stillDupAB2 := db.ExecContext(ctx, `INSERT INTO "a/b" (id, email) VALUES ('2', 'shared@example.com')`)
+	assertDriverSQLState(t, stillDupAB2, pgwire.SQLStateUniqueViolation, `still duplicate in "a/b" after DELETE on "a"`)
+
+	// Deleting from "a/b" frees 'shared@example.com' for "a/b" cleanly.
+	if _, err := db.ExecContext(ctx, `DELETE FROM "a/b" WHERE id = '1'`); err != nil {
+		t.Fatalf(`DELETE "a/b": %v`, err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "a/b" (id, email) VALUES ('2', 'shared@example.com')`); err != nil {
+		t.Fatalf(`re-INSERT "a/b" after DELETE: %v`, err)
+	}
+}

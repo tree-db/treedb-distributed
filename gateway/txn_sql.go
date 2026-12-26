@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -1016,16 +1017,20 @@ func (r *distributedSQLRows) Next(dest []driver.Value) error {
 
 // --- Lightweight SQL Helpers & Key Encoding ---
 
+func encodeSQLKeyIdent(ident string) string {
+	return url.PathEscape(strings.ToLower(strings.TrimSpace(ident)))
+}
+
 func sqlSchemaKey(table string) []byte {
-	return []byte("sys/sql/schema/" + strings.ToLower(strings.TrimSpace(table)))
+	return []byte("sys/sql/schema/" + encodeSQLKeyIdent(table))
 }
 
 func sqlUniqueIndexKey(table, indexName string, cols []string, row map[string]*string) ([]byte, bool) {
 	var b strings.Builder
 	b.WriteString("sql_uidx/")
-	b.WriteString(strings.ToLower(strings.TrimSpace(table)))
+	b.WriteString(encodeSQLKeyIdent(table))
 	b.WriteByte('/')
-	b.WriteString(strings.ToLower(strings.TrimSpace(indexName)))
+	b.WriteString(encodeSQLKeyIdent(indexName))
 	b.WriteByte('/')
 	for _, col := range cols {
 		ptr, ok := row[strings.ToLower(col)]
@@ -1042,11 +1047,11 @@ func sqlUniqueIndexKey(table, indexName string, cols []string, row map[string]*s
 }
 
 func sqlTablePrefix(table string) []byte {
-	return []byte("sql/" + strings.ToLower(strings.TrimSpace(table)) + "/")
+	return []byte("sql/" + encodeSQLKeyIdent(table) + "/")
 }
 
 func sqlRowKey(table, pk string) []byte {
-	return []byte("sql/" + strings.ToLower(strings.TrimSpace(table)) + "/" + pk)
+	return []byte("sql/" + encodeSQLKeyIdent(table) + "/" + pk)
 }
 
 func sqlPrefixUpper(prefix []byte) []byte {
