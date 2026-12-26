@@ -499,6 +499,10 @@ func (n *Node) handleV1Health(w http.ResponseWriter, r *http.Request) {
 	}
 	n.partsMu.RUnlock()
 
+	if n.cfg.MultiRange && n.rangeMgr != nil && partsCount == 0 {
+		partsCount = n.rangeMgr.RangeCount()
+	}
+
 	if len(leaders) == 0 {
 		leaders = nil
 	}
@@ -518,8 +522,8 @@ func (n *Node) handleV1Health(w http.ResponseWriter, r *http.Request) {
 		Nodes:      nodesCount,
 		Partitions: partsCount,
 		Capabilities: JepsenCapabilities{
-			CAS:         true,
-			AppendTxn:   true,
+			CAS:         !n.cfg.MultiRange,
+			AppendTxn:   !n.cfg.MultiRange,
 			LeaderAware: true,
 		},
 		Leaders:     leaders,
@@ -706,6 +710,10 @@ func (n *Node) handleJepsenDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *Node) handleJepsenCAS(w http.ResponseWriter, r *http.Request) {
+	if n.cfg.MultiRange {
+		writeJepsenError(w, http.StatusNotImplemented, errCodeNotImplemented, "CAS is not supported in multi-range mode (-multi-range)", false)
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeJepsenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required", false)
@@ -773,6 +781,10 @@ func (n *Node) handleJepsenCAS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *Node) handleJepsenTxnAppend(w http.ResponseWriter, r *http.Request) {
+	if n.cfg.MultiRange {
+		writeJepsenError(w, http.StatusNotImplemented, errCodeNotImplemented, "txn append is not supported in multi-range mode (-multi-range)", false)
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeJepsenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required", false)

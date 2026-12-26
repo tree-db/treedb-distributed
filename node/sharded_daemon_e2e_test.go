@@ -3323,6 +3323,42 @@ func TestShardedDaemon_GatewayPayloadFencedAfterSplit(t *testing.T) {
 	if qAfter.err != nil || len(qAfter.rows) != 1 {
 		t.Fatalf("expected 1 row for z-child-1 after range-2 forward, got rows=%v err=%v", qAfter.rows, qAfter.err)
 	}
+
+	// 6. Verify /v1/health advertises CAS=false & AppendTxn=false and both
+	//    unsupported Jepsen endpoints return 501 in multi-range mode.
+	healthResp, err := httpClient.Get(n.HTTPURL() + "/v1/health")
+	if err != nil {
+		t.Fatalf("GET /v1/health: %v", err)
+	}
+	var health JepsenHealthResponse
+	if decErr := json.NewDecoder(healthResp.Body).Decode(&health); decErr != nil {
+		_ = healthResp.Body.Close()
+		t.Fatalf("decode /v1/health: %v", decErr)
+	}
+	_ = healthResp.Body.Close()
+	if health.Capabilities.CAS || health.Capabilities.AppendTxn {
+		t.Fatalf("expected CAS=false and AppendTxn=false in multi-range /v1/health, got %+v", health.Capabilities)
+	}
+	if health.Partitions != 2 {
+		t.Fatalf("expected Partitions=2 in multi-range /v1/health, got %d", health.Partitions)
+	}
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/v1/kv/cas", `{"key":"a","from":"x","to":"y"}`},
+		{"/v1/txn/append", `{"ops":[{"op":"r","key":"a"}]}`},
+	} {
+		resp, err := httpClient.Post(n.HTTPURL()+tc.path, "application/json", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatalf("POST %s: %v", tc.path, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotImplemented {
+			t.Fatalf("POST %s in multi-range mode: status=%d, want 501", tc.path, resp.StatusCode)
+		}
+	}
 }
 
 // --- Minimal pgwire & mongo wire helpers for sharded daemon E2E tests ---
