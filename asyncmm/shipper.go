@@ -163,59 +163,6 @@ func appendCRDTMap[T any](dst, scratch []byte, m map[string]T, nonEmpty func(T) 
 	return dst, scratch
 }
 
-func appendMergedCRDTMap[T any](dst, scratch []byte, a, b map[string]T, mergeFn func(T, T) T, nonEmpty func(T) bool, appendEnc func([]byte, T) []byte) ([]byte, []byte) {
-	total := len(a) + len(b)
-	if total == 0 {
-		return binary.AppendUvarint(dst, 0), scratch
-	}
-	var stackNames [8]string
-	var names []string
-	if total <= len(stackNames) {
-		names = stackNames[:0]
-	} else {
-		names = make([]string, 0, total)
-	}
-	for k := range a {
-		names = append(names, k)
-	}
-	for k := range b {
-		if _, exists := a[k]; !exists {
-			names = append(names, k)
-		}
-	}
-	if len(names) > 1 {
-		sort.Strings(names)
-	}
-	// Reserve count position only if needed; check non-empty in-place and stream-encode.
-	// Since nonEmpty(merge(va,vb)) is true whenever nonEmpty(va) || nonEmpty(vb) for
-	// PNCounter and ORSet, filter empty entries upfront without cloning.
-	live := names[:0]
-	for _, name := range names {
-		va, oka := a[name]
-		vb, okb := b[name]
-		if (oka && nonEmpty(va)) || (okb && nonEmpty(vb)) {
-			live = append(live, name)
-		}
-	}
-	dst = binary.AppendUvarint(dst, uint64(len(live)))
-	for _, name := range live {
-		va, oka := a[name]
-		vb, okb := b[name]
-		var merged T
-		switch {
-		case oka && okb:
-			merged = mergeFn(va, vb)
-		case oka:
-			merged = va
-		default:
-			merged = vb
-		}
-		scratch = appendEnc(scratch[:0], merged)
-		dst = appendLenBytes(appendLenBytes(dst, []byte(name)), scratch)
-	}
-	return dst, scratch
-}
-
 func decodeCRDTMap[T any](rem []byte, decFn func([]byte) (T, error), nonEmpty func(T) bool) (map[string]T, []byte, error) {
 	count, rem, err := readCount(rem)
 	if err != nil || count == 0 {
@@ -320,43 +267,184 @@ func policyAllowsMagic(policy ConflictPolicy, magic byte) bool {
 	}
 }
 
-func mergeCodec[T any](localRaw, remoteRaw []byte, dec func([]byte) (T, error), enc func(T) []byte, merge func(T, T) T) ([]byte, error) {
+var errWireMapFallback = errors.New("asyncmm: non-canonical wire map fallback")
+
+func patchUvarintCount(dst []byte, countPos int, liveCount int) []byte {
+	if liveCount < 0x80 {
+		dst[countPos] = byte(liveCount)
+		return dst
+	}
+	var ubuf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(ubuf[:], uint64(liveCount))
+	extra := n - 1
+	oldLen := len(dst)
+	dst = append(dst, ubuf[:extra]...)
+	copy(dst[countPos+n:], dst[countPos+1:oldLen])
+	copy(dst[countPos:countPos+n], ubuf[:n])
+	return dst
+}
+
+func appendCanonicalWireMap[T any](dst, scratch, rem []byte, decFn func([]byte) (T, error), nonEmpty func(T) bool, appendEnc func([]byte, T) []byte) ([]byte, []byte, []byte, error) {
+	count, cur, err := readCount(rem)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	countPos := len(dst)
+	dst = append(dst, 0)
+	liveCount := 0
+	var prevName []byte
+	hasPrev := false
+	for i := 0; i < count; i++ {
+		var nameB, enc []byte
+		if nameB, cur, err = readLenBytes(cur); err != nil {
+			return nil, nil, nil, err
+		}
+		if hasPrev && bytes.Compare(prevName, nameB) >= 0 {
+			return nil, nil, nil, errWireMapFallback
+		}
+		prevName, hasPrev = nameB, true
+		if enc, cur, err = readLenBytes(cur); err != nil {
+			return nil, nil, nil, err
+		}
+		v, derr := decFn(enc)
+		if derr != nil {
+			return nil, nil, nil, fmt.Errorf("%w: %v", ErrInvalidPayload, derr)
+		}
+		if nonEmpty(v) {
+			scratch = appendEnc(scratch[:0], v)
+			dst = appendLenBytes(appendLenBytes(dst, nameB), scratch)
+			liveCount++
+		}
+	}
+	return patchUvarintCount(dst, countPos, liveCount), scratch, cur, nil
+}
+
+func appendMergedWireMap[T any](dst, scratch, lRem, rRem []byte, decFn func([]byte) (T, error), mergeFn func(T, T) T, nonEmpty func(T) bool, appendEnc func([]byte, T) []byte) ([]byte, []byte, []byte, []byte, error) {
+	lCount, lCur, err := readCount(lRem)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	rCount, rCur, err := readCount(rRem)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	countPos := len(dst)
+	dst = append(dst, 0)
+	liveCount := 0
+
+	var lIdx, rIdx int
+	var lHave, rHave, hasPrevL, hasPrevR bool
+	var lName, lVal, rName, rVal, prevL, prevR []byte
+
+	for lHave || lIdx < lCount || rHave || rIdx < rCount {
+		if !lHave && lIdx < lCount {
+			if lName, lCur, err = readLenBytes(lCur); err != nil {
+				return nil, nil, nil, nil, err
+			}
+			if hasPrevL && bytes.Compare(prevL, lName) >= 0 {
+				return nil, nil, nil, nil, errWireMapFallback
+			}
+			prevL, hasPrevL = lName, true
+			if lVal, lCur, err = readLenBytes(lCur); err != nil {
+				return nil, nil, nil, nil, err
+			}
+			lIdx++
+			lHave = true
+		}
+		if !rHave && rIdx < rCount {
+			if rName, rCur, err = readLenBytes(rCur); err != nil {
+				return nil, nil, nil, nil, err
+			}
+			if hasPrevR && bytes.Compare(prevR, rName) >= 0 {
+				return nil, nil, nil, nil, errWireMapFallback
+			}
+			prevR, hasPrevR = rName, true
+			if rVal, rCur, err = readLenBytes(rCur); err != nil {
+				return nil, nil, nil, nil, err
+			}
+			rIdx++
+			rHave = true
+		}
+		cmp := 0
+		if !lHave {
+			cmp = 1
+		} else if !rHave {
+			cmp = -1
+		} else {
+			cmp = bytes.Compare(lName, rName)
+		}
+		var keyName []byte
+		var merged T
+		switch {
+		case cmp < 0:
+			va, derr := decFn(lVal)
+			if derr != nil {
+				return nil, nil, nil, nil, fmt.Errorf("%w: %v", ErrInvalidPayload, derr)
+			}
+			keyName, merged, lHave = lName, va, false
+		case cmp > 0:
+			vb, derr := decFn(rVal)
+			if derr != nil {
+				return nil, nil, nil, nil, fmt.Errorf("%w: %v", ErrInvalidPayload, derr)
+			}
+			keyName, merged, rHave = rName, vb, false
+		default:
+			va, derr := decFn(lVal)
+			if derr != nil {
+				return nil, nil, nil, nil, fmt.Errorf("%w: %v", ErrInvalidPayload, derr)
+			}
+			vb, derr := decFn(rVal)
+			if derr != nil {
+				return nil, nil, nil, nil, fmt.Errorf("%w: %v", ErrInvalidPayload, derr)
+			}
+			keyName, merged, lHave, rHave = lName, mergeFn(va, vb), false, false
+		}
+		if nonEmpty(merged) {
+			scratch = appendEnc(scratch[:0], merged)
+			dst = appendLenBytes(appendLenBytes(dst, keyName), scratch)
+			liveCount++
+		}
+	}
+	return patchUvarintCount(dst, countPos, liveCount), scratch, lCur, rCur, nil
+}
+
+func mergeCodec[T any](localRaw, remoteRaw []byte, dec func([]byte) (T, error), appendEnc func([]byte, T) []byte, merge func(T, T) T) ([]byte, error) {
 	rb, err := dec(remoteRaw)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidPayload, err)
 	}
 	if len(localRaw) == 0 {
-		return enc(rb), nil
+		return appendEnc(make([]byte, 0, len(remoteRaw)), rb), nil
 	}
 	la, err := dec(localRaw)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidPayload, err)
 	}
-	return enc(merge(la, rb)), nil
+	return appendEnc(make([]byte, 0, max(len(localRaw), len(remoteRaw))+32), merge(la, rb)), nil
 }
 
 func mergeByMagic(magic byte, localRaw, remoteRaw []byte, sc *crdt.MergeScratch) ([]byte, error) {
 	switch magic {
 	case codecMagicWholeRow:
-		return mergeCodec(localRaw, remoteRaw, crdt.DecodeWholeRow, crdt.EncodeWholeRow, crdt.MergeWholeRow)
+		return mergeCodec(localRaw, remoteRaw, crdt.DecodeWholeRow, crdt.AppendEncodeWholeRow, crdt.MergeWholeRow)
 	case codecMagicFieldLWW:
-		fn := crdt.MergeFieldLWW
+		dec, fn := crdt.DecodeFieldLWW, crdt.MergeFieldLWW
 		if sc != nil {
-			fn = sc.MergeFieldLWW
+			dec, fn = sc.DecodeFieldLWW, sc.MergeFieldLWW
 		}
-		return mergeCodec(localRaw, remoteRaw, crdt.DecodeFieldLWW, crdt.EncodeFieldLWW, fn)
+		return mergeCodec(localRaw, remoteRaw, dec, crdt.AppendEncodeFieldLWW, fn)
 	case codecMagicPNCounter:
-		fn := crdt.MergePNCounter
+		dec, fn := crdt.DecodePNCounter, crdt.MergePNCounter
 		if sc != nil {
-			fn = sc.MergePNCounter
+			dec, fn = sc.DecodePNCounter, sc.MergePNCounter
 		}
-		return mergeCodec(localRaw, remoteRaw, crdt.DecodePNCounter, crdt.EncodePNCounter, fn)
+		return mergeCodec(localRaw, remoteRaw, dec, crdt.AppendEncodePNCounter, fn)
 	case codecMagicORSet:
-		fn := crdt.MergeORSet
+		dec, fn := crdt.DecodeORSet, crdt.MergeORSet
 		if sc != nil {
-			fn = sc.MergeORSet
+			dec, fn = sc.DecodeORSet, sc.MergeORSet
 		}
-		return mergeCodec(localRaw, remoteRaw, crdt.DecodeORSet, crdt.EncodeORSet, fn)
+		return mergeCodec(localRaw, remoteRaw, dec, crdt.AppendEncodeORSet, fn)
 	case codecMagicComposite:
 		return mergeCompositeEncoded(localRaw, remoteRaw, sc)
 	default:
@@ -364,10 +452,7 @@ func mergeByMagic(magic byte, localRaw, remoteRaw []byte, sc *crdt.MergeScratch)
 	}
 }
 
-// mergeCompositeEncoded merges and encodes two CompositeCRDT payloads directly
-// using sc's double-buffered scratch banks without allocating intermediate
-// counter/set maps or redundant clones.
-func mergeCompositeEncoded(localRaw, remoteRaw []byte, sc *crdt.MergeScratch) ([]byte, error) {
+func mergeCompositeEncodedFallback(localRaw, remoteRaw []byte) ([]byte, error) {
 	rb, err := DecodeCompositeCRDT(remoteRaw)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidPayload, err)
@@ -379,20 +464,93 @@ func mergeCompositeEncoded(localRaw, remoteRaw []byte, sc *crdt.MergeScratch) ([
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidPayload, err)
 	}
-	mergeField := crdt.MergeFieldLWW
-	mergeCounter := crdt.MergePNCounter
-	mergeSet := crdt.MergeORSet
-	if sc != nil {
-		mergeField = sc.MergeFieldLWW
-		mergeCounter = sc.MergePNCounter
-		mergeSet = sc.MergeORSet
+	return EncodeCompositeCRDT(MergeCompositeCRDT(la, rb)), nil
+}
+
+// mergeCompositeEncoded merges and encodes two CompositeCRDT payloads directly
+// over their wire-sorted counter and set sections using sc's double-buffered
+// decode and merge scratch banks with zero intermediate Go map allocations.
+// Out-of-order or duplicate wire map keys fall back cleanly to map-based merge.
+func mergeCompositeEncoded(localRaw, remoteRaw []byte, sc *crdt.MergeScratch) ([]byte, error) {
+	if len(remoteRaw) < 2 || remoteRaw[0] != codecMagicComposite || remoteRaw[1] != codecVersion1 {
+		return nil, fmt.Errorf("%w: bad composite header", ErrInvalidPayload)
 	}
-	fields := mergeField(la.Fields, rb.Fields)
-	scratch := crdt.AppendEncodeFieldLWW(make([]byte, 0, 64+len(fields.Fields)*48), fields)
-	estCap := len(scratch) + 24 + (len(la.Counters)+len(rb.Counters))*48 + (len(la.Sets)+len(rb.Sets))*64
-	dst := appendLenBytes(append(make([]byte, 0, estCap), codecMagicComposite, codecVersion1), scratch)
-	dst, scratch = appendMergedCRDTMap(dst, scratch, la.Counters, rb.Counters, mergeCounter, isNonEmptyCounter, crdt.AppendEncodePNCounter)
-	dst, _ = appendMergedCRDTMap(dst, scratch, la.Sets, rb.Sets, mergeSet, isNonEmptyORSet, crdt.AppendEncodeORSet)
+	decField, mergeField := crdt.DecodeFieldLWW, crdt.MergeFieldLWW
+	decCounter, mergeCounter := crdt.DecodePNCounter, crdt.MergePNCounter
+	decSet, mergeSet := crdt.DecodeORSet, crdt.MergeORSet
+	if sc != nil {
+		decField, mergeField = sc.DecodeFieldLWW, sc.MergeFieldLWW
+		decCounter, mergeCounter = sc.DecodePNCounter, sc.MergePNCounter
+		decSet, mergeSet = sc.DecodeORSet, sc.MergeORSet
+	}
+
+	var stackScratch [512]byte
+	scratch := stackScratch[:0]
+
+	rFieldsRaw, rRem, err := readLenBytes(remoteRaw[2:])
+	if err != nil {
+		return nil, err
+	}
+	rf, err := decField(rFieldsRaw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: composite fields: %v", ErrInvalidPayload, err)
+	}
+
+	if len(localRaw) == 0 {
+		scratch = crdt.AppendEncodeFieldLWW(scratch[:0], rf)
+		dst := appendLenBytes(append(make([]byte, 0, len(remoteRaw)+16), codecMagicComposite, codecVersion1), scratch)
+		dst, scratch, rRem, err = appendCanonicalWireMap(dst, scratch, rRem, decCounter, isNonEmptyCounter, crdt.AppendEncodePNCounter)
+		if errors.Is(err, errWireMapFallback) {
+			return mergeCompositeEncodedFallback(nil, remoteRaw)
+		}
+		if err != nil {
+			return nil, err
+		}
+		dst, _, rRem, err = appendCanonicalWireMap(dst, scratch, rRem, decSet, isNonEmptyORSet, crdt.AppendEncodeORSet)
+		if errors.Is(err, errWireMapFallback) {
+			return mergeCompositeEncodedFallback(nil, remoteRaw)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(rRem) != 0 {
+			return nil, fmt.Errorf("%w: trailing composite bytes", ErrInvalidPayload)
+		}
+		return dst, nil
+	}
+
+	if len(localRaw) < 2 || localRaw[0] != codecMagicComposite || localRaw[1] != codecVersion1 {
+		return nil, fmt.Errorf("%w: bad composite header", ErrInvalidPayload)
+	}
+	lFieldsRaw, lRem, err := readLenBytes(localRaw[2:])
+	if err != nil {
+		return nil, err
+	}
+	lf, err := decField(lFieldsRaw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: composite fields: %v", ErrInvalidPayload, err)
+	}
+
+	fields := mergeField(lf, rf)
+	scratch = crdt.AppendEncodeFieldLWW(scratch[:0], fields)
+	dst := appendLenBytes(append(make([]byte, 0, len(localRaw)+len(remoteRaw)+16), codecMagicComposite, codecVersion1), scratch)
+	dst, scratch, lRem, rRem, err = appendMergedWireMap(dst, scratch, lRem, rRem, decCounter, mergeCounter, isNonEmptyCounter, crdt.AppendEncodePNCounter)
+	if errors.Is(err, errWireMapFallback) {
+		return mergeCompositeEncodedFallback(localRaw, remoteRaw)
+	}
+	if err != nil {
+		return nil, err
+	}
+	dst, _, lRem, rRem, err = appendMergedWireMap(dst, scratch, lRem, rRem, decSet, mergeSet, isNonEmptyORSet, crdt.AppendEncodeORSet)
+	if errors.Is(err, errWireMapFallback) {
+		return mergeCompositeEncodedFallback(localRaw, remoteRaw)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(lRem) != 0 || len(rRem) != 0 {
+		return nil, fmt.Errorf("%w: trailing composite bytes", ErrInvalidPayload)
+	}
 	return dst, nil
 }
 
@@ -517,6 +675,7 @@ type PeerReplicationShipper struct {
 	shipInterval                     time.Duration
 
 	localWriteMu                                 dst.Mutex
+	localScratch                                 crdt.MergeScratch
 	mu                                           dst.Mutex
 	closed                                       bool
 	kv                                           map[string][]byte
@@ -762,25 +921,33 @@ func (s *PeerReplicationShipper) ApplyLocalWrite(ctx context.Context, key, encod
 	if len(key) == 0 {
 		return Mutation{}, fmt.Errorf("%w: empty key", ErrInvalidMutation)
 	}
-	canon, _, _, err := MergeEncoded(s.policy, nil, encodedCRDT, nil)
-	if err != nil {
-		return Mutation{}, err
-	}
 	s.localWriteMu.Lock()
 	defer s.localWriteMu.Unlock()
 
+	canon, _, _, err := MergeEncoded(s.policy, nil, encodedCRDT, &s.localScratch)
+	if err != nil {
+		return Mutation{}, err
+	}
+
+	kStr := string(key)
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return Mutation{}, ErrClosed
 	}
-	existing := cloneBytes(s.kv[string(key)])
+	existing, existingExisted := s.kv[kStr]
 	nextSeq := s.localHeadSeq + 1
 	s.mu.Unlock()
 
-	mergedPreview, _, _, err := MergeEncoded(s.policy, existing, canon, nil)
-	if err != nil {
-		return Mutation{}, err
+	var mergedPreview []byte
+	var changedPreview bool
+	if !existingExisted {
+		mergedPreview, changedPreview = canon, true
+	} else {
+		mergedPreview, changedPreview, _, err = MergeEncoded(s.policy, existing, canon, &s.localScratch)
+		if err != nil {
+			return Mutation{}, err
+		}
 	}
 	ts := s.clock.Now()
 	if s.commitHook != nil {
@@ -802,7 +969,18 @@ func (s *PeerReplicationShipper) ApplyLocalWrite(ctx context.Context, key, encod
 		}
 	}
 	s.mu.Lock()
-	if _, _, _, err := s.applyKVLocked(key, canon); err != nil {
+	if s.closed {
+		s.mu.Unlock()
+		return Mutation{}, ErrClosed
+	}
+	cur, curExisted := s.kv[kStr]
+	sameAsExisting := curExisted == existingExisted && len(cur) == len(existing) && (len(cur) == 0 || &cur[0] == &existing[0])
+	if sameAsExisting {
+		if changedPreview || !curExisted {
+			s.kv[kStr] = mergedPreview
+			s.merkle.Update(key, cur, curExisted, mergedPreview, true)
+		}
+	} else if _, _, _, err := s.applyKVLocked(key, canon); err != nil {
 		s.mu.Unlock()
 		return Mutation{}, err
 	}

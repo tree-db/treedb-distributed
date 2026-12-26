@@ -147,13 +147,18 @@ func CompactWholeRow(row WholeRowLWW, safeGlobalHLC hlc.Timestamp) (WholeRowLWW,
 	return row.Clone(), false
 }
 
-// EncodeWholeRow returns the canonical deterministic binary encoding of row.
-func EncodeWholeRow(row WholeRowLWW) []byte {
-	dst := appendOriginStamp(append(make([]byte, 0, 32+len(row.Stamp.RegionID)+len(row.Payload)), codecMagicWholeRow, codecVersion1), row.Stamp)
+// AppendEncodeWholeRow appends the canonical deterministic binary encoding of row to dst.
+func AppendEncodeWholeRow(dst []byte, row WholeRowLWW) []byte {
+	dst = appendOriginStamp(append(dst, codecMagicWholeRow, codecVersion1), row.Stamp)
 	if row.Deleted {
 		return append(dst, 1)
 	}
 	return appendBytes(append(dst, 0), row.Payload)
+}
+
+// EncodeWholeRow returns the canonical deterministic binary encoding of row.
+func EncodeWholeRow(row WholeRowLWW) []byte {
+	return AppendEncodeWholeRow(make([]byte, 0, 32+len(row.Stamp.RegionID)+len(row.Payload)), row)
 }
 
 // DecodeWholeRow decodes a WholeRowLWW encoded by EncodeWholeRow.
@@ -184,21 +189,58 @@ type orSetScratchBank struct {
 	elemBuf []byte
 }
 
+const (
+	mergeScratchMaxInternStrings = 256
+	mergeScratchMaxInternBytes   = 128
+	mergeScratchMaxRetainBytes   = 256 << 10 // 256 KiB per scratch byte slab
+	mergeScratchMaxRetainElems   = 4096      // 4096 elements per scratch slice bank
+)
+
 // MergeScratch holds double-buffered, caller-owned ping-pong scratch banks
-// enabling lock-free, zero-allocation hot-path merges across FieldLWWEnvelope,
-// PNCounter, and ORSet, including accumulator folds such as acc = s.Merge*(acc, delta).
+// enabling lock-free, zero-allocation hot-path merges and decodes across
+// FieldLWWEnvelope, PNCounter, and ORSet, including accumulator folds such as
+// acc = s.Merge*(acc, delta).
 //
-// Returned values borrow memory from one of two internal scratch banks and remain
-// valid for the next merge on the same MergeScratch instance (the second subsequent
-// merge of the same CRDT type reuses that bank). Call Clone() or Encode*() before
-// retaining a merged result beyond that two-bank window.
+// Returned values borrow memory from internal scratch banks and remain valid
+// for the next call of the same kind on the same MergeScratch instance (the
+// second subsequent merge or decode of the same CRDT type reuses that bank).
+// Decode banks are isolated from merge banks so decoding two inputs followed
+// by a merge never aliases. Call Clone() or Encode*() before retaining a
+// result beyond that two-bank window.
 type MergeScratch struct {
-	fieldBank [2]fieldScratchBank
-	fieldIdx  uint8
-	slotBank  [2][]PNCounterSlot
-	slotIdx   uint8
-	orBank    [2]orSetScratchBank
-	orIdx     uint8
+	fieldBank       [2]fieldScratchBank
+	fieldIdx        uint8
+	decodeFieldBank [2]fieldScratchBank
+	decodeFieldIdx  uint8
+	slotBank        [2][]PNCounterSlot
+	slotIdx         uint8
+	decodeSlotBank  [2][]PNCounterSlot
+	decodeSlotIdx   uint8
+	orBank          [2]orSetScratchBank
+	orIdx           uint8
+	decodeORBank    [2]orSetScratchBank
+	decodeORIdx     uint8
+	strIntern       map[string]string
+}
+
+func (s *MergeScratch) internString(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if s == nil || len(raw) > mergeScratchMaxInternBytes {
+		return string(raw)
+	}
+	if s.strIntern == nil {
+		s.strIntern = make(map[string]string, 16)
+	}
+	if v, ok := s.strIntern[string(raw)]; ok {
+		return v
+	}
+	str := string(raw)
+	if len(s.strIntern) < mergeScratchMaxInternStrings {
+		s.strIntern[str] = str
+	}
+	return str
 }
 
 func sliceCapBounds[T any](bank []T) (start, end uintptr, ok bool) {
@@ -308,7 +350,14 @@ func (r *binReader) uvarint() uint64 {
 }
 
 func (r *binReader) count() int {
-	if v := r.uvarint(); r.err == nil && v <= uint64(len(r.src)) {
+	return r.countMinBytes(1)
+}
+
+func (r *binReader) countMinBytes(minEntryBytes int) int {
+	if minEntryBytes <= 0 {
+		minEntryBytes = 1
+	}
+	if v := r.uvarint(); r.err == nil && v <= uint64(len(r.src)/minEntryBytes) {
 		return int(v)
 	}
 	r.fail("count exceeds payload")
@@ -322,8 +371,9 @@ func (r *binReader) uint64() uint64 {
 	return 0
 }
 
-func (r *binReader) bytesSlice() []byte { return r.take(r.count()) }
-func (r *binReader) str() string        { return string(r.bytesSlice()) }
+func (r *binReader) bytesSlice() []byte             { return r.take(r.count()) }
+func (r *binReader) str() string                    { return string(r.bytesSlice()) }
+func (r *binReader) strWith(s *MergeScratch) string { return s.internString(r.bytesSlice()) }
 
 func (r *binReader) hlcTS() hlc.Timestamp {
 	rawTS := r.take(hlc.EncodedBytesLen)
@@ -344,6 +394,14 @@ func (r *binReader) stamp() OriginStamp {
 		return OriginStamp{}
 	}
 	return OriginStamp{Timestamp: ts, RegionID: r.str(), NodeID: r.uint64()}
+}
+
+func (r *binReader) stampWith(s *MergeScratch) OriginStamp {
+	ts := r.hlcTS()
+	if r.err != nil {
+		return OriginStamp{}
+	}
+	return OriginStamp{Timestamp: ts, RegionID: r.strWith(s), NodeID: r.uint64()}
 }
 
 func (r *binReader) done() error {
