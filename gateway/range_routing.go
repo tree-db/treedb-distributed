@@ -561,6 +561,9 @@ func (rr *RangeRouter) extractSQLRoutingKey(query string, args []driver.NamedVal
 			return k
 		}
 	}
+	if tbl, _, ok := ExtractUniqueIndexFromCreateIndexSQL(query); ok && tbl != "" {
+		return []byte(tbl)
+	}
 	if m := sqlFirstLitRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
 		return []byte(m[1])
 	}
@@ -774,21 +777,50 @@ func (c *rangeSQLConn) execCloneDatabaseDDL(ctx context.Context, query string, a
 	return err
 }
 
-func (c *rangeSQLConn) resolveDurableSchema(ctx context.Context, target string) (*TableSchemaConstraints, bool, error) {
-	if c.collections == nil {
-		return nil, false, nil
-	}
+func (c *rangeSQLConn) resolveDurableSchema(ctx context.Context, target, query string) (*TableSchemaConstraints, bool, error) {
 	if c.rr != nil {
+		var routingKey []byte
+		if c.rr.sqlKeyExtractor != nil {
+			routingKey = c.rr.extractSQLRoutingKey(query, nil)
+		}
+		if len(routingKey) == 0 {
+			routingKey = []byte(target)
+		}
+		if len(routingKey) == 0 {
+			routingKey = c.rr.extractSQLRoutingKey(query, nil)
+		}
 		var (
 			schema *TableSchemaConstraints
 			found  bool
 		)
-		err := c.rr.WithSQLReadBarrier(ctx, []byte(target), func() error {
-			var lerr error
-			schema, found, lerr = resolveCollectionManagerSchema(c.collections, target)
-			return lerr
+		_, err := c.rr.ReadKey(ctx, routingKey, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(db *treedb.DB) error {
+			if db != nil {
+				if backend, berr := db.NativeSemanticBackend(); berr == nil && backend != nil {
+					if c.collections != nil && c.collections.BackendIdentity() == backend {
+						var lerr error
+						schema, found, lerr = resolveCollectionManagerSchema(c.collections, target)
+						return lerr
+					}
+					rangeMgr := collections.NewCollectionManager(backend)
+					defer func() { _ = rangeMgr.Close() }()
+					var lerr error
+					schema, found, lerr = resolveCollectionManagerSchema(rangeMgr, target)
+					if lerr != nil || found {
+						return lerr
+					}
+				}
+			}
+			if c.collections != nil {
+				var lerr error
+				schema, found, lerr = resolveCollectionManagerSchema(c.collections, target)
+				return lerr
+			}
+			return nil
 		})
 		return schema, found, err
+	}
+	if c.collections == nil {
+		return nil, false, nil
 	}
 	return resolveCollectionManagerSchema(c.collections, target)
 }
@@ -827,6 +859,10 @@ func (c *rangeSQLConn) ExecContext(ctx context.Context, query string, args []dri
 	}
 	if c.inReadOnlyTx {
 		return nil, tdbsql.ErrReadOnlyTransaction
+	}
+	if tbl, ok := extractConstraintDDLTarget(query); ok {
+		unlock := c.schemaTracker.lockTable(tbl)
+		defer unlock()
 	}
 	applyRes, err := c.rr.SubmitSQL(ctx, nil, query, args, false, "")
 	if err != nil {
@@ -894,6 +930,10 @@ func (c *rangeSQLConn) QueryContext(ctx context.Context, query string, args []dr
 	}
 	if c.inReadOnlyTx {
 		return nil, tdbsql.ErrReadOnlyTransaction
+	}
+	if tbl, ok := extractConstraintDDLTarget(query); ok {
+		unlock := c.schemaTracker.lockTable(tbl)
+		defer unlock()
 	}
 	applyRes, err := c.rr.SubmitSQL(ctx, nil, query, args, true, "")
 	if err != nil {

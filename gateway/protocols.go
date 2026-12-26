@@ -735,7 +735,7 @@ func (c *replicatedSQLConn) execCloneDatabaseDDL(ctx context.Context, query stri
 	return err
 }
 
-func (c *replicatedSQLConn) resolveDurableSchema(ctx context.Context, target string) (*TableSchemaConstraints, bool, error) {
+func (c *replicatedSQLConn) resolveDurableSchema(ctx context.Context, target, _ string) (*TableSchemaConstraints, bool, error) {
 	if c.connector == nil || c.connector.collections == nil {
 		return nil, false, nil
 	}
@@ -791,6 +791,10 @@ func (c *replicatedSQLConn) ExecContext(ctx context.Context, query string, args 
 		return nil, tdbsql.ErrReadOnlyTransaction
 	}
 
+	if tbl, ok := extractConstraintDDLTarget(query); ok {
+		unlock := c.connector.schemaTracker.lockTable(tbl)
+		defer unlock()
+	}
 	encArgs, err := encodeSQLArgs(args)
 	if err != nil {
 		return nil, err
@@ -827,6 +831,10 @@ func (c *replicatedSQLConn) QueryContext(ctx context.Context, query string, args
 	if IsMutatingSQL(query) {
 		if c.inReadOnlyTx {
 			return nil, tdbsql.ErrReadOnlyTransaction
+		}
+		if tbl, ok := extractConstraintDDLTarget(query); ok {
+			unlock := c.connector.schemaTracker.lockTable(tbl)
+			defer unlock()
 		}
 		encArgs, err := encodeSQLArgs(args)
 		if err != nil {

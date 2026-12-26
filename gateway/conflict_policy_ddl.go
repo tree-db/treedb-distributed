@@ -370,18 +370,136 @@ func parseCreateUniqueIndexSQL(query string) (parsedCreateUniqueIndex, error) {
 	return out, nil
 }
 
+// canonicalPolicyTarget normalizes a table name so `orders` and `public.orders`
+// map to the same canonical target (`orders`) while keeping non-public schemas
+// (e.g. `shop.orders`) and quoted whitespace distinct.
+func canonicalPolicyTarget(name string) string {
+	norm := strings.ToLower(name)
+	if short, ok := strings.CutPrefix(norm, "public."); ok && short != "" {
+		return short
+	}
+	return norm
+}
+
 // schemaConstraintTracker maintains per-connector table relational invariants
-// discovered from successful CREATE TABLE and CREATE UNIQUE INDEX statements so
-// ApplyAsyncConflictPolicyDDL always receives a non-nil *TableSchemaConstraints.
+// discovered from successful CREATE TABLE and CREATE UNIQUE INDEX statements,
+// plus per-table serialization fences that prevent concurrent constraint DDL
+// from landing between durable schema validation and async policy publication.
 type schemaConstraintTracker struct {
-	mu     sync.RWMutex
-	tables map[string]*TableSchemaConstraints
+	mu         sync.RWMutex
+	tables     map[string]*TableSchemaConstraints
+	tableLocks map[string]*sync.Mutex
 }
 
 func newSchemaConstraintTracker() *schemaConstraintTracker {
 	return &schemaConstraintTracker{
-		tables: make(map[string]*TableSchemaConstraints),
+		tables:     make(map[string]*TableSchemaConstraints),
+		tableLocks: make(map[string]*sync.Mutex),
 	}
+}
+
+func (t *schemaConstraintTracker) getTableMutex(tableName string) *sync.Mutex {
+	key := canonicalPolicyTarget(tableName)
+	t.mu.Lock()
+	if t.tableLocks == nil {
+		t.tableLocks = make(map[string]*sync.Mutex)
+	}
+	m := t.tableLocks[key]
+	if m == nil {
+		m = &sync.Mutex{}
+		t.tableLocks[key] = m
+	}
+	t.mu.Unlock()
+	return m
+}
+
+func (t *schemaConstraintTracker) lockTable(tableName string) func() {
+	if t == nil || tableName == "" {
+		return func() {}
+	}
+	m := t.getTableMutex(tableName)
+	m.Lock()
+	return m.Unlock
+}
+
+func (t *schemaConstraintTracker) lockTables(tableNames []string) func() {
+	if t == nil || len(tableNames) == 0 {
+		return func() {}
+	}
+	keys := make([]string, 0, len(tableNames))
+	for _, n := range tableNames {
+		if k := canonicalPolicyTarget(n); k != "" && !slices.Contains(keys, k) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return func() {}
+	}
+	slices.Sort(keys)
+	locks := make([]*sync.Mutex, len(keys))
+	for i, k := range keys {
+		locks[i] = t.getTableMutex(k)
+	}
+	for _, m := range locks {
+		m.Lock()
+	}
+	return func() {
+		for i := len(locks) - 1; i >= 0; i-- {
+			locks[i].Unlock()
+		}
+	}
+}
+
+func extractAlterTableTarget(query string) (string, bool) {
+	s := stripLeadingLocalityCommentsAndSpace(query)
+	if len(s) < 6 || !strings.EqualFold(s[:5], "ALTER") || isSQLIdentPart(s[5]) {
+		return "", false
+	}
+	tokens := scanLeadingDDLTokens(s, 4)
+	if len(tokens) < 3 || !strings.EqualFold(tokens[0], "ALTER") || !strings.EqualFold(tokens[1], "TABLE") {
+		return "", false
+	}
+	idx := 2
+	if strings.EqualFold(tokens[idx], "IF") {
+		more := scanLeadingDDLTokens(s, 6)
+		if len(more) >= 5 && strings.EqualFold(more[3], "EXISTS") {
+			tbl := strings.ToLower(unquoteDDLIdent(more[4]))
+			return tbl, tbl != ""
+		}
+		return "", false
+	}
+	if strings.EqualFold(tokens[idx], "ONLY") && len(tokens) >= 4 {
+		idx = 3
+	}
+	tbl := strings.ToLower(unquoteDDLIdent(tokens[idx]))
+	return tbl, tbl != ""
+}
+
+// extractConstraintDDLTarget returns the target table name for constraint-changing
+// DDL (CREATE UNIQUE INDEX, CREATE TABLE, ALTER TABLE) so connectors can serialize
+// it with non-FORCE async conflict policy publication on the same table.
+func extractConstraintDDLTarget(query string) (string, bool) {
+	s := stripLeadingLocalityCommentsAndSpace(query)
+	if len(s) < 6 {
+		return "", false
+	}
+	if strings.EqualFold(s[:6], "CREATE") && len(s) > 6 && !isSQLIdentPart(s[6]) {
+		if tbl, _, ok := ExtractUniqueIndexFromCreateIndexSQL(s); ok {
+			return tbl, true
+		}
+		c := ExtractTableConstraintsFromCreateSQL(s)
+		if c.TableName != "" {
+			return c.TableName, true
+		}
+		return "", false
+	}
+	if strings.EqualFold(s[:5], "ALTER") && !isSQLIdentPart(s[5]) {
+		if IsAsyncConflictPolicyDDL(s) || IsLocalityDDL(s) {
+			return "", false
+		}
+		return extractAlterTableTarget(s)
+	}
+	return "", false
 }
 
 func (t *schemaConstraintTracker) RecordDDL(query string) {
@@ -501,9 +619,9 @@ func appendUniqueStrings(dst []string, items ...string) []string {
 // constraints) directly from durable collections.CollectionMeta so guardrail
 // enforcement survives server restarts and cross-connector DDL.
 func extractTableConstraintsFromCollectionMeta(target string, meta collections.CollectionMeta) *TableSchemaConstraints {
-	name := strings.ToLower(unquoteDDLIdent(target))
+	name := canonicalPolicyTarget(meta.Name)
 	if name == "" {
-		name = strings.ToLower(unquoteDDLIdent(meta.Name))
+		name = canonicalPolicyTarget(target)
 	}
 	out := &TableSchemaConstraints{TableName: name}
 	for _, idx := range meta.Indexes {
@@ -547,7 +665,7 @@ func resolveCollectionManagerSchema(mgr *collections.CollectionManager, target s
 	if err != nil {
 		return nil, false, err
 	}
-	norm := strings.ToLower(unquoteDDLIdent(target))
+	norm := strings.ToLower(target)
 	alt := ""
 	if !strings.Contains(norm, ".") {
 		alt = "public." + norm
@@ -555,7 +673,7 @@ func resolveCollectionManagerSchema(mgr *collections.CollectionManager, target s
 		alt = short
 	}
 	for _, meta := range metas {
-		mNorm := strings.ToLower(unquoteDDLIdent(meta.Name))
+		mNorm := strings.ToLower(meta.Name)
 		if mNorm == norm || (alt != "" && mNorm == alt) {
 			return extractTableConstraintsFromCollectionMeta(norm, meta), true, nil
 		}
@@ -563,17 +681,20 @@ func resolveCollectionManagerSchema(mgr *collections.CollectionManager, target s
 	return nil, false, nil
 }
 
-type durableSchemaResolver func(ctx context.Context, target string) (*TableSchemaConstraints, bool, error)
+type durableSchemaResolver func(ctx context.Context, target, query string) (*TableSchemaConstraints, bool, error)
 
 // tryExecClusterPolicyDDL intercepts declarative SQL async conflict-policy DDL
 // and locality/survival DDL across all pgwire SQL connectors.
 // It always tests IsAsyncConflictPolicyDDL before IsLocalityDDL so ordinary
 // ALTER TABLE statements pass through untouched (handled=false).
 //
-// For async conflict-policy DDL, schema constraints are loaded from resolver
-// (authoritative durable schema) rather than trusting empty in-memory tracking
-// history after restarts or cross-connector DDL; unknown/missing tables fail
-// closed with ErrConflictPolicyGuardrail (SQLSTATE 22023) unless FORCE is set.
+// For async conflict-policy DDL, validation and policy publication are serialized
+// against concurrent constraint-changing DDL on the same canonical table via
+// tracker.lockTable, schema constraints are loaded from resolver (authoritative
+// durable schema), policies are persisted under the resolved canonical table
+// identity (so `orders` and `public.orders` update the same policy record), and
+// unknown/missing tables fail closed with ErrConflictPolicyGuardrail (SQLSTATE
+// 22023) unless FORCE is set.
 func tryExecClusterPolicyDDL(
 	ctx context.Context,
 	store controlplane.MetadataStore,
@@ -615,32 +736,45 @@ func tryExecClusterPolicyDDL(
 		if perr != nil {
 			return true, mapLocalityDDLError(perr)
 		}
+		unlock := tracker.lockTable(pol.Target)
+		defer unlock()
+
 		var (
 			schema *TableSchemaConstraints
 			found  bool
 		)
 		if resolver != nil {
 			var rerr error
-			schema, found, rerr = resolver(ctx, pol.Target)
+			schema, found, rerr = resolver(ctx, pol.Target, query)
 			if rerr != nil {
 				return true, mapLocalityDDLError(rerr)
 			}
 		} else if tracker != nil {
 			schema, found = tracker.Lookup(pol.Target)
 		}
+		resolvedTarget := canonicalPolicyTarget(pol.Target)
 		if !found {
 			if !pol.Forced {
 				msg := fmt.Sprintf("%v: table %q schema constraints are unknown (table not found in durable catalog; create the table first or pass FORCE to explicitly override)",
 					ErrConflictPolicyGuardrail, pol.Target)
 				return true, wrapSQLState(pgwire.SQLStateInvalidParameter, msg, ErrConflictPolicyGuardrail)
 			}
-			schema = &TableSchemaConstraints{TableName: pol.Target}
-		} else if schema == nil {
-			schema = &TableSchemaConstraints{TableName: pol.Target}
+			schema = &TableSchemaConstraints{TableName: resolvedTarget}
 		} else {
-			schema.TableName = pol.Target
+			if schema == nil {
+				schema = &TableSchemaConstraints{TableName: resolvedTarget}
+			} else {
+				if canon := canonicalPolicyTarget(schema.TableName); canon != "" {
+					resolvedTarget = canon
+				}
+				schema.TableName = resolvedTarget
+			}
 		}
-		_, aerr := ApplyAsyncConflictPolicyDDL(ctx, store, schema, query)
+		if err := ValidateAsyncConflictPolicyGuardrails(schema, pol.Forced); err != nil {
+			return true, mapLocalityDDLError(err)
+		}
+		pol.Target = resolvedTarget
+		_, aerr := persistAsyncConflictPolicyCAS(ctx, store, *pol)
 		return true, mapLocalityDDLError(aerr)
 	}
 	_, aerr := ApplyLocalityDDL(ctx, store, query)
@@ -718,7 +852,23 @@ func GetAsyncConflictPolicy(ctx context.Context, store controlplane.MetadataStor
 	if err != nil {
 		return nil, err
 	}
+	resolvedTarget := trimmed
 	raw := st.PlacementPolicies[asyncPolicyTargetPrefix+trimmed]
+	if raw == nil {
+		if canon := canonicalPolicyTarget(trimmed); canon != "" && canon != trimmed {
+			if cand := st.PlacementPolicies[asyncPolicyTargetPrefix+canon]; cand != nil {
+				raw = cand
+				resolvedTarget = canon
+			}
+		}
+	}
+	if raw == nil && !strings.Contains(trimmed, ".") {
+		pubKey := "public." + strings.ToLower(trimmed)
+		if cand := st.PlacementPolicies[asyncPolicyTargetPrefix+pubKey]; cand != nil {
+			raw = cand
+			resolvedTarget = pubKey
+		}
+	}
 	if raw == nil {
 		return nil, fmt.Errorf("%w: async conflict policy %q", controlplane.ErrNotFound, trimmed)
 	}
@@ -727,7 +877,7 @@ func GetAsyncConflictPolicy(ctx context.Context, store controlplane.MetadataStor
 		return nil, err
 	}
 	return &AsyncConflictPolicy{
-		Target: trimmed, Policy: pol, Regions: append([]string(nil), raw.Regions...),
+		Target: resolvedTarget, Policy: pol, Regions: append([]string(nil), raw.Regions...),
 		Forced: forced, Version: raw.Version, UpdatedAt: raw.UpdatedAt,
 	}, nil
 }
