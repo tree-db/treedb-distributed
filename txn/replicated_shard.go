@@ -682,17 +682,47 @@ func (rs *ReplicatedTxnStore) Apply(_ treedb.Batch, env replication.CommandEnvel
 		}
 	}
 	if err != nil {
-		// Fatal storage I/O error (e.g. treedb.ErrClosed).
+		// Propagate all non-deterministic/storage errors so StateApplier refuses
+		// to advance its durable watermark past an unapplied committed command.
 		return nil, err
 	}
 	return encodeReplicatedOutcome(out)
 }
 
-func isStorageFatalErr(err error) bool {
+// isDeterministicTxnErr reports whether err belongs to the explicit allowlist
+// of deterministic transaction validation/conflict/codec errors that produce
+// identical outcomes across all replicas given identical KV state. Every error
+// outside this allowlist (including treedb/mvcc storage I/O failures,
+// treedb.ErrClosed, virtuallog.ErrClosed, or local system errors) MUST
+// propagate out of Apply as a non-nil Go error so StateApplier does not advance
+// its durable watermark past an unapplied committed Raft entry.
+func isDeterministicTxnErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, treedb.ErrClosed) || errors.Is(err, virtuallog.ErrClosed)
+	var bumpErr *CommitTSBumpedError
+	var uncErr *UncertaintyBumpError
+	var serErr *SerializationError
+	if errors.As(err, &bumpErr) || errors.As(err, &uncErr) || errors.As(err, &serErr) {
+		return true
+	}
+	return errors.Is(err, ErrInvalidRecord) ||
+		errors.Is(err, ErrInvalidConfig) ||
+		errors.Is(err, ErrTxnAborted) ||
+		errors.Is(err, ErrTxnWounded) ||
+		errors.Is(err, ErrTxnNotFound) ||
+		errors.Is(err, ErrWriteTooOld) ||
+		errors.Is(err, ErrReadRestart) ||
+		errors.Is(err, ErrIntentConflict) ||
+		errors.Is(err, ErrIntentPrevented) ||
+		errors.Is(err, hlc.ErrInvalidTimestamp)
+}
+
+func classifyApplyErr(err error) (ReplicatedTxnOutcome, error) {
+	if isDeterministicTxnErr(err) {
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+	}
+	return ReplicatedTxnOutcome{}, err
 }
 
 func (rs *ReplicatedTxnStore) applyStageIntentBatch(cmd *ReplicatedTxnCommand) (ReplicatedTxnOutcome, error) {
@@ -734,10 +764,7 @@ func (rs *ReplicatedTxnStore) applyStageIntentBatch(cmd *ReplicatedTxnCommand) (
 	for i := range norm {
 		prevented, perr := s.HasPreventIntentGuard(txnRec.ID, norm[i].Key)
 		if perr != nil {
-			if isStorageFatalErr(perr) {
-				return ReplicatedTxnOutcome{}, perr
-			}
-			return ReplicatedTxnOutcome{Err: EncodeTxnError(perr)}, nil
+			return classifyApplyErr(perr)
 		}
 		if prevented {
 			return ReplicatedTxnOutcome{Err: EncodeTxnError(ErrIntentPrevented)}, nil
@@ -749,10 +776,7 @@ func (rs *ReplicatedTxnStore) applyStageIntentBatch(cmd *ReplicatedTxnCommand) (
 	if cmd.StageAnchor {
 		rec, found, rerr := s.getTxnRecordRaw(txnRec.AnchorKey, txnRec.ID)
 		if rerr != nil {
-			if isStorageFatalErr(rerr) {
-				return ReplicatedTxnOutcome{}, rerr
-			}
-			return ReplicatedTxnOutcome{Err: EncodeTxnError(rerr)}, nil
+			return classifyApplyErr(rerr)
 		}
 		if found {
 			switch rec.State {
@@ -775,10 +799,7 @@ func (rs *ReplicatedTxnStore) applyStageIntentBatch(cmd *ReplicatedTxnCommand) (
 	for i := range norm {
 		ex, found, rerr := s.getIntentRaw(norm[i].Key)
 		if rerr != nil {
-			if isStorageFatalErr(rerr) {
-				return ReplicatedTxnOutcome{}, rerr
-			}
-			return ReplicatedTxnOutcome{Err: EncodeTxnError(rerr)}, nil
+			return classifyApplyErr(rerr)
 		}
 		if found && ex.TxnID != txnRec.ID {
 			cp := ex.Clone()
@@ -791,10 +812,7 @@ func (rs *ReplicatedTxnStore) applyStageIntentBatch(cmd *ReplicatedTxnCommand) (
 	for i := range norm {
 		latest, gerr := s.mvcc.GetAt(norm[i].Key, math.MaxUint64)
 		if gerr != nil {
-			if isStorageFatalErr(gerr) {
-				return ReplicatedTxnOutcome{}, gerr
-			}
-			return ReplicatedTxnOutcome{Err: EncodeTxnError(gerr)}, nil
+			return classifyApplyErr(gerr)
 		}
 		if latest.State != mvcc.Absent {
 			if latest.Timestamp > readMVCC {
@@ -843,10 +861,7 @@ func (rs *ReplicatedTxnStore) applyStageIntentBatch(cmd *ReplicatedTxnCommand) (
 		ops = append(ops, intentKVOp{key: EncodeIntentKey(norm[i].Key), val: raw})
 	}
 	if werr := s.writeRawOps(ops); werr != nil {
-		if isStorageFatalErr(werr) {
-			return ReplicatedTxnOutcome{}, werr
-		}
-		return ReplicatedTxnOutcome{Err: EncodeTxnError(werr)}, nil
+		return classifyApplyErr(werr)
 	}
 	return ReplicatedTxnOutcome{CommitTS: commitTS}, nil
 }
@@ -915,10 +930,7 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 		markerKey = encodeSingleRangeAppliedKey(wm.PartitionID)
 		rawMarker, merr := s.db.Get(markerKey)
 		if merr != nil && !errors.Is(merr, treedb.ErrKeyNotFound) {
-			if isStorageFatalErr(merr) {
-				return ReplicatedTxnOutcome{}, merr
-			}
-			return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
+			return classifyApplyErr(merr)
 		}
 		if len(rawMarker) > 0 {
 			mEpoch, mIndex, mTxnID, mCommitTS, ok := decodeSingleRangeAppliedVal(rawMarker)
@@ -936,10 +948,7 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 					}
 				}
 				if cerr := s.commitMVCCIdempotent(effMVCC, muts); cerr != nil {
-					if isStorageFatalErr(cerr) {
-						return ReplicatedTxnOutcome{}, cerr
-					}
-					return ReplicatedTxnOutcome{Err: EncodeTxnError(cerr)}, nil
+					return classifyApplyErr(cerr)
 				}
 				return ReplicatedTxnOutcome{CommitTS: mCommitTS}, nil
 			}
@@ -950,10 +959,7 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 	for i := range norm {
 		ex, found, rerr := s.getIntentRaw(norm[i].Key)
 		if rerr != nil {
-			if isStorageFatalErr(rerr) {
-				return ReplicatedTxnOutcome{}, rerr
-			}
-			return ReplicatedTxnOutcome{Err: EncodeTxnError(rerr)}, nil
+			return classifyApplyErr(rerr)
 		}
 		if found && ex.TxnID != txnRec.ID {
 			cp := ex.Clone()
@@ -966,10 +972,7 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 	for i := range norm {
 		latest, gerr := s.mvcc.GetAt(norm[i].Key, math.MaxUint64)
 		if gerr != nil {
-			if isStorageFatalErr(gerr) {
-				return ReplicatedTxnOutcome{}, gerr
-			}
-			return ReplicatedTxnOutcome{Err: EncodeTxnError(gerr)}, nil
+			return classifyApplyErr(gerr)
 		}
 		if latest.State != mvcc.Absent {
 			if latest.Timestamp > readMVCC {
@@ -1007,10 +1010,7 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 		}
 		conflictIntent, dirty, rerr := s.checkRefreshLocked(txnRec.ID, refMVCC, effMVCC, effCommitTS, cmd.ReadKeys, cmd.ReadSpans)
 		if rerr != nil {
-			if isStorageFatalErr(rerr) {
-				return ReplicatedTxnOutcome{}, rerr
-			}
-			return ReplicatedTxnOutcome{Err: EncodeTxnError(rerr)}, nil
+			return classifyApplyErr(rerr)
 		}
 		if conflictIntent != nil {
 			cp := conflictIntent.Clone()
@@ -1031,10 +1031,7 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 	if len(markerKey) > 0 {
 		markerVal := encodeSingleRangeAppliedVal(wm.Epoch, wm.Index, txnRec.ID, effCommitTS)
 		if werr := s.setRaw(markerKey, markerVal); werr != nil {
-			if isStorageFatalErr(werr) {
-				return ReplicatedTxnOutcome{}, werr
-			}
-			return ReplicatedTxnOutcome{Err: EncodeTxnError(werr)}, nil
+			return classifyApplyErr(werr)
 		}
 	}
 	muts := make([]mvcc.Mutation, len(norm))
@@ -1046,10 +1043,7 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 		}
 	}
 	if cerr := s.commitMVCCIdempotent(effMVCC, muts); cerr != nil {
-		if isStorageFatalErr(cerr) {
-			return ReplicatedTxnOutcome{}, cerr
-		}
-		return ReplicatedTxnOutcome{Err: EncodeTxnError(cerr)}, nil
+		return classifyApplyErr(cerr)
 	}
 	return ReplicatedTxnOutcome{CommitTS: effCommitTS}, nil
 }
@@ -1113,20 +1107,14 @@ func (rs *ReplicatedTxnStore) applyResolveIntentBatch(bounds replication.RangeBo
 
 	anchorKey, aerr := rs.discoverPartitionAnchor(bounds, hasBounds, txnID, keys)
 	if aerr != nil {
-		if isStorageFatalErr(aerr) {
-			return ReplicatedTxnOutcome{}, aerr
-		}
-		return ReplicatedTxnOutcome{Err: EncodeTxnError(aerr)}, nil
+		return classifyApplyErr(aerr)
 	}
 	var rec *TxnRecord
 	alreadyCommitted := false
 	if len(anchorKey) > 0 {
 		existing, found, rerr := s.getTxnRecordRaw(anchorKey, txnID)
 		if rerr != nil {
-			if isStorageFatalErr(rerr) {
-				return ReplicatedTxnOutcome{}, rerr
-			}
-			return ReplicatedTxnOutcome{Err: EncodeTxnError(rerr)}, nil
+			return classifyApplyErr(rerr)
 		}
 		if found {
 			switch {
@@ -1148,10 +1136,7 @@ func (rs *ReplicatedTxnStore) applyResolveIntentBatch(bounds replication.RangeBo
 
 	mutations, deleteKeys, maxProvTS, err := s.collectIntentsToResolve(txnID, state, keys)
 	if err != nil {
-		if isStorageFatalErr(err) {
-			return ReplicatedTxnOutcome{}, err
-		}
-		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+		return classifyApplyErr(err)
 	}
 
 	if state == TxnCommitted {
@@ -1169,36 +1154,24 @@ func (rs *ReplicatedTxnStore) applyResolveIntentBatch(bounds replication.RangeBo
 			rec.State = TxnCommitted
 			rec.CommitTS = commitTS
 			rawRec, merr := rec.MarshalBinary()
-			if merr == nil {
-				merr = s.setRaw(EncodeTxnRecordKey(rec.AnchorKey, rec.ID), rawRec)
-			}
 			if merr != nil {
-				if isStorageFatalErr(merr) {
-					return ReplicatedTxnOutcome{}, merr
-				}
 				return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
+			}
+			if serr := s.setRaw(EncodeTxnRecordKey(rec.AnchorKey, rec.ID), rawRec); serr != nil {
+				return classifyApplyErr(serr)
 			}
 		}
 		if len(mutations) > 0 {
 			if cerr := s.commitMVCCIdempotent(commitMVCC, mutations); cerr != nil {
-				if isStorageFatalErr(cerr) {
-					return ReplicatedTxnOutcome{}, cerr
-				}
-				return ReplicatedTxnOutcome{Err: EncodeTxnError(cerr)}, nil
+				return classifyApplyErr(cerr)
 			}
 		}
 		if derr := s.deleteIntentKeysLocked(deleteKeys); derr != nil {
-			if isStorageFatalErr(derr) {
-				return ReplicatedTxnOutcome{}, derr
-			}
-			return ReplicatedTxnOutcome{Err: EncodeTxnError(derr)}, nil
+			return classifyApplyErr(derr)
 		}
 	} else {
 		if perr := s.persistAbortLocked(rec, deleteKeys); perr != nil {
-			if isStorageFatalErr(perr) {
-				return ReplicatedTxnOutcome{}, perr
-			}
-			return ReplicatedTxnOutcome{Err: EncodeTxnError(perr)}, nil
+			return classifyApplyErr(perr)
 		}
 	}
 
@@ -1221,10 +1194,7 @@ func (rs *ReplicatedTxnStore) applyProbeOrPreventIntent(cmd *ReplicatedTxnComman
 	}
 	in, found, err := s.getIntentRaw(cmd.Key)
 	if err != nil {
-		if isStorageFatalErr(err) {
-			return ReplicatedTxnOutcome{}, err
-		}
-		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+		return classifyApplyErr(err)
 	}
 	if found && in.TxnID == cmd.TxnID {
 		if in.ProvisionalTS.LessEq(cmd.CommitTS) {
@@ -1243,10 +1213,7 @@ func (rs *ReplicatedTxnStore) applyProbeOrPreventIntent(cmd *ReplicatedTxnComman
 		return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
 	}
 	if serr := s.setRaw(EncodePreventIntentKey(cmd.TxnID, cmd.Key), raw); serr != nil {
-		if isStorageFatalErr(serr) {
-			return ReplicatedTxnOutcome{}, serr
-		}
-		return ReplicatedTxnOutcome{Err: EncodeTxnError(serr)}, nil
+		return classifyApplyErr(serr)
 	}
 	return ReplicatedTxnOutcome{ProbeStatus: ProbeIntentPrevented}, nil
 }
@@ -1261,10 +1228,7 @@ func (rs *ReplicatedTxnStore) applyFinalizeStagingRecord(cmd *ReplicatedTxnComma
 	recKey := EncodeTxnRecordKey(cmd.AnchorKey, cmd.TxnID)
 	rec, found, err := s.getTxnRecordRaw(cmd.AnchorKey, cmd.TxnID)
 	if err != nil {
-		if isStorageFatalErr(err) {
-			return ReplicatedTxnOutcome{}, err
-		}
-		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+		return classifyApplyErr(err)
 	}
 	if !found {
 		rec = TxnRecord{
@@ -1301,10 +1265,7 @@ func (rs *ReplicatedTxnStore) applyFinalizeStagingRecord(cmd *ReplicatedTxnComma
 		return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
 	}
 	if serr := s.setRaw(recKey, raw); serr != nil {
-		if isStorageFatalErr(serr) {
-			return ReplicatedTxnOutcome{}, serr
-		}
-		return ReplicatedTxnOutcome{Err: EncodeTxnError(serr)}, nil
+		return classifyApplyErr(serr)
 	}
 	s.waitQueue.NotifyResolved(cmd.TxnID, TxnResolution{TxnID: cmd.TxnID, State: rec.State, CommitTS: rec.CommitTS})
 	cp := rec.Clone()
@@ -1326,10 +1287,7 @@ func (rs *ReplicatedTxnStore) applyPushTxnRecord(cmd *ReplicatedTxnCommand) (Rep
 	recKey := EncodeTxnRecordKey(cmd.AnchorKey, cmd.TxnID)
 	rec, found, err := s.getTxnRecordRaw(cmd.AnchorKey, cmd.TxnID)
 	if err != nil {
-		if isStorageFatalErr(err) {
-			return ReplicatedTxnOutcome{}, err
-		}
-		return ReplicatedTxnOutcome{Err: EncodeTxnError(err)}, nil
+		return classifyApplyErr(err)
 	}
 
 	shouldAbort := func(r TxnRecord) bool {
@@ -1364,10 +1322,7 @@ func (rs *ReplicatedTxnStore) applyPushTxnRecord(cmd *ReplicatedTxnCommand) (Rep
 		return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
 	}
 	if serr := s.setRaw(recKey, raw); serr != nil {
-		if isStorageFatalErr(serr) {
-			return ReplicatedTxnOutcome{}, serr
-		}
-		return ReplicatedTxnOutcome{Err: EncodeTxnError(serr)}, nil
+		return classifyApplyErr(serr)
 	}
 	s.waitQueue.NotifyResolved(cmd.TxnID, TxnResolution{TxnID: cmd.TxnID, State: TxnAborted})
 	cp := rec.Clone()
@@ -1500,12 +1455,42 @@ func (rs *ReplicatedTxnStore) ReadTSCacheLowWater(partitionID string) hlc.Timest
 	return entry.cache.LowWater()
 }
 
+// promotionReadTSFloor computes the conservative ReadTSCache low-water floor
+// for a newly opened or newly promoted range primary:
+//
+//	max(clock.Now(), clock.PhysicalNow() + clock.MaxOffset())
+//
+// Anchoring the MaxOffset uncertainty window to PhysicalNow() covers any
+// linearizable read timestamp acknowledged by a prior leader whose physical
+// clock led this node within the permitted MaxOffset skew bound while strictly
+// preventing repeated failovers or range splits from compounding +MaxOffset
+// beyond physical time + MaxOffset.
+func (rs *ReplicatedTxnStore) promotionReadTSFloor() hlc.Timestamp {
+	now := rs.clock.Now()
+	maxOffset := rs.clock.MaxOffset()
+	if maxOffset <= 0 {
+		return now
+	}
+	phys := rs.clock.PhysicalNow()
+	offsetNano := maxOffset.Nanoseconds()
+	var skewFloor hlc.Timestamp
+	if phys.WallTime > math.MaxInt64-offsetNano {
+		skewFloor = hlc.Timestamp{WallTime: math.MaxInt64}
+	} else {
+		skewFloor = hlc.Timestamp{WallTime: phys.WallTime + offsetNano}
+	}
+	if now.Less(skewFloor) {
+		return skewFloor
+	}
+	return now
+}
+
 func (rs *ReplicatedTxnStore) primePrimaryCache(partID string, epoch, term uint64) *ReadTSCache {
 	entry := rs.getOrCreateCacheEntry(partID)
 	rs.cacheMu.Lock()
 	defer rs.cacheMu.Unlock()
 	if !entry.primed || term > entry.lastLeaderTerm || epoch > entry.lastLeaderEpoch {
-		entry.cache.RaiseLowWater(rs.clock.Now())
+		entry.cache.RaiseLowWater(rs.promotionReadTSFloor())
 		entry.primed = true
 		if term > entry.lastLeaderTerm {
 			entry.lastLeaderTerm = term

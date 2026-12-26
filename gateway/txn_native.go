@@ -200,7 +200,7 @@ func (h *NativeTxnHandler) ResolveRouteGroup(ctx context.Context, dbName, collec
 
 // GetShardDocument implements nativewire.ClusterMultiShardTxnProvider.
 func (h *NativeTxnHandler) GetShardDocument(ctx context.Context, groupID, collection string, docID []byte) ([]byte, bool, error) {
-	tx := h.coord.Begin(txn.IsolationSnapshot)
+	tx := h.coord.BeginReadOnly(txn.IsolationSerializable)
 	defer func() { _ = tx.Abort(ctx) }()
 	val, found, err := tx.Get(ctx, h.docKey(groupID, collection, docID))
 	if err != nil {

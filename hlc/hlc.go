@@ -258,6 +258,16 @@ func (c *Clock) MaxOffset() time.Duration {
 	return time.Duration(c.maxOffset)
 }
 
+// PhysicalNow returns the local ClockSource's quantized physical wall-clock
+// reading (Logical == 0) without advancing the HLC or including remote logical
+// clock lead. Callers computing non-compounding skew-bounded floors such as
+// max(clock.Now(), clock.PhysicalNow() + clock.MaxOffset()) use PhysicalNow so
+// repeated promotions never compound MaxOffset beyond physical time + MaxOffset.
+func (c *Clock) PhysicalNow() Timestamp {
+	physWall, _, _ := c.source.NowUnixNano()
+	return Timestamp{WallTime: quantizeWallNano(physWall)}
+}
+
 // EffectiveUncertainty returns the active read-uncertainty window duration:
 // the live ClockSource uncertainty bound when synchronized and <= MaxOffset,
 // falling back safely to MaxOffset otherwise.

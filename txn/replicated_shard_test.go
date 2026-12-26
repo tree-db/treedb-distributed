@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +16,7 @@ import (
 	"treedb.dev/replication"
 
 	"github.com/tree-db/treedb-distributed/hlc"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 func TestReplicatedTxnStore_CodecAndErrorRoundTrip(t *testing.T) {
@@ -537,5 +542,413 @@ func TestReplicatedTxnStore_CoLocatedParticipantResolveDoesNotMutateRemoteAnchor
 	rec2After, found, err := rs.IntentStore().getTxnRecordRaw(anchor2, txn2)
 	if err != nil || !found || rec2After.State != TxnCommitted {
 		t.Fatalf("anchor2 after owning range-1 resolve: found=%v state=%v err=%v, want TxnCommitted", found, rec2After.State, err)
+	}
+}
+
+// TestReplicatedTxnStore_ApplyPropagatesStorageErrors verifies that
+// ReplicatedTxnStore.Apply only encodes allowlisted deterministic transaction
+// validation/conflict errors as nonfatal outcomes and propagates ALL storage
+// failures (both non-ErrClosed storage write errors and treedb.ErrClosed) as
+// non-nil Go errors so StateApplier never advances its durable watermark past
+// an unapplied committed command.
+func TestReplicatedTxnStore_ApplyPropagatesStorageErrors(t *testing.T) {
+	// 1. Verify explicit allowlist classification directly.
+	deterministicErrs := []error{
+		ErrInvalidRecord,
+		ErrInvalidConfig,
+		ErrTxnAborted,
+		ErrTxnWounded,
+		ErrTxnNotFound,
+		ErrWriteTooOld,
+		ErrReadRestart,
+		ErrIntentConflict,
+		ErrIntentPrevented,
+		hlc.ErrInvalidTimestamp,
+		&CommitTSBumpedError{MinCommitTS: hlc.Timestamp{WallTime: 10_000}},
+		&UncertaintyBumpError{ObservedTS: hlc.Timestamp{WallTime: 20_000}},
+		newSerializationError("conflict", ErrWriteTooOld),
+	}
+	for _, err := range deterministicErrs {
+		out, goErr := classifyApplyErr(err)
+		if goErr != nil || out.Err == nil {
+			t.Fatalf("classifyApplyErr(%v) = (out=%+v, goErr=%v), want encoded nonfatal outcome", err, out, goErr)
+		}
+	}
+	storageErrs := []error{
+		treedb.ErrClosed,
+		virtuallog.ErrClosed,
+		ErrOutOfRangeBounds,
+		os.ErrPermission,
+		io.ErrUnexpectedEOF,
+		errors.New("simulated disk EIO"),
+	}
+	for _, err := range storageErrs {
+		out, goErr := classifyApplyErr(err)
+		if !errors.Is(goErr, err) || out.Err != nil {
+			t.Fatalf("classifyApplyErr(%v) = (out=%+v, goErr=%v), want non-nil Go error propagation", err, out, goErr)
+		}
+	}
+
+	// 2. Real non-ErrClosed storage failure: pre-seed a DB with one staged
+	//    intent, then reopen the DB ReadOnly=true so writes return a genuine
+	//    non-ErrClosed storage error from treedb/mvcc. Every mutating Apply op
+	//    MUST return a non-nil Go error (never a nil-error encoded reply).
+	dbDir := filepath.Join(t.TempDir(), "ro-db")
+	rwDB, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, dbDir))
+	if err != nil {
+		t.Fatalf("treedb.Open rw: %v", err)
+	}
+	rwStore, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{DB: rwDB})
+	if err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("NewReplicatedTxnStore rw: %v", err)
+	}
+	ts := hlc.Timestamp{WallTime: time.Now().UnixNano(), Logical: 1}
+	stagedID := TxnID{0x51}
+	stagePayload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
+		Op:          ReplicatedOpStageIntentBatch,
+		NowTS:       ts,
+		StageAnchor: true,
+		Txn: &TxnRecord{
+			ID:           stagedID,
+			AnchorKey:    []byte("k/staged"),
+			State:        TxnStaging,
+			Isolation:    IsolationSerializable,
+			Epoch:        1,
+			ReadTS:       ts,
+			CommitTS:     ts,
+			Participants: [][]byte{[]byte("k/staged")},
+		},
+		Intents: []WriteIntent{{TxnID: stagedID, AnchorKey: []byte("k/staged"), Key: []byte("k/staged"), Value: []byte("v"), Op: IntentPut}},
+	})
+	if err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("encode seed stage: %v", err)
+	}
+	if _, err := rwStore.Apply(nil, replication.CommandEnvelope{
+		Watermark: replication.Watermark{PartitionID: "range-1", Epoch: 1, Index: 1},
+		Payload:   stagePayload,
+	}); err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("seed stage apply: %v", err)
+	}
+	if err := rwDB.Close(); err != nil {
+		t.Fatalf("close rwDB: %v", err)
+	}
+
+	roDB, err := treedb.Open(treedb.Options{Dir: dbDir, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("treedb.Open ro: %v", err)
+	}
+	roStore, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{DB: roDB})
+	if err != nil {
+		_ = roDB.Close()
+		t.Fatalf("NewReplicatedTxnStore ro: %v", err)
+	}
+
+	ts2 := nextMVCCSafeTimestamp(ts)
+	roCases := []struct {
+		name string
+		cmd  ReplicatedTxnCommand
+	}{
+		{
+			name: "CommitSingleRange",
+			cmd: ReplicatedTxnCommand{
+				Op:    ReplicatedOpCommitSingleRange,
+				NowTS: ts2,
+				Txn:   &TxnRecord{ID: TxnID{0x52}, AnchorKey: []byte("k/single"), Isolation: IsolationSerializable, ReadTS: ts2, CommitTS: ts2},
+				Intents: []WriteIntent{{
+					TxnID: TxnID{0x52}, AnchorKey: []byte("k/single"), Key: []byte("k/single"), Value: []byte("v1"), Op: IntentPut,
+				}},
+			},
+		},
+		{
+			name: "StageIntentBatch",
+			cmd: ReplicatedTxnCommand{
+				Op:          ReplicatedOpStageIntentBatch,
+				NowTS:       ts2,
+				StageAnchor: true,
+				Txn:         &TxnRecord{ID: TxnID{0x53}, AnchorKey: []byte("k/stage2"), State: TxnStaging, Isolation: IsolationSerializable, Epoch: 1, ReadTS: ts2, CommitTS: ts2},
+				Intents:     []WriteIntent{{TxnID: TxnID{0x53}, AnchorKey: []byte("k/stage2"), Key: []byte("k/stage2"), Value: []byte("v2"), Op: IntentPut}},
+			},
+		},
+		{
+			name: "ResolveIntentBatch",
+			cmd: ReplicatedTxnCommand{
+				Op:       ReplicatedOpResolveIntentBatch,
+				NowTS:    ts2,
+				TxnID:    stagedID,
+				State:    TxnCommitted,
+				CommitTS: ts2,
+				Keys:     [][]byte{[]byte("k/staged")},
+			},
+		},
+		{
+			name: "ProbeOrPreventIntent",
+			cmd: ReplicatedTxnCommand{
+				Op:       ReplicatedOpProbeOrPreventIntent,
+				NowTS:    ts2,
+				TxnID:    TxnID{0x54},
+				Key:      []byte("k/prevent"),
+				CommitTS: ts2,
+			},
+		},
+		{
+			name: "FinalizeStagingRecord",
+			cmd: ReplicatedTxnCommand{
+				Op:        ReplicatedOpFinalizeStagingRecord,
+				NowTS:     ts2,
+				AnchorKey: []byte("k/staged"),
+				TxnID:     stagedID,
+				State:     TxnCommitted,
+				CommitTS:  ts2,
+			},
+		},
+		{
+			name: "PushTxnRecord",
+			cmd: ReplicatedTxnCommand{
+				Op:           ReplicatedOpPushTxnRecord,
+				NowTS:        ts2,
+				AnchorKey:    []byte("k/missing-anchor"),
+				TxnID:        TxnID{0x55},
+				FenceMissing: true,
+			},
+		},
+	}
+
+	for i, tc := range roCases {
+		payload, err := EncodeReplicatedTxnCommand(tc.cmd)
+		if err != nil {
+			_ = roDB.Close()
+			t.Fatalf("encode %s: %v", tc.name, err)
+		}
+		resp, err := roStore.Apply(nil, replication.CommandEnvelope{
+			Watermark: replication.Watermark{PartitionID: "range-1", Epoch: 1, Index: uint64(i + 2)},
+			Payload:   payload,
+		})
+		if err == nil {
+			_ = roDB.Close()
+			t.Fatalf("%s on read-only DB: expected non-nil Go storage error from Apply, got nil (resp=%s)", tc.name, string(resp))
+		}
+		if errors.Is(err, treedb.ErrClosed) {
+			_ = roDB.Close()
+			t.Fatalf("%s on read-only DB: expected non-ErrClosed storage error, got ErrClosed: %v", tc.name, err)
+		}
+	}
+
+	// 3. Closed DB also propagates treedb.ErrClosed as a non-nil Go error.
+	if err := roDB.Close(); err != nil {
+		t.Fatalf("close roDB: %v", err)
+	}
+	payload, err := EncodeReplicatedTxnCommand(roCases[0].cmd)
+	if err != nil {
+		t.Fatalf("encode closed case: %v", err)
+	}
+	if resp, err := roStore.Apply(nil, replication.CommandEnvelope{
+		Watermark: replication.Watermark{PartitionID: "range-1", Epoch: 1, Index: 99},
+		Payload:   payload,
+	}); !errors.Is(err, treedb.ErrClosed) {
+		t.Fatalf("Apply on closed DB = (resp=%s, err=%v), want treedb.ErrClosed", string(resp), err)
+	}
+}
+
+type promotionTestClockSource struct {
+	wallNano        atomic.Int64
+	uncertaintyNano int64
+}
+
+func (f *promotionTestClockSource) NowUnixNano() (int64, int64, bool) {
+	return f.wallNano.Load(), f.uncertaintyNano, true
+}
+
+type memTestLoglet struct {
+	mu          sync.Mutex
+	partitionID string
+	epoch       uint64
+	records     []virtuallog.Record
+	sealed      bool
+	closed      bool
+}
+
+func (m *memTestLoglet) Tier() virtuallog.Tier { return virtuallog.TierHotSafekeeper }
+func (m *memTestLoglet) Epoch() uint64         { return m.epoch }
+func (m *memTestLoglet) Append(_ context.Context, env replication.CommandEnvelope) (replication.Watermark, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return replication.Watermark{}, virtuallog.ErrClosed
+	}
+	if m.sealed {
+		return replication.Watermark{}, virtuallog.ErrEpochSealed
+	}
+	idx := uint64(len(m.records) + 1)
+	wm := replication.Watermark{PartitionID: m.partitionID, Epoch: m.epoch, Index: idx, Term: 1}
+	m.records = append(m.records, virtuallog.Record{
+		Watermark:      wm,
+		IdempotencyKey: env.IdempotencyKey,
+		Payload:        bytes.Clone(env.Payload),
+	})
+	return wm, nil
+}
+func (m *memTestLoglet) ReadRange(_ context.Context, fromIndex uint64, limit int) ([]virtuallog.Record, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if fromIndex == 0 {
+		fromIndex = 1
+	}
+	start := int(fromIndex - 1)
+	if start >= len(m.records) {
+		return nil, nil
+	}
+	end := len(m.records)
+	if limit > 0 && start+limit < end {
+		end = start + limit
+	}
+	out := make([]virtuallog.Record, end-start)
+	copy(out, m.records[start:end])
+	return out, nil
+}
+func (m *memTestLoglet) Seal(_ context.Context) (uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sealed = true
+	return uint64(len(m.records)), nil
+}
+func (m *memTestLoglet) Watermark(_ context.Context) (replication.Watermark, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return replication.Watermark{PartitionID: m.partitionID, Epoch: m.epoch, Index: uint64(len(m.records)), Term: 1}, nil
+}
+func (m *memTestLoglet) LinearizableWatermark(ctx context.Context) (replication.Watermark, error) {
+	return m.Watermark(ctx)
+}
+func (m *memTestLoglet) Close() error {
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+	return nil
+}
+
+// TestReplicatedTxnStore_PromotionFloorCoversClockUncertainty verifies that
+// when a newly promoted primary's physical clock lags the prior leader by less
+// than MaxOffset, ensureLeaderReadyForWrite raises its ReadTSCache low-water
+// floor to at least Now() + MaxOffset (strictly above linearizable reads
+// acknowledged by the faster prior leader) and bumps stale writes via
+// CommitTSBumpedError.
+func TestReplicatedTxnStore_PromotionFloorCoversClockUncertainty(t *testing.T) {
+	ctx := context.Background()
+	const maxOffset = 250 * time.Millisecond
+	const skew = 150 * time.Millisecond // < maxOffset
+	baseWall := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC).UnixNano()
+
+	// Prior leader B's physical clock is ahead of newly promoted leader A by skew (< MaxOffset).
+	srcA := &promotionTestClockSource{uncertaintyNano: int64(maxOffset)}
+	srcA.wallNano.Store(baseWall)
+	srcB := &promotionTestClockSource{uncertaintyNano: int64(maxOffset)}
+	srcB.wallNano.Store(baseWall + int64(skew))
+
+	clkA, err := hlc.NewClock(hlc.Config{Source: srcA, MaxOffset: maxOffset})
+	if err != nil {
+		t.Fatalf("NewClock A: %v", err)
+	}
+	clkB, err := hlc.NewClock(hlc.Config{Source: srcB, MaxOffset: maxOffset})
+	if err != nil {
+		t.Fatalf("NewClock B: %v", err)
+	}
+
+	// Prior leader B acknowledges a linearizable read at readTSB (baseWall + 150ms).
+	readTSB := clkB.Now()
+
+	dbA, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "dbA")))
+	if err != nil {
+		t.Fatalf("treedb.Open dbA: %v", err)
+	}
+	defer func() { _ = dbA.Close() }()
+
+	var leaderTerm atomic.Uint64
+	leaderTerm.Store(1)
+	const partID = "range-1"
+	bounds := replication.RangeBounds{}
+
+	rsA, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB:    dbA,
+		Clock: clkA,
+		BoundsForPartition: func(pid string) (replication.RangeBounds, bool) {
+			if pid == partID {
+				return bounds, true
+			}
+			return replication.RangeBounds{}, false
+		},
+		IsLocalLeader: func(pid string) (bool, uint64) {
+			return pid == partID, leaderTerm.Load()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore A: %v", err)
+	}
+
+	hostA, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "node-a",
+		SharedDB:    dbA,
+		RangeBounds: &bounds,
+		Loglet:      &memTestLoglet{partitionID: partID, epoch: 1},
+		ApplyFunc:   rsA.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost A: %v", err)
+	}
+	defer func() { _ = hostA.Close() }()
+
+	// Promote leader A while its physical clock still lags B by 150ms.
+	leaderTerm.Store(3)
+	if _, _, _, _, err := rsA.ensureLeaderReadyForWrite(ctx, hostA); err != nil {
+		t.Fatalf("ensureLeaderReadyForWrite A: %v", err)
+	}
+
+	wantMinFloor := hlc.Timestamp{WallTime: baseWall + int64(maxOffset)}
+	gotFloor := rsA.ReadTSCacheLowWater(partID)
+	if gotFloor.Less(wantMinFloor) {
+		t.Fatalf("promotion ReadTSCacheLowWater = %s, want >= %s (now + MaxOffset)", gotFloor, wantMinFloor)
+	}
+	if !readTSB.Less(gotFloor) {
+		t.Fatalf("promotion ReadTSCacheLowWater = %s did not cover prior leader readTSB %s", gotFloor, readTSB)
+	}
+
+	// A write on newly promoted leader A with CommitTS == readTSB MUST be bumped
+	// above readTSB via CommitTSBumpedError.
+	staleID := TxnID{0x99}
+	staleRec := &TxnRecord{
+		ID:            staleID,
+		AnchorKey:     []byte("k/skew"),
+		State:         TxnStaging,
+		Isolation:     IsolationSerializable,
+		Epoch:         1,
+		ReadTS:        readTSB,
+		CommitTS:      readTSB,
+		LastHeartbeat: readTSB,
+		Participants:  [][]byte{[]byte("k/skew")},
+	}
+	_, stageErr := rsA.ExecuteStageIntentBatch(ctx, hostA, nil, staleRec, []WriteIntent{{
+		TxnID: staleID, AnchorKey: []byte("k/skew"), Key: []byte("k/skew"), Value: []byte("stale"), Op: IntentPut,
+	}}, true)
+	var bumpErr *CommitTSBumpedError
+	if !errors.As(stageErr, &bumpErr) {
+		t.Fatalf("ExecuteStageIntentBatch at prior leader readTSB %s: expected CommitTSBumpedError, got %v", readTSB, stageErr)
+	}
+	if !readTSB.Less(bumpErr.MinCommitTS) || !gotFloor.Less(bumpErr.MinCommitTS) {
+		t.Fatalf("CommitTSBumpedError.MinCommitTS = %s, want > readTSB (%s) and > floor (%s)", bumpErr.MinCommitTS, readTSB, gotFloor)
+	}
+
+	// Verify repeated rapid promotions do NOT compound +MaxOffset past PhysicalNow() + MaxOffset.
+	_, _ = clkA.Update(gotFloor)
+	leaderTerm.Store(5)
+	if _, _, _, _, err := rsA.ensureLeaderReadyForWrite(ctx, hostA); err != nil {
+		t.Fatalf("second ensureLeaderReadyForWrite A: %v", err)
+	}
+	gotFloor2 := rsA.ReadTSCacheLowWater(partID)
+	maxAllowed := hlc.Timestamp{WallTime: baseWall + int64(maxOffset) + int64(time.Millisecond)}
+	if maxAllowed.Less(gotFloor2) {
+		t.Fatalf("repeated promotion compounded ReadTSCacheLowWater to %s (> %s)", gotFloor2, maxAllowed)
 	}
 }

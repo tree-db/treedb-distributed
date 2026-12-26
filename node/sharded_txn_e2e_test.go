@@ -18,6 +18,7 @@ import (
 	"treedb.dev/collections"
 	"treedb.dev/protocol/nativewire"
 
+	"github.com/tree-db/treedb-distributed/hlc"
 	"github.com/tree-db/treedb-distributed/rangedir"
 	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
 	"github.com/tree-db/treedb-distributed/txn"
@@ -1015,16 +1016,22 @@ func TestShardedTxn_3NodeReelectionWithoutWritesBumpsReadTSCacheFloor(t *testing
 		t.Fatalf("expected non-zero ReadTSCache low-water on A after initial write")
 	}
 
-	// 2. Move leadership A -> B. Serve a linearizable read on B with ZERO writes
-	//    committed while B leads, and send ZERO requests to A while follower.
+	// 2. Move leadership A -> B. Serve a linearizable SSI read on B with ZERO
+	//    writes committed while B leads, and send ZERO requests to A while
+	//    follower.
 	c.transferRangeLeader(r1, 2)
-	readTSB := nodeB.TxnCoordinator().Clock().Now()
-	val, found, _, err := nodeB.TxnCoordinator().RPC().ReadKey(ctx, shardID, &txn.TxnRecord{
-		ID:        txn.TxnID{0x55, 0x66},
-		Isolation: txn.IsolationSerializable,
-		ReadTS:    readTSB,
-	}, key)
-	if err != nil || !found || string(val) != "v1" {
+	var readTSB hlc.Timestamp
+	var val []byte
+	var found bool
+	if err := nodeB.TxnCoordinator().RunInTxn(ctx, txn.IsolationSerializable, func(tctx context.Context, tx *txn.CoordinatorTx) error {
+		var gerr error
+		val, found, gerr = tx.Get(tctx, key)
+		if gerr != nil {
+			return gerr
+		}
+		readTSB = tx.ReadTS()
+		return nil
+	}); err != nil || !found || string(val) != "v1" {
 		t.Fatalf("linearizable ReadKey on leader B = (%q, %v, %v), want (v1, true, nil)", val, found, err)
 	}
 
