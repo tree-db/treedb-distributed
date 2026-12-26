@@ -3232,13 +3232,16 @@ func TestShardedDaemon_GatewayPayloadFencedAfterSplit(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 
-	// Create table pre-split on full keyspace range 1.
-	pgc := dialNodePGTest(t, n.PGAddr())
-	if res := pgc.SimpleQuery(`CREATE TABLE items (id TEXT PRIMARY KEY, val TEXT)`); res.err != nil {
-		_ = pgc.Close()
-		t.Fatalf("CREATE TABLE items: %v", res.err)
+	// Create table pre-split in the CollectionManager-backed SQL store used by
+	// legacy {'G', 2} gateway payloads (pgwire in MultiRange uses DistributedSQLConnector's
+	// separate MVCC keyspace).
+	st, err := n.collectionStateForDB(n.RangeManager().DB())
+	if err != nil {
+		t.Fatalf("collectionStateForDB: %v", err)
 	}
-	_ = pgc.Close()
+	if _, err := st.sqlDB.ExecContext(ctx, `CREATE TABLE items (id TEXT PRIMARY KEY, val TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE items in CollectionManager store: %v", err)
+	}
 
 	// Split range 1 at "kv/m" -> range 1 ["", "kv/m")@2, range 2 ["kv/m", +inf)@2.
 	httpClient := &http.Client{Timeout: 10 * time.Second}
@@ -3305,23 +3308,32 @@ func TestShardedDaemon_GatewayPayloadFencedAfterSplit(t *testing.T) {
 	}
 
 	// Verify child row was NOT inserted by any of the rejected attempts.
-	pgcCheck := dialNodePGTest(t, n.PGAddr())
-	qBefore := pgcCheck.SimpleQuery(`SELECT id FROM items WHERE id = 'z-child-1'`)
-	if qBefore.err != nil || len(qBefore.rows) != 0 {
-		_ = pgcCheck.Close()
-		t.Fatalf("expected 0 rows for z-child-1 after rejected parent writes, got rows=%v err=%v", qBefore.rows, qBefore.err)
+	countRows := func() int {
+		t.Helper()
+		rows, qerr := st.sqlDB.QueryContext(ctx, `SELECT id, val FROM items WHERE id = 'z-child-1'`)
+		if qerr != nil {
+			t.Fatalf("QueryContext z-child-1: %v", qerr)
+		}
+		defer func() { _ = rows.Close() }()
+		count := 0
+		for rows.Next() {
+			count++
+		}
+		if rerr := rows.Err(); rerr != nil {
+			t.Fatalf("rows.Err: %v", rerr)
+		}
+		return count
 	}
-	_ = pgcCheck.Close()
+	if got := countRows(); got != 0 {
+		t.Fatalf("expected 0 rows for z-child-1 after rejected parent writes, got %d", got)
+	}
 
 	// 5. Same payload submitted to owning range-2 at epoch 2 succeeds!
 	if st, body := postForward("range-2", 2, []byte("z-child-1"), "idem-owner-r2"); st != http.StatusOK {
 		t.Fatalf("owner range-2 forward: status=%d body=%s, want 200", st, body)
 	}
-	pgcAfter := dialNodePGTest(t, n.PGAddr())
-	qAfter := pgcAfter.SimpleQuery(`SELECT id, val FROM items WHERE id = 'z-child-1'`)
-	_ = pgcAfter.Close()
-	if qAfter.err != nil || len(qAfter.rows) != 1 {
-		t.Fatalf("expected 1 row for z-child-1 after range-2 forward, got rows=%v err=%v", qAfter.rows, qAfter.err)
+	if got := countRows(); got != 1 {
+		t.Fatalf("expected 1 row for z-child-1 after range-2 forward, got %d", got)
 	}
 
 	// 6. Verify /v1/health advertises CAS=false & AppendTxn=false and both
