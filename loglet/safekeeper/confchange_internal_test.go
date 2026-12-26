@@ -2289,3 +2289,134 @@ func TestSafekeeper_ConfChange_NewerRecoveredAddresslessReAddRestoresSeedRoute(t
 		t.Fatalf("expected peerRouteRetryPending=false after both u1 and u2 converged")
 	}
 }
+
+func TestSafekeeper_ConfChange_ProvisionalRollbackRespectsTombstoneAndInvalidatesUnscopedVersion(t *testing.T) {
+	const (
+		peerID   = uint64(4)
+		seedAddr = "127.0.0.1:68404"
+		provAddr = "127.0.0.1:68499"
+	)
+
+	t.Run("rollback_does_not_resurrect_seed_over_tombstone_and_invalidates_version", func(t *testing.T) {
+		pu := newMockPeerUpdater()
+		_ = pu.AddPeer(peerID, seedAddr)
+
+		l := &Loglet{
+			peerUpdater:         pu,
+			seedPeerAddrs:       map[uint64]string{peerID: seedAddr},
+			committedRoutes:     make(map[uint64]string),
+			committedRouteIndex: make(map[uint64]uint64),
+			appliedRoutesByNode: make(map[uint64]map[uint64]string),
+			cleanedRouteNodes:   make(map[uint64]struct{}),
+			provisionalRoutes:   make(map[uint64]provisionalPeerRoute),
+		}
+
+		// Commit removal of seed peer 4 at Raft index 20 on unscoped pu.
+		l.commitPeerRouteRemoveAt(1, peerID, 20, pu, false)
+		if got, ok := pu.get(peerID); ok {
+			t.Fatalf("expected peer %d removed at index 20, got %q", peerID, got)
+		}
+		l.peerRouteMu.Lock()
+		convergedBefore := l.unscopedUpdaterConvergedAtLocked(pu, peerID, 20)
+		l.peerRouteMu.Unlock()
+		if !convergedBefore {
+			t.Fatalf("expected unscopedUpdaterState to record index 20 removal on pu")
+		}
+
+		// Begin a provisional re-add of peer 4: must invalidate unscopedUpdaterState!
+		added, err := l.beginProvisionalPeerRoute(50, peerID, provAddr)
+		if err != nil || !added {
+			t.Fatalf("beginProvisionalPeerRoute: added=%v err=%v", added, err)
+		}
+		if got, ok := pu.get(peerID); !ok || got != provAddr {
+			t.Fatalf("expected provisional route %q on pu, got (%q, %v)", provAddr, got, ok)
+		}
+		l.peerRouteMu.Lock()
+		convergedDuringProv := l.unscopedUpdaterConvergedAtLocked(pu, peerID, 20)
+		l.peerRouteMu.Unlock()
+		if convergedDuringProv {
+			t.Fatalf("beginProvisionalPeerRoute did not invalidate unscopedUpdaterState for peer %d", peerID)
+		}
+
+		// Roll back provisional re-add: must NOT reinstall seedAddr over the index-20
+		// removal tombstone; must remove peer 4 and keep unscopedUpdaterState invalidated!
+		l.rollbackProvisionalPeerRoute(50, peerID)
+		if got, ok := pu.get(peerID); ok {
+			t.Fatalf("rollbackProvisionalPeerRoute resurrected peer %d (%q) over index-20 tombstone", peerID, got)
+		}
+		l.peerRouteMu.Lock()
+		convergedAfterRollback := l.unscopedUpdaterConvergedAtLocked(pu, peerID, 20)
+		l.peerRouteMu.Unlock()
+		if convergedAfterRollback {
+			t.Fatalf("rollbackProvisionalPeerRoute left unscopedUpdaterState marked converged at index 20")
+		}
+
+		// Failed rollback RemovePeer leaves provAddr on pu and arms peerRouteRetryPending;
+		// because unscopedUpdaterState is invalidated, subsequent stale apply and
+		// restart hydration converge pu back to removed!
+		added, err = l.beginProvisionalPeerRoute(51, peerID, provAddr)
+		if err != nil || !added {
+			t.Fatalf("beginProvisionalPeerRoute(51): added=%v err=%v", added, err)
+		}
+		pu.mu.Lock()
+		pu.failNextRem[peerID] = 1
+		pu.mu.Unlock()
+		l.rollbackProvisionalPeerRoute(51, peerID)
+		if got, ok := pu.get(peerID); !ok || got != provAddr {
+			t.Fatalf("expected failed rollback RemovePeer to leave %q on pu, got (%q, %v)", provAddr, got, ok)
+		}
+		if !l.peerRouteRetryPending.Load() {
+			t.Fatalf("expected peerRouteRetryPending=true after failed rollback RemovePeer")
+		}
+
+		// Stale apply at index 11 (< 20) must see invalidated unscopedUpdaterState
+		// and converge pu to the authoritative index-20 removal!
+		l.commitPeerRouteAddAt(2, peerID, seedAddr, 11, pu, false)
+		if got, ok := pu.get(peerID); ok {
+			t.Fatalf("stale apply failed to remove stale provisional route after failed rollback: got %q", got)
+		}
+		l.peerRouteMu.Lock()
+		convergedAfterStale := l.unscopedUpdaterConvergedAtLocked(pu, peerID, 20)
+		l.peerRouteMu.Unlock()
+		if !convergedAfterStale {
+			t.Fatalf("expected stale convergence to re-record index 20 removal on pu")
+		}
+	})
+
+	t.Run("partial_begin_failure_rollback_respects_tombstone_and_invalidates", func(t *testing.T) {
+		tr1 := &unscopedEngineTransport{MemoryTransport: NewMemoryTransport(921), mockPeerUpdater: newMockPeerUpdater()}
+		tr2 := &unscopedEngineTransport{MemoryTransport: NewMemoryTransport(922), mockPeerUpdater: newMockPeerUpdater()}
+		tr2.failNextAdd[peerID] = 1
+
+		l := &Loglet{
+			nodeIDs:             []uint64{1, 2},
+			engines:             map[uint64]*Engine{1: {transport: tr1}, 2: {transport: tr2}},
+			nodes:               map[uint64]*skNodeBinding{1: {id: 1, transport: tr1}, 2: {id: 2, transport: tr2}},
+			seedPeerAddrs:       map[uint64]string{peerID: seedAddr},
+			committedRoutes:     make(map[uint64]string),
+			committedRouteIndex: make(map[uint64]uint64),
+			appliedRoutesByNode: make(map[uint64]map[uint64]string),
+			cleanedRouteNodes:   make(map[uint64]struct{}),
+			provisionalRoutes:   make(map[uint64]provisionalPeerRoute),
+		}
+
+		l.commitPeerRouteRemoveAt(1, peerID, 20, tr1, false)
+		l.commitPeerRouteRemoveAt(2, peerID, 20, tr2, false)
+
+		// tr1.AddPeer succeeds, then tr2.AddPeer fails -> partial rollback on tr1
+		// must remove peer 4 (not restore seedAddr) and invalidate tr1's version.
+		added, err := l.beginProvisionalPeerRoute(60, peerID, provAddr)
+		if err == nil || added {
+			t.Fatalf("expected beginProvisionalPeerRoute to fail on tr2, got added=%v err=%v", added, err)
+		}
+		if got, ok := tr1.get(peerID); ok {
+			t.Fatalf("partial rollback resurrected peer %d (%q) on tr1 over index-20 tombstone", peerID, got)
+		}
+		l.peerRouteMu.Lock()
+		tr1Converged := l.unscopedUpdaterConvergedAtLocked(tr1, peerID, 20)
+		l.peerRouteMu.Unlock()
+		if tr1Converged {
+			t.Fatalf("partial rollback did not invalidate unscopedUpdaterState on tr1")
+		}
+	})
+}

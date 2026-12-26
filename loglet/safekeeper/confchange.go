@@ -617,8 +617,8 @@ func (l *Loglet) peerUpdaterForNode(nodeID uint64, nodeTransport Transport) (Pee
 func (l *Loglet) allNodePeerUpdaters() []nodePeerUpdaterBinding {
 	l.nodesMu.RLock()
 	nodes := make([]*skNodeBinding, 0, len(l.nodes))
-	for _, n := range l.nodes {
-		if n != nil && !n.evicted.Load() {
+	for _, id := range slices.Sorted(maps.Keys(l.nodes)) {
+		if n := l.nodes[id]; n != nil && !n.evicted.Load() {
 			nodes = append(nodes, n)
 		}
 	}
@@ -781,21 +781,41 @@ func (l *Loglet) beginProvisionalPeerRoute(opID uint64, nodeID uint64, addr stri
 			continue
 		}
 		if err := b.updater.AddPeer(nodeID, addr); err != nil {
-			seedAddr := l.seedPeerAddrs[nodeID]
+			seedAddr := ""
+			if l.committedRouteIndex[nodeID] == 0 {
+				seedAddr = l.seedPeerAddrs[nodeID]
+			}
+			rollbackErr := false
 			for _, prev := range added {
+				l.clearUnscopedUpdaterRouteLocked(prev.updater, prev.isScoped, nodeID)
 				if seedAddr != "" {
 					if rerr := prev.updater.AddPeer(nodeID, seedAddr); rerr == nil {
 						l.recordScopedPeerLocked(prev.nodeID, nodeID, prev.updater, prev.isScoped)
+					} else {
+						rollbackErr = true
 					}
 					continue
 				}
-				_ = prev.updater.RemovePeer(nodeID)
-				if prev.isScoped {
-					l.clearScopedPeerLocked(prev.nodeID, nodeID)
+				if rerr := prev.updater.RemovePeer(nodeID); rerr == nil {
+					if prev.isScoped {
+						l.clearScopedPeerLocked(prev.nodeID, nodeID)
+					}
+				} else {
+					rollbackErr = true
+					if _, cleaned := l.cleanedRouteNodes[prev.nodeID]; !cleaned {
+						applied := l.appliedRoutesForNodeLocked(prev.nodeID)
+						if _, ok := applied[nodeID]; !ok {
+							applied[nodeID] = ""
+						}
+					}
 				}
+			}
+			if rollbackErr || !l.allUpdatersConvergedLocked() {
+				l.peerRouteRetryPending.Store(true)
 			}
 			return false, fmt.Errorf("safekeeper: pre-propose AddPeer(%d, %q): %w", nodeID, addr, err)
 		}
+		l.clearUnscopedUpdaterRouteLocked(b.updater, b.isScoped, nodeID)
 		l.recordScopedPeerLocked(b.nodeID, nodeID, b.updater, b.isScoped)
 		added = append(added, b)
 	}
@@ -828,20 +848,43 @@ func (l *Loglet) rollbackProvisionalPeerRoute(opID uint64, nodeID uint64) {
 		return
 	}
 	delete(l.provisionalRoutes, nodeID)
-	seedAddr := l.seedPeerAddrs[nodeID]
+	// Never reinstall a static seed route over a committed removal tombstone.
+	seedAddr := ""
+	if l.committedRouteIndex[nodeID] == 0 {
+		seedAddr = l.seedPeerAddrs[nodeID]
+	}
+	rollbackErr := false
 	for _, b := range updaters {
 		if b.nodeID != 0 && b.nodeID == nodeID {
 			continue
 		}
+		l.clearUnscopedUpdaterRouteLocked(b.updater, b.isScoped, nodeID)
 		if seedAddr != "" {
 			if err := b.updater.AddPeer(nodeID, seedAddr); err == nil {
 				l.recordScopedPeerLocked(b.nodeID, nodeID, b.updater, b.isScoped)
+			} else {
+				rollbackErr = true
 			}
 			continue
 		}
-		if err := b.updater.RemovePeer(nodeID); err == nil && b.isScoped {
-			l.clearScopedPeerLocked(b.nodeID, nodeID)
+		if err := b.updater.RemovePeer(nodeID); err == nil {
+			if b.isScoped {
+				l.clearScopedPeerLocked(b.nodeID, nodeID)
+			}
+		} else {
+			rollbackErr = true
+			if _, cleaned := l.cleanedRouteNodes[b.nodeID]; !cleaned {
+				applied := l.appliedRoutesForNodeLocked(b.nodeID)
+				if _, ok := applied[nodeID]; !ok {
+					applied[nodeID] = ""
+				}
+			}
 		}
+	}
+	if rollbackErr {
+		l.peerRouteRetryPending.Store(true)
+	} else {
+		l.peerRouteRetryPending.Store(!l.allUpdatersConvergedLocked())
 	}
 }
 
@@ -1018,6 +1061,21 @@ func (l *Loglet) recordUnscopedUpdaterRouteLocked(pu PeerUpdater, isScoped bool,
 			nodeID: {index: index, installed: true},
 		},
 	})
+}
+
+func (l *Loglet) clearUnscopedUpdaterRouteLocked(pu PeerUpdater, isScoped bool, nodeID uint64) {
+	if isScoped || nodeID == 0 {
+		return
+	}
+	if _, ok := peerUpdaterIdentityKey(pu); !ok {
+		return
+	}
+	for i := range l.unscopedUpdaterState {
+		if samePeerUpdaterInstance(l.unscopedUpdaterState[i].updater, pu) {
+			delete(l.unscopedUpdaterState[i].peers, nodeID)
+			return
+		}
+	}
 }
 
 // convergeStalePeerRouteLocked handles an out-of-order replica applying a
@@ -2538,9 +2596,11 @@ func (l *Loglet) applyConfChangeEntry(g *skGroup, idx uint64, cc *raftpb.ConfCha
 				}
 				g.removedMembers[nid] = idx
 			}
-			if nid == g.nodeID && !isMemberInConfState(g.confState, g.nodeID) {
+			selfEvicted := nid == g.nodeID && !isMemberInConfState(g.confState, g.nodeID)
+			if selfEvicted {
 				g.evicted = true
-			} else if notify {
+			}
+			if notify && (!selfEvicted || l.localNodeID == 0) {
 				summary.peerUpdates = append(summary.peerUpdates, peerUpdate{
 					nodeID: nid,
 					remove: true,
