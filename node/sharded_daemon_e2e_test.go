@@ -1596,33 +1596,31 @@ func TestShardedDaemon_LaggingReplicaRestartAfterMergeDrainsRightRange(t *testin
 	}
 	waitAllRangeCount(2)
 
-	var leaderNode, donorNode *Node
+	var leaderNode, peerNode *Node
 	laggingIdx := -1
 	for i, n := range nodes {
 		if n.MetaRaftStore().IsLeader() {
 			leaderNode = n
-		} else if donorNode == nil {
-			donorNode = n
+		} else if peerNode == nil {
+			peerNode = n
 		} else {
 			laggingIdx = i
 		}
 	}
-	if leaderNode == nil || donorNode == nil || laggingIdx < 0 {
-		t.Fatalf("failed to partition 3 nodes into leader/donor/lagging")
+	if leaderNode == nil || peerNode == nil || laggingIdx < 0 {
+		t.Fatalf("failed to partition 3 nodes into leader/peer/lagging")
 	}
 
-	// Pause donorNode's reconciler so donorNode retains range-2's Raft log
-	// until the restarted lagging node has drained it.
-	donorNode.stopRangeReconciler()
-
 	// Shut down laggingNode completely BEFORE committing right-range writes and merge.
+	// Keep BOTH live peers' reconcilers running normally so both peers unmount
+	// retired range-2 BEFORE laggingNode restarts!
 	if err := nodes[laggingIdx].Close(ctx); err != nil {
 		t.Fatalf("close lagging node %d: %v", laggingIdx+1, err)
 	}
 	nodes[laggingIdx] = nil
 
-	// Commit 5 writes into range-2 across the 2/3 quorum {leaderNode, donorNode}.
-	missedKeys := make(map[string]string, 5)
+	// Commit 5 writes into range-2 across the 2/3 quorum {leaderNode, peerNode}.
+	missedKeys := make(map[string]string, 7)
 	for i := 1; i <= 5; i++ {
 		k := fmt.Sprintf("z-restart-%02d", i)
 		v := fmt.Sprintf("val-restart-%02d", i)
@@ -1642,9 +1640,37 @@ func TestShardedDaemon_LaggingReplicaRestartAfterMergeDrainsRightRange(t *testin
 		t.Fatalf("merge status=%d body=%s", mergeResp.StatusCode, string(mergeRaw))
 	}
 
-	// Restart the lagging node from disk: Phase C MUST mount range-1 using its
-	// persisted pre-merge LocalRangeMeta (epoch 2, ["", "kv/m")), drain range-2's
-	// missed WAL entries into SharedDB, and replay MergeBarrier to reach epoch 3!
+	// Confirm BOTH live peers have converged to merged range-1 (epoch 3) and
+	// completely unmounted retired range-2 BEFORE laggingNode restarts!
+	liveConvergeDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(liveConvergeDeadline) {
+		lOK := leaderNode.RangeManager().RangeCount() == 1 && leaderNode.RangeManager().Host(2) == nil &&
+			leaderNode.RangeManager().Host(1) != nil && leaderNode.RangeManager().Host(1).RangeEpoch() == 3
+		pOK := peerNode.RangeManager().RangeCount() == 1 && peerNode.RangeManager().Host(2) == nil &&
+			peerNode.RangeManager().Host(1) != nil && peerNode.RangeManager().Host(1).RangeEpoch() == 3
+		if lOK && pOK {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, live := range []*Node{leaderNode, peerNode} {
+		if live.RangeManager().RangeCount() != 1 || live.RangeManager().Host(2) != nil {
+			t.Fatalf("live node %d did not unmount retired range-2 before restart (rangeCount=%d host2=%v)",
+				live.cfg.NodeID, live.RangeManager().RangeCount(), live.RangeManager().Host(2) != nil)
+		}
+	}
+
+	// Also commit post-merge writes across both halves of merged range-1 while
+	// laggingNode is still offline.
+	missedKeys["a-post-01"] = "val-post-left"
+	missedKeys["z-post-01"] = "val-post-right"
+	putKV(leaderNode.HTTPURL(), "a-post-01", "val-post-left")
+	putKV(leaderNode.HTTPURL(), "z-post-01", "val-post-right")
+
+	// Restart the lagging node from disk: neither live peer still hosts range-2,
+	// so Phase C mounts range-1 at persisted epoch 2, detects ErrRightRangeNotDrained
+	// with no live range-2 quorum, and recovers merged range-1 (epoch 3) via
+	// P2PRangeStreamServer snapshot from a live peer!
 	restarted, err := NewNode(ctx, mkCfg(laggingIdx))
 	if err != nil {
 		t.Fatalf("restart lagging node %d: %v", laggingIdx+1, err)
@@ -1672,7 +1698,8 @@ func TestShardedDaemon_LaggingReplicaRestartAfterMergeDrainsRightRange(t *testin
 			h1 != nil, ep, restarted.RangeManager().RangeCount())
 	}
 
-	// Verify ALL 5 pre-merge right-range keys were drained directly into restarted's SharedDB!
+	// Verify ALL 5 pre-merge right-range keys AND both post-merge keys are present
+	// directly in restarted's SharedDB and readable via linearizable GET!
 	for k, want := range missedKeys {
 		rawVal, gerr := restarted.RangeManager().DB().Get(makeKVDBKey(k))
 		if gerr != nil || string(rawVal) != want {
@@ -1689,16 +1716,10 @@ func TestShardedDaemon_LaggingReplicaRestartAfterMergeDrainsRightRange(t *testin
 		}
 	}
 
-	// Also converge donorNode cleanly.
-	donorDeadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(donorDeadline) {
-		if err := donorNode.reconcileRangesOnce(ctx); err == nil && donorNode.RangeManager().RangeCount() == 1 {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if donorNode.RangeManager().RangeCount() != 1 {
-		t.Fatalf("donorNode rangeCount=%d want 1", donorNode.RangeManager().RangeCount())
+	// Verify range-2's LocalRangeMeta on restarted node is marked Retired so future
+	// restarts never mistake it as active.
+	if r2Meta, found, merr := virtuallog.ReadLocalRangeMeta(restarted.RangeManager().DB(), rangedir.RangeID(2).PartitionID()); merr != nil || !found || !r2Meta.Retired {
+		t.Fatalf("expected range-2 LocalRangeMeta to be Retired=true after snapshot recovery, got found=%v retired=%v err=%v", found, r2Meta.Retired, merr)
 	}
 }
 
@@ -1850,6 +1871,150 @@ func TestShardedDaemon_MultiFollowerKVForwardSkipsReadOnlyCandidate(t *testing.T
 	_ = getDelResp.Body.Close()
 	if getDelResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("primary GET deleted /kv/multi-fwd: status=%d want 404", getDelResp.StatusCode)
+	}
+}
+
+func TestShardedDaemon_FollowerKVForwardLargePayloadBase64(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	ports := reserveLoopbackAddrs(t, 9)
+	httpAddrs := []string{ports[0], ports[1], ports[2]}
+	raftAddrs := []string{ports[3], ports[4], ports[5]}
+	streamAddrs := []string{ports[6], ports[7], ports[8]}
+
+	peers := map[uint64]string{
+		1: raftAddrs[0],
+		2: raftAddrs[1],
+		3: raftAddrs[2],
+	}
+	peerStreamAddrs := map[uint64]string{
+		1: streamAddrs[0],
+		2: streamAddrs[1],
+		3: streamAddrs[2],
+	}
+	peerHTTPAddrs := map[uint64]string{
+		1: "http://" + httpAddrs[0],
+		2: "http://" + httpAddrs[1],
+		3: "http://" + httpAddrs[2],
+	}
+
+	const maxBody = int64(4 << 20) // 4 MiB -> base64 JSON is ~5.33 MiB (> 4 MiB + 1 MiB)
+	roles := []virtuallog.Role{virtuallog.RoleFollower, virtuallog.RolePrimary, virtuallog.RolePrimary}
+	nodes := make([]*Node, 3)
+	for i := 0; i < 3; i++ {
+		id := uint64(i + 1)
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:            ModeSelfHosted,
+			Role:            roles[i],
+			NodeID:          id,
+			DataDir:         filepath.Join(t.TempDir(), fmt.Sprintf("n%d", id)),
+			MultiRange:      true,
+			HTTPAddr:        httpAddrs[i],
+			RaftAddr:        raftAddrs[i],
+			P2PStreamAddr:   streamAddrs[i],
+			Peers:           peers,
+			PeerStreamAddrs: peerStreamAddrs,
+			PeerHTTPAddrs:   peerHTTPAddrs,
+			MaxBodyBytes:    maxBody,
+			TickInterval:    10 * time.Millisecond,
+			ElectionTick:    8,
+			HeartbeatTick:   1,
+			PollInterval:    15 * time.Millisecond,
+			DisableWALSync:  true,
+		})
+		if err != nil {
+			for j := 0; j < i; j++ {
+				_ = nodes[j].Close(context.Background())
+			}
+			t.Fatalf("NewNode(%d): %v", id, err)
+		}
+		nodes[i] = n
+	}
+	defer func() {
+		for _, n := range nodes {
+			if n != nil {
+				_ = n.Close(context.Background())
+			}
+		}
+	}()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		ok := true
+		for _, n := range nodes {
+			if st, err := n.Status(); err != nil || st.RangeCount != 1 {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	httpClient := &http.Client{Timeout: 15 * time.Second}
+
+	// Exact MaxBodyBytes (4 MiB) payload sent to RoleFollower node 1: base64 JSON
+	// expands to ~5.33 MiB (> maxBody + 1 MiB) and MUST succeed when forwarded!
+	payload := bytes.Repeat([]byte("A"), int(maxBody))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, nodes[0].HTTPURL()+"/kv/big-b64", bytes.NewReader(payload))
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("follower PUT 4 MiB /kv/big-b64: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("follower PUT 4 MiB /kv/big-b64 status=%d body=%s", resp.StatusCode, string(body))
+	}
+
+	getResp, err := httpClient.Get(nodes[0].HTTPURL() + "/kv/big-b64?consistency=linearizable")
+	if err != nil {
+		t.Fatalf("follower GET /kv/big-b64: %v", err)
+	}
+	got, _ := io.ReadAll(getResp.Body)
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || !bytes.Equal(got, payload) {
+		t.Fatalf("follower GET /kv/big-b64: status=%d len=%d want %d", getResp.StatusCode, len(got), len(payload))
+	}
+
+	// MaxBodyBytes + 1 byte PUT to follower MUST still be rejected with 413.
+	tooBig := bytes.Repeat([]byte("B"), int(maxBody)+1)
+	overReq, _ := http.NewRequestWithContext(ctx, http.MethodPut, nodes[0].HTTPURL()+"/kv/too-big", bytes.NewReader(tooBig))
+	overResp, err := httpClient.Do(overReq)
+	if err != nil {
+		t.Fatalf("follower PUT 4 MiB+1: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, overResp.Body)
+	_ = overResp.Body.Close()
+	if overResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("follower PUT 4 MiB+1 status=%d want 413", overResp.StatusCode)
+	}
+
+	// Direct /v1/ranges/kv-submit to primary with decoded Value > MaxBodyBytes
+	// (even though the base64 JSON fits under maxWireBytes) MUST be rejected with 413!
+	directBody, err := json.Marshal(rangeKVForwardRequest{
+		Key:            "too-big-direct",
+		Op:             "put",
+		Value:          tooBig,
+		IdempotencyKey: "idem-too-big-direct",
+		ExpectedEpoch:  1,
+	})
+	if err != nil {
+		t.Fatalf("marshal direct oversized kv-submit: %v", err)
+	}
+	directReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, nodes[1].HTTPURL()+"/v1/ranges/kv-submit", bytes.NewReader(directBody))
+	directReq.Header.Set("Content-Type", "application/json")
+	directResp, err := httpClient.Do(directReq)
+	if err != nil {
+		t.Fatalf("direct POST /v1/ranges/kv-submit 4 MiB+1: %v", err)
+	}
+	directRespBody, _ := io.ReadAll(directResp.Body)
+	_ = directResp.Body.Close()
+	if directResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("direct POST /v1/ranges/kv-submit 4 MiB+1 status=%d body=%s want 413", directResp.StatusCode, string(directRespBody))
 	}
 }
 

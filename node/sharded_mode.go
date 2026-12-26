@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -32,12 +33,13 @@ import (
 )
 
 const (
-	headerRangeAdminHop       = "X-TreeDB-Range-Admin-Hop"
-	headerRangeKVHop          = "X-TreeDB-Range-KV-Hop"
-	defaultReconcilePassWait  = 2 * time.Second
-	errCodeConflict           = "conflict"
-	errCodeRangeEpochMismatch = "range_epoch_mismatch"
-	errCodeNotImplemented     = "not_implemented"
+	headerRangeAdminHop          = "X-TreeDB-Range-Admin-Hop"
+	headerRangeKVHop             = "X-TreeDB-Range-KV-Hop"
+	defaultReconcilePassWait     = 2 * time.Second
+	mergeSourceDrainProbeTimeout = 500 * time.Millisecond
+	errCodeConflict              = "conflict"
+	errCodeRangeEpochMismatch    = "range_epoch_mismatch"
+	errCodeNotImplemented        = "not_implemented"
 )
 
 type rangesListResponse struct {
@@ -401,7 +403,10 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 
 		if !isMergeRetiredLocally() {
 			if rh := n.rangeMgr.Host(m.RangeID); rh != nil {
-				if _, syncErr := rh.SyncOnce(ctx); syncErr != nil {
+				drainCtx, drainCancel := mergeDrainProbeContext(ctx)
+				_, syncErr := rh.SyncOnce(drainCtx)
+				drainCancel()
+				if syncErr != nil {
 					recordErr(syncErr)
 					continue
 				}
@@ -462,13 +467,24 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 		epochBehind := host.RangeEpoch() < desc.RangeEpoch
 		if boundsChanged || epochBehind {
 			if _, syncErr := host.SyncOnce(ctx); syncErr != nil {
-				// If a restarted lagging replica hit ErrRightRangeNotDrained
-				// because the retired merge source was not mounted at startup,
-				// transiently reopen and drain that merge source from its
-				// persisted LocalRangeMeta so MergeBarrier can apply cleanly.
+				// If a lagging replica hit ErrRightRangeNotDrained because the
+				// retired merge source is behind or was not mounted at startup,
+				// first try a bounded Raft drain of the merge source; if peers
+				// have already retired and unmounted that source, fall back to
+				// streaming the surviving merged range snapshot from a live peer.
 				if errors.Is(syncErr, virtuallog.ErrRightRangeNotDrained) {
-					if reopenErr := n.reopenAndDrainMissingMergeSource(ctx, desc, syncErr); reopenErr == nil {
+					origDrainErr := syncErr
+					drainCtx, drainCancel := mergeDrainProbeContext(ctx)
+					reopenErr := n.reopenAndDrainMissingMergeSource(drainCtx, desc, origDrainErr)
+					drainCancel()
+					if reopenErr == nil {
 						_, syncErr = host.SyncOnce(ctx)
+					}
+					if syncErr != nil && ctx.Err() == nil && (reopenErr != nil || errors.Is(syncErr, virtuallog.ErrRightRangeNotDrained)) {
+						if recoveredHost, recErr := n.recoverMergedRangeFromPeerSnapshot(ctx, desc, origDrainErr); recErr == nil && recoveredHost != nil {
+							host = recoveredHost
+							syncErr = nil
+						}
 					}
 				}
 				if syncErr != nil {
@@ -555,8 +571,18 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 		}
 		host, merr := n.rangeMgr.MountRange(ctx, mcfg)
 		if merr != nil && errors.Is(merr, virtuallog.ErrRightRangeNotDrained) {
-			if drainErr := n.reopenAndDrainMissingMergeSource(ctx, desc, merr); drainErr == nil {
+			origDrainErr := merr
+			drainCtx, drainCancel := mergeDrainProbeContext(ctx)
+			drainErr := n.reopenAndDrainMissingMergeSource(drainCtx, desc, origDrainErr)
+			drainCancel()
+			if drainErr == nil {
 				host, merr = n.rangeMgr.MountRange(ctx, mcfg)
+			}
+			if merr != nil && ctx.Err() == nil && (drainErr != nil || errors.Is(merr, virtuallog.ErrRightRangeNotDrained)) {
+				if recoveredHost, recErr := n.recoverMergedRangeFromPeerSnapshot(ctx, desc, origDrainErr); recErr == nil && recoveredHost != nil {
+					host = recoveredHost
+					merr = nil
+				}
 			}
 		}
 		if merr != nil {
@@ -570,8 +596,18 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 			if needsSync {
 				if _, syncErr := host.SyncOnce(ctx); syncErr != nil {
 					if errors.Is(syncErr, virtuallog.ErrRightRangeNotDrained) {
-						if drainErr := n.reopenAndDrainMissingMergeSource(ctx, desc, syncErr); drainErr == nil {
+						origDrainErr := syncErr
+						drainCtx, drainCancel := mergeDrainProbeContext(ctx)
+						drainErr := n.reopenAndDrainMissingMergeSource(drainCtx, desc, origDrainErr)
+						drainCancel()
+						if drainErr == nil {
 							_, syncErr = host.SyncOnce(ctx)
+						}
+						if syncErr != nil && ctx.Err() == nil && (drainErr != nil || errors.Is(syncErr, virtuallog.ErrRightRangeNotDrained)) {
+							if recoveredHost, recErr := n.recoverMergedRangeFromPeerSnapshot(ctx, desc, origDrainErr); recErr == nil && recoveredHost != nil {
+								host = recoveredHost
+								syncErr = nil
+							}
 						}
 					}
 					if syncErr != nil {
@@ -716,6 +752,166 @@ func (n *Node) reopenAndDrainMissingMergeSource(ctx context.Context, surviving r
 	_, syncErr := tmpHost.SyncOnce(ctx)
 	_ = tmpHost.Close()
 	return syncErr
+}
+
+// mergeDrainProbeContext bounds a speculative drain probe of a retired merge
+// source when ctx has enough remaining budget for a subsequent surviving-range
+// P2P snapshot recovery fallback.
+func mergeDrainProbeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), mergeSourceDrainProbeTimeout)
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= mergeSourceDrainProbeTimeout+250*time.Millisecond {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, mergeSourceDrainProbeTimeout)
+}
+
+func (n *Node) peerStreamAddrsForRange(desc rangedir.RangeDescriptor) []string {
+	if len(n.cfg.PeerStreamAddrs) == 0 {
+		return nil
+	}
+	seenNode := make(map[uint64]struct{}, len(desc.Voters)+len(desc.Learners)+2)
+	seenAddr := make(map[string]struct{}, len(n.cfg.PeerStreamAddrs))
+	out := make([]string, 0, len(desc.Voters))
+	addNode := func(id uint64) {
+		if id == 0 || id == n.cfg.NodeID {
+			return
+		}
+		if _, dup := seenNode[id]; dup {
+			return
+		}
+		seenNode[id] = struct{}{}
+		addr := strings.TrimSpace(n.cfg.PeerStreamAddrs[id])
+		if addr == "" {
+			return
+		}
+		if _, dup := seenAddr[addr]; dup {
+			return
+		}
+		seenAddr[addr] = struct{}{}
+		out = append(out, addr)
+	}
+	addNode(desc.LeaseholderNodeID)
+	if n.rangeMgr != nil {
+		addNode(n.rangeMgr.RangeLeaderID(desc.RangeID))
+	}
+	for _, id := range desc.Voters {
+		addNode(id)
+	}
+	for _, id := range desc.Learners {
+		addNode(id)
+	}
+	return out
+}
+
+func (n *Node) retireLocalRangeMetaAfterSnapshot(rightPartID string, surviving rangedir.RangeDescriptor) {
+	if rightPartID == "" || n.rangeMgr == nil || n.rangeMgr.DB() == nil {
+		return
+	}
+	meta, found, err := virtuallog.ReadLocalRangeMeta(n.rangeMgr.DB(), rightPartID)
+	if err != nil {
+		return
+	}
+	if !found {
+		meta = virtuallog.LocalRangeMeta{PartitionID: rightPartID}
+	}
+	mergedDesc := virtuallog.RangeBoundsDescriptor{
+		PartitionID: surviving.PartitionID(),
+		RangeID:     uint64(surviving.RangeID),
+		Bounds: replication.RangeBounds{
+			StartKey: append([]byte(nil), surviving.StartKey...),
+			EndKey:   append([]byte(nil), surviving.EndKey...),
+		},
+		RangeEpoch: surviving.RangeEpoch,
+	}
+	meta.RangeEpoch = surviving.RangeEpoch
+	meta.Retired = true
+	meta.FrozenForMerge = nil
+	meta.PendingSplit = nil
+	meta.PendingMerge = nil
+	meta.MergedInto = &mergedDesc
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return
+	}
+	key := []byte(replication.SystemRangePrefix + rightPartID + "/\x00meta")
+	_ = n.rangeMgr.DB().Set(key, raw)
+}
+
+// recoverMergedRangeFromPeerSnapshot recovers a lagging replica that hit
+// ErrRightRangeNotDrained after live peers already unmounted the retired merge
+// source. Live peers still serve the surviving merged range [desc.StartKey,
+// desc.EndKey) at desc.RangeEpoch over P2PRangeStreamServer, whose snapshot
+// cut already contains all committed pre-merge right-range keys, post-merge
+// keys, and the surviving range's post-merge watermark and LocalRangeMeta.
+func (n *Node) recoverMergedRangeFromPeerSnapshot(
+	ctx context.Context,
+	desc rangedir.RangeDescriptor,
+	drainErr error,
+) (*virtuallog.PartitionHost, error) {
+	peerAddrs := n.peerStreamAddrsForRange(desc)
+	if len(peerAddrs) == 0 {
+		return nil, fmt.Errorf("%w: no remote peer stream addresses available for surviving range %d", drainErr, desc.RangeID)
+	}
+	rightPartID, _ := extractMissingMergeRightPartitionID(drainErr)
+
+	// Unmount the surviving range (and any lingering local right merge source)
+	// WITHOUT purging keys so no mounted PartitionHost concurrently mutates
+	// [desc.StartKey, desc.EndKey) during atomic range snapshot installation.
+	if n.rangeMgr.Host(desc.RangeID) != nil {
+		if err := n.rangeMgr.UnmountRange(ctx, desc.RangeID); err != nil {
+			return nil, err
+		}
+	}
+	if rightID, ok := parseRangeIDFromPart(rightPartID); ok && n.rangeMgr.Host(rightID) != nil {
+		if err := n.rangeMgr.UnmountRange(ctx, rightID); err != nil {
+			return nil, err
+		}
+	}
+
+	var lastErr error
+	installed := false
+	for _, peerAddr := range peerAddrs {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if _, err := n.rangeMgr.PullRangeSnapshotFromPeer(ctx, peerAddr, desc, nil); err == nil {
+			installed = true
+			break
+		} else {
+			lastErr = err
+		}
+	}
+	if !installed {
+		if lastErr == nil {
+			lastErr = drainErr
+		}
+		return nil, fmt.Errorf("node: recover merged range %d from peer snapshot: %w", desc.RangeID, lastErr)
+	}
+
+	n.retireLocalRangeMetaAfterSnapshot(rightPartID, desc)
+
+	role := n.rangeMountRole(desc)
+	isLearner := slices.Contains(desc.Learners, n.cfg.NodeID)
+	host, err := n.rangeMgr.MountRange(ctx, MountRangeConfig{
+		Descriptor:       desc,
+		Role:             role,
+		AutoStartTailing: role == virtuallog.RoleFollower,
+		Join:             isLearner,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if host != nil {
+		if ps, ok := host.PendingSplitBarrier(); ok && desc.RangeEpoch >= ps.NextRangeEpoch {
+			_ = host.MarkSplitPublished(ctx, desc.RangeEpoch)
+		}
+		if pm, ok := host.PendingMergeBarrier(); ok && desc.RangeEpoch >= pm.NextRangeEpoch {
+			_ = host.MarkMergePublished(ctx, desc.RangeEpoch)
+		}
+	}
+	return host, nil
 }
 
 func extractMissingMergeRightPartitionID(err error) (string, bool) {
@@ -1561,7 +1757,22 @@ func (n *Node) handleV1RangesKVSubmit(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
 		return
 	}
-	rawBody, err := n.readRawAdminBody(w, r, n.cfg.MaxBodyBytes+defaultAdminMaxBodyBytes)
+	maxValBytes := n.cfg.MaxBodyBytes
+	if maxValBytes <= 0 {
+		maxValBytes = defaultMaxBodyBytes
+	}
+	// forwardMultiRangeKV JSON-encodes Value []byte as base64 (~4/3x expansion).
+	// Allow base64(maxValBytes) plus JSON envelope overhead on the wire (with
+	// int64 overflow protection), then enforce len(req.Value) <= maxValBytes
+	// after decoding.
+	const kvForwardOverhead = int64(defaultAdminMaxBodyBytes)
+	var maxWireBytes int64
+	if maxValBytes > ((math.MaxInt64-kvForwardOverhead-4)/4)*3 {
+		maxWireBytes = math.MaxInt64
+	} else {
+		maxWireBytes = ((maxValBytes+2)/3)*4 + kvForwardOverhead
+	}
+	rawBody, err := n.readRawAdminBody(w, r, maxWireBytes)
 	if err != nil {
 		writeBodyDecodeError(w, err)
 		return
@@ -1569,6 +1780,10 @@ func (n *Node) handleV1RangesKVSubmit(w http.ResponseWriter, r *http.Request) {
 	var req rangeKVForwardRequest
 	if err := decodeSingleJSON(rawBody, &req); err != nil {
 		writeBodyDecodeError(w, err)
+		return
+	}
+	if int64(len(req.Value)) > maxValBytes {
+		writeAPIError(w, http.StatusRequestEntityTooLarge, errCodeInvalidRequest, "request body too large")
 		return
 	}
 	if req.Key == "" || strings.TrimSpace(req.IdempotencyKey) == "" {
