@@ -120,6 +120,34 @@ func TestMergeCompositeEncoded_BitIdenticalToMergeCompositeCRDT(t *testing.T) {
 	if _, _, _, err := MergeEncoded(ConflictPolicyCRDT, rawA, append(bytes.Clone(rawB), 0x00), &sc); err == nil {
 		t.Fatalf("expected error on trailing bytes")
 	}
+
+	// Verify merged outputs are compact (result-sized, not oversized by superseded inputs).
+	largeLive := crdt.EncodeWholeRow(crdt.WholeRowLWW{Stamp: st1, Payload: bytes.Repeat([]byte("A"), 16<<10)})
+	tombstone := crdt.EncodeWholeRow(crdt.WholeRowLWW{Stamp: st2, Deleted: true})
+	for _, tc := range []struct {
+		name string
+		sc   *crdt.MergeScratch
+	}{{"with_scratch", &sc}, {"nil_scratch", nil}} {
+		out, _, _, err := MergeEncoded(ConflictPolicyCRDT, largeLive, tombstone, tc.sc)
+		if err != nil {
+			t.Fatalf("WholeRow tombstone merge (%s): %v", tc.name, err)
+		}
+		if cap(out) > len(out)+64 {
+			t.Fatalf("WholeRow tombstone merge (%s) retained oversized buffer: len=%d cap=%d", tc.name, len(out), cap(out))
+		}
+		bigComp := EncodeCompositeCRDT(CompositeCRDT{
+			Fields: crdt.NewFieldLWW(map[string][]byte{"blob": bytes.Repeat([]byte("B"), 16<<10)}, st1),
+		})
+		delFields := crdt.FieldLWWEnvelope{RowDeleteStamp: st2}
+		delComp := EncodeCompositeCRDT(CompositeCRDT{Fields: delFields})
+		compOut, _, _, err := MergeEncoded(ConflictPolicyCRDT, bigComp, delComp, tc.sc)
+		if err != nil {
+			t.Fatalf("Composite delete merge (%s): %v", tc.name, err)
+		}
+		if cap(compOut) > len(compOut)+64 {
+			t.Fatalf("Composite delete merge (%s) retained oversized buffer: len=%d cap=%d", tc.name, len(compOut), cap(compOut))
+		}
+	}
 }
 
 func BenchmarkMergeEncoded_CompositeCRDT_WithScratch(b *testing.B) {

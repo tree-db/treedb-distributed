@@ -194,4 +194,38 @@ func TestMergeScratchDecode_OversizedDetachesBankAndErrorClears(t *testing.T) {
 	if cap(sc.decodeORBank[0].elemBuf) > mergeScratchMaxRetainBytes {
 		t.Fatalf("expected ORSet bank 0 elemBuf capped, got cap=%d", cap(sc.decodeORBank[0].elemBuf))
 	}
+
+	// Trailing-byte error on ORSet bank 1 must clear entries/tags/removed.
+	var errO ORSet
+	errO.Add(bytes.Repeat([]byte("Z"), 4096), st)
+	rawErrO := append(EncodeORSet(errO), 0x00)
+	if _, err := sc.DecodeORSet(rawErrO); err == nil {
+		t.Fatalf("expected error on trailing-byte ORSet")
+	}
+	for i, e := range sc.decodeORBank[1].entries {
+		if e.Element != nil || e.Tags != nil {
+			t.Fatalf("expected ORSet bank 1 entry[%d] cleared after error, got %+v", i, e)
+		}
+	}
+
+	// Trailing-byte error on PN-counter with large non-interned RegionID must clear slots.
+	var smallC PNCounter
+	smallC.Add("us-east", 1, 5)
+	if _, err := sc.DecodePNCounter(EncodePNCounter(smallC)); err != nil {
+		t.Fatalf("warm DecodePNCounter: %v", err)
+	}
+	if _, err := sc.DecodePNCounter(EncodePNCounter(smallC)); err != nil {
+		t.Fatalf("warm DecodePNCounter 2: %v", err)
+	}
+	var bigRegionC PNCounter
+	bigRegionC.Add(string(bytes.Repeat([]byte("R"), mergeScratchMaxInternBytes+64)), 1, 9)
+	rawErrC := append(EncodePNCounter(bigRegionC), 0x00)
+	if _, err := sc.DecodePNCounter(rawErrC); err == nil {
+		t.Fatalf("expected error on trailing-byte PNCounter")
+	}
+	for i, sl := range sc.decodeSlotBank[0] {
+		if sl.RegionID != "" || sl.NodeID != 0 {
+			t.Fatalf("expected PNCounter bank 0 slot[%d] cleared after error, got %+v", i, sl)
+		}
+	}
 }

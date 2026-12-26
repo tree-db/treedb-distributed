@@ -220,7 +220,56 @@ type MergeScratch struct {
 	orIdx           uint8
 	decodeORBank    [2]orSetScratchBank
 	decodeORIdx     uint8
+	encBuf          []byte
+	subEncBuf       []byte
 	strIntern       map[string]string
+}
+
+// TakeEncodeBuf returns a reset reusable byte buffer from s for assembling a
+// wire encoding before copying the exact-sized result via bytes.Clone. Callers
+// should return the grown slice via PutEncodeBuf.
+func (s *MergeScratch) TakeEncodeBuf() []byte {
+	if s == nil {
+		return nil
+	}
+	b := s.encBuf[:0]
+	s.encBuf = nil
+	return b
+}
+
+// PutEncodeBuf returns a byte buffer previously obtained from TakeEncodeBuf,
+// retaining it only when its capacity is within the scratch retention cap.
+func (s *MergeScratch) PutEncodeBuf(b []byte) {
+	if s == nil || cap(b) > mergeScratchMaxRetainBytes {
+		return
+	}
+	s.encBuf = b[:0]
+}
+
+// TakeEncodeBufs returns a pair of reset reusable byte buffers from s for
+// two-stage wire encodings (outer frame + inner section). Callers should return
+// them via PutEncodeBufs.
+func (s *MergeScratch) TakeEncodeBufs() (dst, sub []byte) {
+	if s == nil {
+		return nil, nil
+	}
+	dst, sub = s.encBuf[:0], s.subEncBuf[:0]
+	s.encBuf, s.subEncBuf = nil, nil
+	return dst, sub
+}
+
+// PutEncodeBufs returns byte buffers previously obtained from TakeEncodeBufs,
+// retaining each only when its capacity is within the scratch retention cap.
+func (s *MergeScratch) PutEncodeBufs(dst, sub []byte) {
+	if s == nil {
+		return
+	}
+	if cap(dst) <= mergeScratchMaxRetainBytes {
+		s.encBuf = dst[:0]
+	}
+	if cap(sub) <= mergeScratchMaxRetainBytes {
+		s.subEncBuf = sub[:0]
+	}
 }
 
 func (s *MergeScratch) internString(raw []byte) string {
