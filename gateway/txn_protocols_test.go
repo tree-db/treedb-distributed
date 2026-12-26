@@ -1119,4 +1119,84 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 			t.Fatalf("SELECT id='c' = %+v, want val='world'", sel)
 		}
 	})
+
+	t.Run("CreateTableUniqueConstraints_and_TypedPKNormalization", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, nil)
+		pgSrv, sqlDB, err := gateway.NewDistributedPGServer(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedPGServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() {
+			_ = pgSrv.Close()
+			_ = ln.Close()
+			_ = sqlDB.Close()
+		}()
+		go func() { _ = pgSrv.Serve(ln) }()
+
+		c := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c.Close() }()
+
+		// 1. Inline column UNIQUE + table-level composite UNIQUE + duplicate NULLs allowed.
+		if res := c.SimpleQuery(`CREATE TABLE uq_users (id TEXT PRIMARY KEY, email TEXT UNIQUE, a TEXT, b TEXT, CONSTRAINT uq_ab UNIQUE (a, b))`); res.err != nil {
+			t.Fatalf("CREATE TABLE uq_users: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO uq_users (id, email, a, b) VALUES ('1', 'x@example.com', 'k1', 'v1')`); res.err != nil {
+			t.Fatalf("INSERT row 1: %v", res.err)
+		}
+		// Duplicate inline UNIQUE email -> 23505.
+		if res := c.SimpleQuery(`INSERT INTO uq_users (id, email, a, b) VALUES ('2', 'x@example.com', 'k2', 'v2')`); res.err == nil || !strings.Contains(res.err.Error(), "23505") {
+			t.Fatalf("expected 23505 on duplicate inline UNIQUE email, got: %+v", res)
+		}
+		// Duplicate table-level UNIQUE (a, b) -> 23505.
+		if res := c.SimpleQuery(`INSERT INTO uq_users (id, email, a, b) VALUES ('3', 'y@example.com', 'k1', 'v1')`); res.err == nil || !strings.Contains(res.err.Error(), "23505") {
+			t.Fatalf("expected 23505 on duplicate table-level UNIQUE (a, b), got: %+v", res)
+		}
+		// Multiple NULLs are allowed in UNIQUE columns per SQL standard.
+		if res := c.SimpleQuery(`INSERT INTO uq_users (id, email, a, b) VALUES ('4', NULL, 'k4', NULL)`); res.err != nil {
+			t.Fatalf("INSERT NULL unique row 4: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO uq_users (id, email, a, b) VALUES ('5', NULL, 'k4', NULL)`); res.err != nil {
+			t.Fatalf("INSERT duplicate NULL unique row 5: %v", res.err)
+		}
+		// UPDATE colliding on inline UNIQUE email -> 23505.
+		if res := c.SimpleQuery(`UPDATE uq_users SET email = 'x@example.com' WHERE id = '4'`); res.err == nil || !strings.Contains(res.err.Error(), "23505") {
+			t.Fatalf("expected 23505 on UPDATE duplicate UNIQUE email, got: %+v", res)
+		}
+
+		// 2. Typed INT primary key normalization (1 == 01, invalid 'abc' -> 22P02).
+		if res := c.SimpleQuery(`CREATE TABLE int_pk (id INT PRIMARY KEY, name TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE int_pk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO int_pk (id, name) VALUES (1, 'one')`); res.err != nil {
+			t.Fatalf("INSERT id=1: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO int_pk (id, name) VALUES (01, 'dup-one')`); res.err == nil || !strings.Contains(res.err.Error(), "23505") {
+			t.Fatalf("expected 23505 for INSERT id=01 after id=1, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO int_pk (id, name) VALUES ('abc', 'bad')`); res.err == nil || !strings.Contains(res.err.Error(), "22P02") {
+			t.Fatalf("expected 22P02 for INSERT id='abc', got: %+v", res)
+		}
+		sel := c.SimpleQuery(`SELECT id, name FROM int_pk WHERE id = 01`)
+		if sel.err != nil || len(sel.rows) != 1 || sel.rows[0][0] != "1" || sel.rows[0][1] != "one" {
+			t.Fatalf("SELECT WHERE id = 01 = %+v, want [(1, one)]", sel)
+		}
+		if res := c.SimpleQuery(`UPDATE int_pk SET name = 'updated' WHERE id = 01`); res.err != nil {
+			t.Fatalf("UPDATE WHERE id = 01: %v", res.err)
+		}
+		selUpd := c.SimpleQuery(`SELECT name FROM int_pk WHERE id = 1`)
+		if selUpd.err != nil || len(selUpd.rows) != 1 || selUpd.rows[0][0] != "updated" {
+			t.Fatalf("SELECT after UPDATE WHERE id = 01 = %+v, want [('updated')]", selUpd)
+		}
+		if res := c.SimpleQuery(`DELETE FROM int_pk WHERE id = 01`); res.err != nil {
+			t.Fatalf("DELETE WHERE id = 01: %v", res.err)
+		}
+		selDel := c.SimpleQuery(`SELECT id FROM int_pk WHERE id = 1`)
+		if selDel.err != nil || len(selDel.rows) != 0 {
+			t.Fatalf("SELECT after DELETE WHERE id = 01 = %+v, want 0 rows", selDel)
+		}
+	})
 }

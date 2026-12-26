@@ -712,7 +712,7 @@ func TestPGWire_DistributedSQLConnector_LocalityAndConflictPolicyDDL(t *testing.
 		code TEXT UNIQUE,
 		amount NUMERIC(10, 2) CHECK (amount > 0),
 		FOREIGN KEY (acct_id) REFERENCES accounts(id),
-		UNIQUE (code, amount),
+		UNIQUE (code, acct_id),
 		CHECK (amount < 100000),
 		CONSTRAINT uq_code UNIQUE (code)
 	)`); res.err != nil {

@@ -652,7 +652,11 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 	if sel.whereCol != "" && sel.whereIsNull {
 		// In SQL three-valued logic, `col = NULL` evaluates to UNKNOWN (never matches any row).
 	} else if sel.whereCol != "" && strings.EqualFold(sel.whereCol, def.PKCol) {
-		key := sqlRowKey(def.Name, sel.whereVal)
+		normPK, nerr := normalizeTypedPKValue(def, sel.whereVal)
+		if nerr != nil {
+			return nil, nerr
+		}
+		key := sqlRowKey(def.Name, normPK)
 		var (
 			raw   []byte
 			found bool
@@ -987,7 +991,12 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 			}
 		}
 	}
-	pk := *pkPtr
+	pkLower := strings.ToLower(def.PKCol)
+	pk, nerr := normalizeTypedPKValue(def, *pkPtr)
+	if nerr != nil {
+		return 0, nerr
+	}
+	row[pkLower] = &pk
 	key := sqlRowKey(def.Name, pk)
 	if _, exists, gerr := tx.Get(ctx, key); gerr != nil {
 		return 0, gerr
@@ -1049,6 +1058,11 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 	if whereIsNull {
 		return 0, nil
 	}
+	normWherePK, nerr := normalizeTypedPKValue(def, whereVal)
+	if nerr != nil {
+		return 0, nerr
+	}
+	whereVal = normWherePK
 	oldKey := sqlRowKey(def.Name, whereVal)
 	raw, found, err := tx.Get(ctx, oldKey)
 	if err != nil {
@@ -1079,7 +1093,12 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 		if pkSet.isNull || pkSet.val == "" {
 			return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateNotNullViolation, Message: "primary key cannot be empty"}
 		}
-		newPK = pkSet.val
+		normNewPK, nerr := normalizeTypedPKValue(def, pkSet.val)
+		if nerr != nil {
+			return 0, nerr
+		}
+		newPK = normNewPK
+		newRow[pkLower] = &newPK
 	}
 	for _, col := range def.Columns {
 		colLower := strings.ToLower(col)
@@ -1191,7 +1210,11 @@ func (c *distributedSQLConn) execDelete(ctx context.Context, tx *txn.Coordinator
 	if whereIsNull {
 		return 0, nil
 	}
-	key := sqlRowKey(def.Name, whereVal)
+	normWherePK, nerr := normalizeTypedPKValue(def, whereVal)
+	if nerr != nil {
+		return 0, nerr
+	}
+	key := sqlRowKey(def.Name, normWherePK)
 	raw, exists, gerr := tx.Get(ctx, key)
 	if gerr != nil {
 		return 0, gerr
@@ -1534,6 +1557,23 @@ func canonicalizeUniqueIndexValue(colName, colType, raw string) (string, error) 
 	}
 }
 
+func normalizeTypedPKValue(def *sqlTableDef, raw string) (string, error) {
+	if def == nil {
+		return raw, nil
+	}
+	pkLower := strings.ToLower(def.PKCol)
+	colType := ""
+	if def.ColumnTypes != nil {
+		colType = def.ColumnTypes[pkLower]
+	}
+	switch colType {
+	case "int", "bool", "uuid", "real", "float", "numeric", "char":
+		return canonicalizeUniqueIndexValue(pkLower, colType, raw)
+	default:
+		return raw, nil
+	}
+}
+
 func sqlUniqueIndexKey(def *sqlTableDef, indexName string, cols []string, row map[string]*string) ([]byte, bool, error) {
 	var b strings.Builder
 	b.WriteString("sql_uidx/")
@@ -1692,6 +1732,7 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 	var cols []string
 	colTypes := make(map[string]string)
 	var notNullCols map[string]bool
+	var rawUniques []sqlUniqueIndexDef
 	var pk string
 	for _, part := range splitTopLevelCommas(body) {
 		clean := strings.TrimSpace(part)
@@ -1714,6 +1755,13 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 						}
 					}
 					pk = tablePK
+				}
+				uName, uCols, uErr := extractTableUniqueCols(clean)
+				if uErr != nil {
+					return nil, false, uErr
+				}
+				if len(uCols) > 0 {
+					rawUniques = append(rawUniques, sqlUniqueIndexDef{Name: uName, Columns: uCols})
 				}
 				continue
 			}
@@ -1743,6 +1791,9 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 			}
 			pk = colName
 		}
+		if hasTokenSeq(restTokens, "UNIQUE") {
+			rawUniques = append(rawUniques, sqlUniqueIndexDef{Columns: []string{colName}})
+		}
 	}
 	if len(cols) == 0 {
 		return nil, false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "CREATE TABLE requires >= 1 column"}
@@ -1750,7 +1801,38 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 	if pk == "" {
 		pk = cols[0]
 	}
-	return &sqlTableDef{Name: name, Columns: cols, ColumnTypes: colTypes, NotNullCols: notNullCols, PKCol: pk}, ifNotExists, nil
+	var uniqueIndexes []sqlUniqueIndexDef
+	if len(rawUniques) > 0 {
+		usedNames := make(map[string]bool, len(rawUniques))
+		for _, u := range rawUniques {
+			// Skip redundant single-column UNIQUE on the primary key column.
+			if len(u.Columns) == 1 && u.Columns[0] == pk {
+				continue
+			}
+			for _, uCol := range u.Columns {
+				if !slices.Contains(cols, uCol) {
+					return nil, false, &tdbsql.SQLStateError{
+						Code:    "42703",
+						Message: fmt.Sprintf("column %q referenced in UNIQUE constraint does not exist", uCol),
+					}
+				}
+			}
+			idxName := u.Name
+			if idxName == "" {
+				idxName = fmt.Sprintf("%s_%s_key", name, strings.Join(u.Columns, "_"))
+			}
+			baseName := idxName
+			for suffix := 1; usedNames[idxName]; suffix++ {
+				idxName = fmt.Sprintf("%s_%d", baseName, suffix)
+			}
+			usedNames[idxName] = true
+			uniqueIndexes = append(uniqueIndexes, sqlUniqueIndexDef{
+				Name:    idxName,
+				Columns: u.Columns,
+			})
+		}
+	}
+	return &sqlTableDef{Name: name, Columns: cols, ColumnTypes: colTypes, NotNullCols: notNullCols, PKCol: pk, UniqueIndexes: uniqueIndexes}, ifNotExists, nil
 }
 
 func leadingIdentWord(s string) string {
@@ -1918,6 +2000,69 @@ func parseDeclaredColumnTypeFamily(rest string) string {
 	default:
 		return joined
 	}
+}
+
+func extractTableUniqueCols(clause string) (string, []string, error) {
+	tokens := sqlUpperWordTokens(clause)
+	if !hasTokenSeq(tokens, "UNIQUE") {
+		return "", nil, nil
+	}
+	var constraintName string
+	if strings.EqualFold(leadingIdentWord(clause), "CONSTRAINT") {
+		rest := strings.TrimSpace(clause[len("CONSTRAINT"):])
+		constraintName, _ = extractLeadingColumnIdentAndRest(rest)
+	}
+	uqIdx := indexFoldASCII(clause, "UNIQUE")
+	if uqIdx < 0 {
+		return "", nil, nil
+	}
+	afterUQ := clause[uqIdx:]
+	openPos := strings.IndexByte(afterUQ, '(')
+	if openPos < 0 {
+		return "", nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed table-level UNIQUE constraint"}
+	}
+	depth := 0
+	closePos := -1
+	inQuote := false
+	for i := openPos; i < len(afterUQ); i++ {
+		c := afterUQ[i]
+		if c == '"' {
+			if inQuote && i+1 < len(afterUQ) && afterUQ[i+1] == '"' {
+				i++
+				continue
+			}
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote {
+			continue
+		}
+		if c == '(' {
+			depth++
+		} else if c == ')' {
+			depth--
+			if depth == 0 {
+				closePos = i
+				break
+			}
+		}
+	}
+	if closePos <= openPos {
+		return "", nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "unclosed '(' in UNIQUE constraint"}
+	}
+	parts := splitTopLevelCommas(afterUQ[openPos+1 : closePos])
+	cols := make([]string, 0, len(parts))
+	for _, p := range parts {
+		col, _ := extractLeadingColumnIdentAndRest(p)
+		if col == "" {
+			return "", nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "empty column in UNIQUE constraint"}
+		}
+		cols = append(cols, col)
+	}
+	if len(cols) == 0 {
+		return "", nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "UNIQUE constraint requires >= 1 column"}
+	}
+	return constraintName, cols, nil
 }
 
 func extractTablePrimaryKeyCol(clause string) (string, error) {
