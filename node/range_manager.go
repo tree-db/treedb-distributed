@@ -901,20 +901,27 @@ func (rm *RangeManager) handleSplitApplied(parentID rangedir.RangeID, left, righ
 	}()
 }
 
-// UpdateRangeEpoch updates the structural RangeEpoch on a mounted range host.
+// UpdateRangeEpoch updates the structural RangeEpoch on a mounted range host,
+// rejecting updates that would roll back either the manager's or the host's
+// current epoch.
 func (rm *RangeManager) UpdateRangeEpoch(rangeID rangedir.RangeID, newEpoch uint64) error {
 	rm.mu.Lock()
+	defer rm.mu.Unlock()
 	mr, ok := rm.rangesByID[rangeID]
 	if !ok {
-		rm.mu.Unlock()
 		return tcp.ErrRangeNotFound
 	}
-	mr.desc.RangeEpoch = newEpoch
-	host := mr.host
-	rm.mu.Unlock()
-	if host != nil {
-		host.SetRangeEpoch(newEpoch)
+	if newEpoch < mr.desc.RangeEpoch {
+		return fmt.Errorf("%w: range %d cannot roll back epoch %d -> %d",
+			rangedir.ErrStaleRangeEpoch, rangeID, mr.desc.RangeEpoch, newEpoch)
 	}
+	if mr.host != nil {
+		if curEpoch, ok := mr.host.SetRangeEpochIfAtLeast(newEpoch); !ok {
+			return fmt.Errorf("%w: range %d cannot roll back epoch %d -> %d",
+				rangedir.ErrStaleRangeEpoch, rangeID, curEpoch, newEpoch)
+		}
+	}
+	mr.desc.RangeEpoch = newEpoch
 	return nil
 }
 
@@ -931,23 +938,19 @@ func (rm *RangeManager) UpdateRangeBounds(rangeID rangedir.RangeID, startKey, en
 	}
 
 	rm.mu.Lock()
+	defer rm.mu.Unlock()
 	mr, ok := rm.rangesByID[rangeID]
 	if !ok {
-		rm.mu.Unlock()
 		return tcp.ErrRangeNotFound
 	}
-	if newEpoch > 0 {
-		if newEpoch < mr.desc.RangeEpoch || (mr.host != nil && newEpoch < mr.host.RangeEpoch()) {
-			rm.mu.Unlock()
-			return fmt.Errorf("%w: range %d cannot roll back epoch %d -> %d",
-				rangedir.ErrStaleRangeEpoch, rangeID, mr.desc.RangeEpoch, newEpoch)
-		}
+	if newEpoch > 0 && newEpoch < mr.desc.RangeEpoch {
+		return fmt.Errorf("%w: range %d cannot roll back epoch %d -> %d",
+			rangedir.ErrStaleRangeEpoch, rangeID, mr.desc.RangeEpoch, newEpoch)
 	}
 	oldStart := mr.desc.StartKey
 	oldEnd := mr.desc.EndKey
 	rm.activeSpans.remove(oldStart, rangeID)
-	insertPos, conflict, overlaps := rm.activeSpans.findOverlap(nextBounds.StartKey, nextBounds.EndKey)
-	if overlaps {
+	restoreOld := func() {
 		restorePos := rm.activeSpans.searchStart(oldStart)
 		rm.activeSpans.insertAt(restorePos, rangeSpanEntry{
 			startKey: oldStart,
@@ -955,10 +958,20 @@ func (rm *RangeManager) UpdateRangeBounds(rangeID rangedir.RangeID, startKey, en
 			rangeID:  rangeID,
 			state:    rangeSpanMounted,
 		})
-		rm.mu.Unlock()
+	}
+	insertPos, conflict, overlaps := rm.activeSpans.findOverlap(nextBounds.StartKey, nextBounds.EndKey)
+	if overlaps {
+		restoreOld()
 		return fmt.Errorf("%w: updated range %d [%x,%x) overlaps %s range %d [%x,%x)",
 			virtuallog.ErrInvalidConfig, rangeID, nextBounds.StartKey, nextBounds.EndKey,
 			conflict.state.label(), conflict.rangeID, conflict.startKey, conflict.endKey)
+	}
+	if mr.host != nil && newEpoch > 0 {
+		if curEpoch, ok := mr.host.SetRangeEpochIfAtLeast(newEpoch); !ok {
+			restoreOld()
+			return fmt.Errorf("%w: range %d cannot roll back epoch %d -> %d",
+				rangedir.ErrStaleRangeEpoch, rangeID, curEpoch, newEpoch)
+		}
 	}
 	rm.activeSpans.insertAt(insertPos, rangeSpanEntry{
 		startKey: nextBounds.StartKey,
@@ -972,11 +985,6 @@ func (rm *RangeManager) UpdateRangeBounds(rangeID rangedir.RangeID, startKey, en
 		mr.desc.RangeEpoch = newEpoch
 	}
 	mr.bounds = nextBounds.Clone()
-	host := mr.host
-	rm.mu.Unlock()
-	if host != nil && newEpoch > 0 {
-		host.SetRangeEpoch(newEpoch)
-	}
 	return nil
 }
 

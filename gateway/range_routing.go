@@ -301,6 +301,23 @@ func (rr *RangeRouter) ReadKey(
 	opts virtuallog.ReadOptions,
 	fn func(*treedb.DB) error,
 ) (rangedir.RangeDescriptor, error) {
+	if fn == nil {
+		return rr.ReadKeyWithWatermark(ctx, key, opts, nil)
+	}
+	return rr.ReadKeyWithWatermark(ctx, key, opts, func(db *treedb.DB, _ replication.Watermark) error {
+		return fn(db)
+	})
+}
+
+// ReadKeyWithWatermark resolves key, verifies epoch fencing, and invokes fn
+// inside host.Read with the range's applied watermark captured under the same
+// protected read lock.
+func (rr *RangeRouter) ReadKeyWithWatermark(
+	ctx context.Context,
+	key []byte,
+	opts virtuallog.ReadOptions,
+	fn func(*treedb.DB, replication.Watermark) error,
+) (rangedir.RangeDescriptor, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -327,7 +344,13 @@ func (rr *RangeRouter) ReadKey(
 		var cbErr error
 		err = host.Read(ctx, opts, func(db *treedb.DB) error {
 			if fn != nil {
-				cbErr = fn(db)
+				var wm replication.Watermark
+				if ap := host.Applier(); ap != nil {
+					if gotWM, werr := ap.AppliedWatermark(desc.PartitionID()); werr == nil {
+						wm = gotWM
+					}
+				}
+				cbErr = fn(db, wm)
 				return cbErr
 			}
 			return nil

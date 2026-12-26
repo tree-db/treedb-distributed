@@ -157,6 +157,7 @@ type Node struct {
 	reconcileCancel  context.CancelFunc
 	reconcileWakeCh  chan struct{}
 	reconcileWG      sync.WaitGroup
+	activeExecMerge  atomic.Int32
 	queryOnly        *QueryOnlyHostManager
 	queryRangeCache  *rangedir.RangeCache
 	branchMgr        *controlplane.PITRBranchManager
@@ -1489,16 +1490,19 @@ func (n *Node) Close(ctx context.Context) error {
 		defer cancel()
 	}
 	n.closeOnce.Do(func() {
+		// Cancel HTTP request contexts (via baseCtx) before waiting for the
+		// reconciler so an in-flight split/merge HTTP call holding reconcileMu
+		// unwinds promptly instead of deadlocking Close.
+		n.peerClockMu.Lock()
+		n.peerClockStarted = true
+		n.peerClockMu.Unlock()
+		n.baseCancel()
 		n.stopRangeReconciler()
 		if n.protocols != nil {
 			if err := n.protocols.Close(ctx); err != nil && n.closeErr == nil {
 				n.closeErr = err
 			}
 		}
-		n.peerClockMu.Lock()
-		n.peerClockStarted = true
-		n.peerClockMu.Unlock()
-		n.baseCancel()
 		n.bgWG.Wait()
 		if n.httpSrv != nil {
 			if err := n.httpSrv.Shutdown(ctx); err != nil {

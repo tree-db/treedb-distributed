@@ -107,6 +107,22 @@ func (h *PartitionHost) SetRangeEpoch(epoch uint64) {
 	h.opMu.Unlock()
 }
 
+// SetRangeEpochIfAtLeast atomically updates the structural RangeEpoch to epoch
+// iff epoch >= the host's current epoch. It returns (prevEpoch, true) on
+// update, or (currentEpoch, false) without modifying state if epoch is stale.
+func (h *PartitionHost) SetRangeEpochIfAtLeast(epoch uint64) (uint64, bool) {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+	cur := h.loadRangeState().epoch
+	if epoch < cur {
+		return cur, false
+	}
+	h.updateRangeStateLocked(func(next *rangeBarrierState) {
+		next.epoch = epoch
+	})
+	return cur, true
+}
+
 // SetRangeSnapshotSource configures or replaces the peer-to-peer range
 // snapshot source used for zero-S3 catch-up on WAL compaction/pruning.
 func (h *PartitionHost) SetRangeSnapshotSource(src RangeSnapshotSource) {
