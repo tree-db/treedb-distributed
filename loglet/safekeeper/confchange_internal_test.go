@@ -2211,3 +2211,81 @@ func TestSafekeeper_ConfChange_NonComparablePeerUpdaterDoesNotPanicOrLeakState(t
 		t.Fatalf("stale apply on puIface clobbered authoritative addr: got %q", got)
 	}
 }
+
+func TestSafekeeper_ConfChange_NewerRecoveredAddresslessReAddRestoresSeedRoute(t *testing.T) {
+	u1 := newMockPeerUpdater()
+	u2 := newMockPeerUpdater()
+	const (
+		seedPeerID = uint64(3)
+		seedAddr   = "127.0.0.1:68303"
+	)
+
+	l := &Loglet{
+		seedPeerAddrs: map[uint64]string{
+			seedPeerID: seedAddr,
+		},
+		committedRoutes:      make(map[uint64]string),
+		committedRouteIndex:  make(map[uint64]uint64),
+		appliedRoutesByNode:  make(map[uint64]map[uint64]string),
+		scopedUpdaters:       make(map[uint64]PeerUpdater),
+		scopedInstalledPeers: make(map[uint64]map[uint64]struct{}),
+		cleanedRouteNodes:    make(map[uint64]struct{}),
+		provisionalRoutes:    make(map[uint64]provisionalPeerRoute),
+	}
+
+	// Seed peer 3 is removed at index 12 (tombstone recorded on u1).
+	l.commitPeerRouteRemoveAt(1, seedPeerID, 12, u1, false)
+
+	// 1. A lagging replica at recoveredIdx=10 (<= 12) still listing peer 3 in
+	//    ConfState MUST preserve the removal tombstone and NOT restore seedAddr.
+	l.syncRecoveredPeerRoutes(
+		2,
+		10,
+		&raftpb.ConfState{Voters: []uint64{1, 2, seedPeerID}},
+		map[uint64]string{},
+		nil,
+		u2,
+		false,
+	)
+	if _, ok := l.committedRoutes[seedPeerID]; ok {
+		t.Fatalf("lagging replica at recoveredIdx=10 resurrected tombstoned seed peer %d", seedPeerID)
+	}
+	if _, ok := u2.get(seedPeerID); ok {
+		t.Fatalf("lagging replica at recoveredIdx=10 installed seed peer %d on u2", seedPeerID)
+	}
+
+	// 2. Peer 3 is re-added with an empty address at index 15 (ConfState has peer 3,
+	//    memberAddrs does not, removedMembers cleared). Restarting replica 2 at
+	//    recoveredIdx=15 (> 12) MUST restore seedAddr, advance committedRouteIndex
+	//    to 15, install seedAddr on u2, and arm reconciliation for sibling u1!
+	l.syncRecoveredPeerRoutes(
+		2,
+		15,
+		&raftpb.ConfState{Voters: []uint64{1, 2, seedPeerID}},
+		map[uint64]string{},
+		nil,
+		u2,
+		false,
+	)
+	if got, ok := l.committedRoutes[seedPeerID]; !ok || got != seedAddr {
+		t.Fatalf("newer recovered addressless re-add did not restore committedRoutes[%d]: got (%q, %v), want (%q, true)",
+			seedPeerID, got, ok, seedAddr)
+	}
+	if gotIdx := l.committedRouteIndex[seedPeerID]; gotIdx != 15 {
+		t.Fatalf("committedRouteIndex[%d] = %d, want 15", seedPeerID, gotIdx)
+	}
+	if got, ok := u2.get(seedPeerID); !ok || got != seedAddr {
+		t.Fatalf("u2 peer %d = (%q, %v), want (%q, true)", seedPeerID, got, ok, seedAddr)
+	}
+	if !l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=true so sibling u1 reconciles restored seed peer %d", seedPeerID)
+	}
+	l.reconcileCommittedPeerRoutes(1, u1, false)
+	if got, ok := u1.get(seedPeerID); !ok || got != seedAddr {
+		t.Fatalf("sibling u1 did not reconcile restored seed peer %d: got (%q, %v), want (%q, true)",
+			seedPeerID, got, ok, seedAddr)
+	}
+	if l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=false after both u1 and u2 converged")
+	}
+}

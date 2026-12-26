@@ -1167,21 +1167,32 @@ func (l *Loglet) syncRecoveredPeerRoutes(
 			continue
 		}
 		// Seed addresses are static config fallbacks (index 0) and must never
-		// overwrite consensus-indexed routes or removal tombstones.
-		if l.committedRouteIndex[id] > 0 {
+		// overwrite a consensus-indexed route or a removal tombstone at or above
+		// recoveredIdx. However, if recoveredIdx is strictly newer than a prior
+		// removal tombstone and id is present in confState (e.g. an addressless
+		// re-add after removal), restore the seed route at recoveredIdx.
+		committedIdx := l.committedRouteIndex[id]
+		_, hasCommittedRoute := l.committedRoutes[id]
+		if committedIdx > 0 && (hasCommittedRoute || !inCS || recoveredIdx <= committedIdx) {
 			l.clearPendingSeedRouteLocked(localNodeID, id)
 			l.convergeStalePeerRouteLocked(localNodeID, id, pu, isScoped)
 			continue
 		}
+		var routeIdx uint64
 		if inCS {
 			l.committedRoutes[id] = addr
+			delete(l.provisionalRoutes, id)
+			if committedIdx > 0 && recoveredIdx > committedIdx {
+				l.committedRouteIndex[id] = recoveredIdx
+				routeIdx = recoveredIdx
+			}
 		}
 		if pu != nil {
 			if err := pu.AddPeer(id, addr); err == nil {
 				l.recordScopedPeerLocked(localNodeID, id, pu, isScoped)
 				if inCS {
 					applied[id] = addr
-					l.recordUnscopedUpdaterRouteLocked(pu, isScoped, id, 0)
+					l.recordUnscopedUpdaterRouteLocked(pu, isScoped, id, routeIdx)
 				}
 			} else if inCS {
 				l.peerRouteRetryPending.Store(true)
@@ -1327,6 +1338,9 @@ func (l *Loglet) syncRecoveredPeerRoutes(
 			}
 			tombstoneIdx := l.committedRouteIndex[id]
 			if tombstoneIdx == 0 {
+				continue
+			}
+			if recoveredIdx > tombstoneIdx && isMemberInConfState(confState, id) {
 				continue
 			}
 			if !isScoped && l.unscopedUpdaterConvergedAtLocked(pu, id, tombstoneIdx) {
