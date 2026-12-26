@@ -58,6 +58,31 @@ type rangeMergeRequest struct {
 	RightRangeID uint64 `json:"right_range_id"`
 }
 
+type rangeExecSplitBarrierRequest struct {
+	Parent         rangedir.RangeDescriptor `json:"parent"`
+	NewRangeID     uint64                   `json:"new_range_id"`
+	SplitKey       []byte                   `json:"split_key,omitempty"`
+	NextRangeEpoch uint64                   `json:"next_range_epoch"`
+}
+
+type rangeExecSplitBarrierResponse struct {
+	Left          rangedir.RangeDescriptor `json:"left"`
+	Right         rangedir.RangeDescriptor `json:"right"`
+	SplitKey      []byte                   `json:"split_key"`
+	ApplyDuration time.Duration            `json:"apply_duration"`
+}
+
+type rangeExecMergeBarrierRequest struct {
+	Left           rangedir.RangeDescriptor `json:"left"`
+	Right          rangedir.RangeDescriptor `json:"right"`
+	NextRangeEpoch uint64                   `json:"next_range_epoch"`
+}
+
+type rangeExecMergeBarrierResponse struct {
+	Merged        rangedir.RangeDescriptor `json:"merged"`
+	ApplyDuration time.Duration            `json:"apply_duration"`
+}
+
 type rangeAdminLeaderError struct {
 	Code      string `json:"code"`
 	Error     string `json:"error"`
@@ -522,6 +547,12 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 		} else if host.Role() == virtuallog.RolePrimary {
 			// Keep non-leader RolePrimary replicas continuously synced with Raft.
 			_, _ = host.SyncOnce(ctx)
+		}
+		if ps, ok := host.PendingSplitBarrier(); ok && desc.RangeEpoch >= ps.NextRangeEpoch {
+			_ = host.MarkSplitPublished(ctx, desc.RangeEpoch)
+		}
+		if pm, ok := host.PendingMergeBarrier(); ok && desc.RangeEpoch >= pm.NextRangeEpoch {
+			_ = host.MarkMergePublished(ctx, desc.RangeEpoch)
 		}
 		if _, ok := host.PendingSplitBarrier(); ok {
 			hasPendingBarrier = true
@@ -1276,6 +1307,8 @@ func (n *Node) writeRangeAdminError(w http.ResponseWriter, err error) {
 		errors.Is(err, rangedir.ErrPlacementAffinityMismatch),
 		errors.Is(err, controlplane.ErrConflict):
 		writeAPIError(w, http.StatusConflict, errCodeConflict, err.Error())
+	case errors.Is(err, virtuallog.ErrReadOnlyReplica):
+		writeAPIError(w, http.StatusConflict, errCodeReadOnlyReplica, err.Error())
 	case errors.Is(err, controlplane.ErrNotLeader), errors.Is(err, virtuallog.ErrNotLeader):
 		leaderID, leaderURL := n.metaLeaderInfo()
 		status := http.StatusConflict
@@ -1423,75 +1456,93 @@ func (n *Node) handleV1RangesSplit(w http.ResponseWriter, r *http.Request) {
 
 	rangeID := rangedir.RangeID(req.RangeID)
 	host := n.rangeMgr.Host(rangeID)
-	if host == nil || host.Role() != virtuallog.RolePrimary {
-		// Check whether the range exists and if another node is primary/leader.
-		snap, _, serr := n.rangeDir.Snapshot(r.Context())
-		if serr != nil {
-			n.writeRangeAdminError(w, serr)
-			return
-		}
-		var (
-			foundDesc rangedir.RangeDescriptor
-			found     bool
-		)
-		for _, d := range snap {
-			if d.RangeID == rangeID {
-				foundDesc = d
-				found = true
-				break
+	if host != nil && host.Role() == virtuallog.RolePrimary {
+		if len(splitKey) == 0 {
+			bounds, ok := host.RangeBounds()
+			if !ok {
+				writeAPIError(w, http.StatusConflict, errCodeConflict, fmt.Sprintf("range %d has no range bounds", rangeID))
+				return
 			}
+			estKey, found, estErr := replication.EstimateRangeSplitKey(n.rangeMgr.DB(), bounds)
+			if estErr != nil {
+				n.writeRangeAdminError(w, estErr)
+				return
+			}
+			if !found || len(estKey) == 0 {
+				writeAPIError(w, http.StatusConflict, errCodeConflict, fmt.Sprintf("range %d does not contain enough keys to estimate a split key", rangeID))
+				return
+			}
+			splitKey = estKey
 		}
-		if !found {
-			writeAPIError(w, http.StatusNotFound, errCodeNotFound, fmt.Sprintf("range %d not found", rangeID))
+
+		outcome, err := n.splitCoord.AdminSplit(r.Context(), rangeID, splitKey)
+		if err != nil {
+			n.writeRangeAdminError(w, err)
 			return
 		}
-		primaryID := n.rangeMgr.RangeLeaderID(rangeID)
-		if primaryID == 0 {
-			primaryID = foundDesc.LeaseholderNodeID
-		}
-		if primaryID == 0 && len(foundDesc.Voters) > 0 {
-			primaryID = foundDesc.Voters[0]
-		}
-		primaryURL := n.resolvePeerHTTPURL(primaryID)
-		selfURL := strings.TrimRight(strings.TrimSpace(n.AdvertiseHTTPURL()), "/")
-		if primaryURL != "" && primaryURL != selfURL && r.Header.Get(headerRangeAdminHop) == "" {
-			n.forwardRangeAdminHTTP(w, r, primaryURL, rawBody)
-			return
-		}
-		writeJSON(w, http.StatusConflict, rangeAdminLeaderError{
-			Code:      errCodeNotLeader,
-			Error:     fmt.Sprintf("node %d is not primary for range %d", n.cfg.NodeID, rangeID),
-			LeaderID:  primaryID,
-			LeaderURL: primaryURL,
-		})
+		n.triggerRangeReconcile()
+		writeJSON(w, http.StatusOK, outcome)
 		return
 	}
 
-	if len(splitKey) == 0 {
-		bounds, ok := host.RangeBounds()
-		if !ok {
-			writeAPIError(w, http.StatusConflict, errCodeConflict, fmt.Sprintf("range %d has no range bounds", rangeID))
-			return
-		}
-		estKey, found, estErr := replication.EstimateRangeSplitKey(n.rangeMgr.DB(), bounds)
-		if estErr != nil {
-			n.writeRangeAdminError(w, estErr)
-			return
-		}
-		if !found || len(estKey) == 0 {
-			writeAPIError(w, http.StatusConflict, errCodeConflict, fmt.Sprintf("range %d does not contain enough keys to estimate a split key", rangeID))
-			return
-		}
-		splitKey = estKey
-	}
-
-	outcome, err := n.splitCoord.AdminSplit(r.Context(), rangeID, splitKey)
+	// MetaRaft leader is not a writable RolePrimary host for rangeID (e.g.,
+	// RoleFollower MetaRaft leader in a mixed-role cluster). Keep catalog ID
+	// allocation and CAS publication anchored here on the MetaRaft leader, and
+	// dispatch ONLY the data-range barrier step to a writable RolePrimary peer.
+	parentDesc, err := n.lookupRangeDescriptor(r.Context(), rangeID)
 	if err != nil {
 		n.writeRangeAdminError(w, err)
 		return
 	}
+	if len(splitKey) > 0 {
+		if splitKey[0] == 0x00 ||
+			bytes.Compare(splitKey, parentDesc.StartKey) <= 0 ||
+			rangedir.CompareKeyToRangeEnd(splitKey, parentDesc.EndKey) >= 0 {
+			n.writeRangeAdminError(w, fmt.Errorf("%w: splitKey %x outside interior of range %d [%x, %x)",
+				rangedir.ErrInvalidRangeLayout, splitKey, rangeID, parentDesc.StartKey, parentDesc.EndKey))
+			return
+		}
+	}
+
+	newID, err := n.rangeDir.AllocateRangeID(r.Context())
+	if err != nil {
+		n.writeRangeAdminError(w, err)
+		return
+	}
+	nextEpoch := parentDesc.RangeEpoch + 1
+
+	var barResp rangeExecSplitBarrierResponse
+	execReq := rangeExecSplitBarrierRequest{
+		Parent:         parentDesc,
+		NewRangeID:     uint64(newID),
+		SplitKey:       splitKey,
+		NextRangeEpoch: nextEpoch,
+	}
+	if err := n.execRemoteRangeBarrier(r.Context(), "/v1/ranges/exec-split-barrier", execReq, &barResp, n.barrierCandidateURLs(parentDesc)); err != nil {
+		n.writeRangeAdminError(w, err)
+		return
+	}
+	if len(barResp.SplitKey) == 0 || barResp.Right.RangeID != newID {
+		writeAPIError(w, http.StatusBadGateway, errCodeInternal, "remote split barrier returned invalid response")
+		return
+	}
+
+	leftPub, rightPub, ver, err := n.commitSplitDescriptorsIdempotent(r.Context(), parentDesc, barResp.SplitKey, newID)
+	if err != nil {
+		n.writeRangeAdminError(w, err)
+		return
+	}
+	if n.rangeCache != nil {
+		n.rangeCache.EvictAndApplyHint(parentDesc, leftPub)
+		n.rangeCache.ApplyHint(rightPub)
+	}
 	n.triggerRangeReconcile()
-	writeJSON(w, http.StatusOK, outcome)
+	writeJSON(w, http.StatusOK, rangedir.SplitOutcome{
+		Left:          leftPub,
+		Right:         rightPub,
+		CatalogVer:    ver,
+		ApplyDuration: barResp.ApplyDuration,
+	})
 }
 
 func (n *Node) handleV1RangesMerge(w http.ResponseWriter, r *http.Request) {
@@ -1526,13 +1577,585 @@ func (n *Node) handleV1RangesMerge(w http.ResponseWriter, r *http.Request) {
 
 	_ = n.reconcileRangesOnce(r.Context())
 
-	outcome, err := n.splitCoord.AdminMerge(r.Context(), rangedir.RangeID(req.LeftRangeID), rangedir.RangeID(req.RightRangeID))
+	leftID := rangedir.RangeID(req.LeftRangeID)
+	rightID := rangedir.RangeID(req.RightRangeID)
+	leftHost := n.rangeMgr.Host(leftID)
+	rightHost := n.rangeMgr.Host(rightID)
+	if leftHost != nil && rightHost != nil &&
+		leftHost.Role() == virtuallog.RolePrimary &&
+		rightHost.Role() == virtuallog.RolePrimary {
+		outcome, err := n.splitCoord.AdminMerge(r.Context(), leftID, rightID)
+		if err != nil {
+			n.writeRangeAdminError(w, err)
+			return
+		}
+		n.triggerRangeReconcile()
+		writeJSON(w, http.StatusOK, outcome)
+		return
+	}
+
+	// MetaRaft leader is not a writable RolePrimary host for both ranges: keep
+	// catalog validation and CAS publication here on the MetaRaft leader, and
+	// execute the freeze/drain + MergeBarrier step on a writable RolePrimary peer.
+	snap, _, err := n.rangeDir.Snapshot(r.Context())
 	if err != nil {
 		n.writeRangeAdminError(w, err)
 		return
 	}
+	leftDesc, ok := findRangeDesc(snap, leftID)
+	if !ok {
+		n.writeRangeAdminError(w, fmt.Errorf("%w: range %d", rangedir.ErrRangeNotFound, leftID))
+		return
+	}
+	rightDesc, ok := findRangeDesc(snap, rightID)
+	if !ok {
+		n.writeRangeAdminError(w, fmt.Errorf("%w: range %d", rangedir.ErrRangeNotFound, rightID))
+		return
+	}
+	if len(leftDesc.EndKey) == 0 || !bytes.Equal(leftDesc.EndKey, rightDesc.StartKey) {
+		n.writeRangeAdminError(w, fmt.Errorf("%w: ranges %d and %d are not adjacent", rangedir.ErrInvalidRangeLayout, leftID, rightID))
+		return
+	}
+	if !rangedir.CanMergeAdjacentPolicies(leftDesc, rightDesc) {
+		n.writeRangeAdminError(w, fmt.Errorf("%w: cannot merge range %d (home=%q) and range %d (home=%q)",
+			rangedir.ErrPlacementAffinityMismatch, leftID, leftDesc.HomeRegion, rightID, rightDesc.HomeRegion))
+		return
+	}
+	if !rangeReplicaSetsEqual(leftDesc, rightDesc) {
+		n.writeRangeAdminError(w, fmt.Errorf("%w: ranges %d and %d have mismatched replica sets", rangedir.ErrInvalidRangeLayout, leftID, rightID))
+		return
+	}
+
+	nextEpoch := max(leftDesc.RangeEpoch, rightDesc.RangeEpoch) + 1
+	var barResp rangeExecMergeBarrierResponse
+	execReq := rangeExecMergeBarrierRequest{
+		Left:           leftDesc,
+		Right:          rightDesc,
+		NextRangeEpoch: nextEpoch,
+	}
+	if err := n.execRemoteRangeBarrier(r.Context(), "/v1/ranges/exec-merge-barrier", execReq, &barResp, n.barrierCandidateURLs(leftDesc, rightDesc)); err != nil {
+		n.writeRangeAdminError(w, err)
+		return
+	}
+
+	mergedPub, ver, err := n.commitMergeDescriptorsIdempotent(r.Context(), leftDesc, rightDesc)
+	if err != nil {
+		n.writeRangeAdminError(w, err)
+		return
+	}
+	if n.rangeCache != nil {
+		n.rangeCache.EvictAndApplyHint(leftDesc, mergedPub)
+		n.rangeCache.EvictAndApplyHint(rightDesc, mergedPub)
+	}
 	n.triggerRangeReconcile()
-	writeJSON(w, http.StatusOK, outcome)
+	writeJSON(w, http.StatusOK, rangedir.MergeOutcome{
+		Merged:        mergedPub,
+		RetiredRight:  rightDesc.RangeID,
+		CatalogVer:    ver,
+		ApplyDuration: barResp.ApplyDuration,
+	})
+}
+
+func (n *Node) handleV1RangesExecSplitBarrier(w http.ResponseWriter, r *http.Request) {
+	if !n.cfg.MultiRange || n.rangeMgr == nil {
+		writeAPIError(w, http.StatusNotImplemented, errCodeNotImplemented, "multi-range mode (-multi-range) is not enabled on this node")
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+
+	rawBody, err := n.readRawAdminBody(w, r, defaultAdminMaxBodyBytes)
+	if err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	var req rangeExecSplitBarrierRequest
+	if err := decodeSingleJSON(rawBody, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if err := req.Parent.Validate(); err != nil {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("invalid parent descriptor: %v", err))
+		return
+	}
+	newID := rangedir.RangeID(req.NewRangeID)
+	if !newID.Valid() || newID == req.Parent.RangeID || req.NextRangeEpoch != req.Parent.RangeEpoch+1 {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid new_range_id or next_range_epoch")
+		return
+	}
+
+	// Never call writeNotMetaLeaderOrForward here: this endpoint executes ONLY
+	// the local data-range barrier step on a writable RolePrimary host.
+	parentID := req.Parent.RangeID
+	host := n.rangeMgr.Host(parentID)
+	if host == nil {
+		_ = n.reconcileRangesOnce(r.Context())
+		host = n.rangeMgr.Host(parentID)
+	}
+	if host == nil || host.Role() != virtuallog.RolePrimary {
+		writeAPIError(w, http.StatusConflict, errCodeReadOnlyReplica, fmt.Sprintf("node %d is not primary for range %d", n.cfg.NodeID, parentID))
+		return
+	}
+
+	if host.RangeEpoch() < req.Parent.RangeEpoch {
+		_, _ = host.SyncOnce(r.Context())
+	}
+
+	splitKey := append([]byte(nil), req.SplitKey...)
+	if host.RangeEpoch() == req.NextRangeEpoch {
+		if ps, hasPS := host.PendingSplitBarrier(); hasPS && ps.NewRangeID == req.NewRangeID && ps.NextRangeEpoch == req.NextRangeEpoch &&
+			(len(splitKey) == 0 || bytes.Equal(ps.SplitKey, splitKey)) {
+			splitKey = append([]byte(nil), ps.SplitKey...)
+		} else if b, hasB := host.RangeBounds(); hasB && n.rangeMgr.Host(newID) != nil &&
+			bytes.Equal(b.StartKey, req.Parent.StartKey) &&
+			(len(splitKey) == 0 || bytes.Equal(b.EndKey, splitKey)) &&
+			len(b.EndKey) > 0 {
+			splitKey = append([]byte(nil), b.EndKey...)
+		} else {
+			writeAPIError(w, http.StatusConflict, errCodeRangeEpochMismatch, fmt.Sprintf("range %d already at epoch %d with different split state", parentID, host.RangeEpoch()))
+			return
+		}
+		leftDesc, rightDesc := buildSplitChildDescriptors(req.Parent, newID, splitKey, req.NextRangeEpoch)
+		if _, err := n.rangeMgr.BootSplitRight(r.Context(), leftDesc, rightDesc); err != nil {
+			n.writeRangeAdminError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, rangeExecSplitBarrierResponse{
+			Left:     leftDesc,
+			Right:    rightDesc,
+			SplitKey: splitKey,
+		})
+		return
+	}
+	if host.RangeEpoch() < req.Parent.RangeEpoch {
+		writeAPIError(w, http.StatusConflict, errCodeNotLeader, fmt.Sprintf("node %d range %d is behind epoch %d (actual %d)", n.cfg.NodeID, parentID, req.Parent.RangeEpoch, host.RangeEpoch()))
+		return
+	}
+	if host.RangeEpoch() != req.Parent.RangeEpoch {
+		writeAPIError(w, http.StatusConflict, errCodeRangeEpochMismatch, fmt.Sprintf("range %d expected epoch %d, actual %d", parentID, req.Parent.RangeEpoch, host.RangeEpoch()))
+		return
+	}
+
+	bounds, hasBounds := host.RangeBounds()
+	if !hasBounds || !bytes.Equal(bounds.StartKey, req.Parent.StartKey) || !bytes.Equal(bounds.EndKey, req.Parent.EndKey) {
+		writeAPIError(w, http.StatusConflict, errCodeRangeEpochMismatch, fmt.Sprintf("range %d bounds mismatch", parentID))
+		return
+	}
+	if len(splitKey) == 0 {
+		estKey, found, estErr := replication.EstimateRangeSplitKey(n.rangeMgr.DB(), bounds)
+		if estErr != nil {
+			n.writeRangeAdminError(w, estErr)
+			return
+		}
+		if !found || len(estKey) == 0 {
+			writeAPIError(w, http.StatusConflict, errCodeConflict, fmt.Sprintf("range %d does not contain enough keys to estimate a split key", parentID))
+			return
+		}
+		splitKey = estKey
+	}
+	if splitKey[0] == 0x00 ||
+		bytes.Compare(splitKey, req.Parent.StartKey) <= 0 ||
+		rangedir.CompareKeyToRangeEnd(splitKey, req.Parent.EndKey) >= 0 {
+		n.writeRangeAdminError(w, fmt.Errorf("%w: splitKey %x outside interior of range %d [%x, %x)",
+			rangedir.ErrInvalidRangeLayout, splitKey, parentID, req.Parent.StartKey, req.Parent.EndKey))
+		return
+	}
+
+	payload := virtuallog.SplitBarrierPayload{
+		ParentPartitionID: parentID.PartitionID(),
+		NewPartitionID:    newID.PartitionID(),
+		NewRangeID:        uint64(newID),
+		SplitKey:          append([]byte(nil), splitKey...),
+		NextRangeEpoch:    req.NextRangeEpoch,
+	}
+	applyRes, err := host.ProposeSplitBarrier(r.Context(), payload)
+	if err != nil {
+		n.writeRangeAdminError(w, err)
+		return
+	}
+
+	leftDesc, rightDesc := buildSplitChildDescriptors(req.Parent, newID, splitKey, req.NextRangeEpoch)
+	if _, err := n.rangeMgr.BootSplitRight(r.Context(), leftDesc, rightDesc); err != nil {
+		n.writeRangeAdminError(w, fmt.Errorf("boot split right %d: %w", newID, err))
+		return
+	}
+	writeJSON(w, http.StatusOK, rangeExecSplitBarrierResponse{
+		Left:          leftDesc,
+		Right:         rightDesc,
+		SplitKey:      splitKey,
+		ApplyDuration: applyRes.ApplyDuration,
+	})
+}
+
+func (n *Node) handleV1RangesExecMergeBarrier(w http.ResponseWriter, r *http.Request) {
+	if !n.cfg.MultiRange || n.rangeMgr == nil {
+		writeAPIError(w, http.StatusNotImplemented, errCodeNotImplemented, "multi-range mode (-multi-range) is not enabled on this node")
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+
+	rawBody, err := n.readRawAdminBody(w, r, defaultAdminMaxBodyBytes)
+	if err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	var req rangeExecMergeBarrierRequest
+	if err := decodeSingleJSON(rawBody, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if err := req.Left.Validate(); err != nil {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("invalid left descriptor: %v", err))
+		return
+	}
+	if err := req.Right.Validate(); err != nil {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("invalid right descriptor: %v", err))
+		return
+	}
+	wantEpoch := max(req.Left.RangeEpoch, req.Right.RangeEpoch) + 1
+	if req.Left.RangeID == req.Right.RangeID ||
+		len(req.Left.EndKey) == 0 ||
+		!bytes.Equal(req.Left.EndKey, req.Right.StartKey) ||
+		req.NextRangeEpoch != wantEpoch {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "invalid merge barrier descriptors or next_range_epoch")
+		return
+	}
+	if !rangedir.CanMergeAdjacentPolicies(req.Left, req.Right) {
+		n.writeRangeAdminError(w, fmt.Errorf("%w: cannot merge range %d and range %d", rangedir.ErrPlacementAffinityMismatch, req.Left.RangeID, req.Right.RangeID))
+		return
+	}
+	if !rangeReplicaSetsEqual(req.Left, req.Right) {
+		n.writeRangeAdminError(w, fmt.Errorf("%w: ranges %d and %d have mismatched replica sets", rangedir.ErrInvalidRangeLayout, req.Left.RangeID, req.Right.RangeID))
+		return
+	}
+
+	// Never call writeNotMetaLeaderOrForward here: this endpoint executes ONLY
+	// the local data-range freeze/drain + MergeBarrier step on a writable RolePrimary host.
+	leftID := req.Left.RangeID
+	rightID := req.Right.RangeID
+	leftHost := n.rangeMgr.Host(leftID)
+	rightHost := n.rangeMgr.Host(rightID)
+	if leftHost == nil || rightHost == nil {
+		_ = n.reconcileRangesOnce(r.Context())
+		leftHost = n.rangeMgr.Host(leftID)
+		rightHost = n.rangeMgr.Host(rightID)
+	}
+
+	mergedDesc := req.Left.Clone()
+	mergedDesc.EndKey = append([]byte(nil), req.Right.EndKey...)
+	mergedDesc.RangeEpoch = req.NextRangeEpoch
+
+	// Idempotent replay check: if MergeBarrier already committed on leftHost
+	// (even if rightHost has already been unmounted), return 200 OK cleanly.
+	if leftHost != nil && leftHost.Role() == virtuallog.RolePrimary && leftHost.RangeEpoch() == req.NextRangeEpoch {
+		if b, hasB := leftHost.RangeBounds(); hasB &&
+			bytes.Equal(b.StartKey, mergedDesc.StartKey) &&
+			bytes.Equal(b.EndKey, mergedDesc.EndKey) {
+			writeJSON(w, http.StatusOK, rangeExecMergeBarrierResponse{Merged: mergedDesc})
+			return
+		}
+		writeAPIError(w, http.StatusConflict, errCodeRangeEpochMismatch, fmt.Sprintf("range %d already at epoch %d with different bounds", leftID, leftHost.RangeEpoch()))
+		return
+	}
+
+	if leftHost == nil || leftHost.Role() != virtuallog.RolePrimary ||
+		rightHost == nil || rightHost.Role() != virtuallog.RolePrimary {
+		writeAPIError(w, http.StatusConflict, errCodeReadOnlyReplica, fmt.Sprintf("node %d is not primary for both ranges %d and %d", n.cfg.NodeID, leftID, rightID))
+		return
+	}
+
+	if leftHost.RangeEpoch() < req.Left.RangeEpoch {
+		_, _ = leftHost.SyncOnce(r.Context())
+	}
+	if rightHost.RangeEpoch() < req.Right.RangeEpoch {
+		_, _ = rightHost.SyncOnce(r.Context())
+	}
+	if leftHost.RangeEpoch() == req.NextRangeEpoch {
+		if b, hasB := leftHost.RangeBounds(); hasB &&
+			bytes.Equal(b.StartKey, mergedDesc.StartKey) &&
+			bytes.Equal(b.EndKey, mergedDesc.EndKey) {
+			writeJSON(w, http.StatusOK, rangeExecMergeBarrierResponse{Merged: mergedDesc})
+			return
+		}
+		writeAPIError(w, http.StatusConflict, errCodeRangeEpochMismatch, fmt.Sprintf("range %d already at epoch %d with different bounds", leftID, leftHost.RangeEpoch()))
+		return
+	}
+	if leftHost.RangeEpoch() < req.Left.RangeEpoch || rightHost.RangeEpoch() < req.Right.RangeEpoch {
+		writeAPIError(w, http.StatusConflict, errCodeNotLeader, fmt.Sprintf("node %d merge ranges are behind requested epochs: left=%d (want %d) right=%d (want %d)", n.cfg.NodeID, leftHost.RangeEpoch(), req.Left.RangeEpoch, rightHost.RangeEpoch(), req.Right.RangeEpoch))
+		return
+	}
+	if leftHost.RangeEpoch() != req.Left.RangeEpoch || rightHost.RangeEpoch() != req.Right.RangeEpoch {
+		writeAPIError(w, http.StatusConflict, errCodeRangeEpochMismatch, fmt.Sprintf("merge epoch mismatch: left=%d (want %d) right=%d (want %d)", leftHost.RangeEpoch(), req.Left.RangeEpoch, rightHost.RangeEpoch(), req.Right.RangeEpoch))
+		return
+	}
+
+	rightSealedWM, err := rightHost.FreezeForMerge(r.Context(), leftID.PartitionID(), uint64(leftID))
+	if err != nil {
+		n.writeRangeAdminError(w, err)
+		return
+	}
+	payload := virtuallog.MergeBarrierPayload{
+		LeftPartitionID:  leftID.PartitionID(),
+		RightPartitionID: rightID.PartitionID(),
+		RightRangeID:     uint64(rightID),
+		RightStartKey:    append([]byte(nil), req.Right.StartKey...),
+		RightEndKey:      append([]byte(nil), req.Right.EndKey...),
+		RightSealedEpoch: rightSealedWM.Epoch,
+		RightSealedIndex: rightSealedWM.Index,
+		NextRangeEpoch:   req.NextRangeEpoch,
+	}
+	applyRes, err := leftHost.ProposeMergeBarrier(r.Context(), payload)
+	if err != nil {
+		n.writeRangeAdminError(w, err)
+		return
+	}
+	rightHost.MarkMergedInto(applyRes.Merged)
+	writeJSON(w, http.StatusOK, rangeExecMergeBarrierResponse{
+		Merged:        mergedDesc,
+		ApplyDuration: applyRes.ApplyDuration,
+	})
+}
+
+func buildSplitChildDescriptors(parent rangedir.RangeDescriptor, newID rangedir.RangeID, splitKey []byte, nextEpoch uint64) (rangedir.RangeDescriptor, rangedir.RangeDescriptor) {
+	leftDesc := parent.Clone()
+	leftDesc.EndKey = append([]byte(nil), splitKey...)
+	leftDesc.RangeEpoch = nextEpoch
+
+	rightDesc := parent.Clone()
+	rightDesc.RangeID = newID
+	rightDesc.StartKey = append([]byte(nil), splitKey...)
+	rightDesc.EndKey = append([]byte(nil), parent.EndKey...)
+	rightDesc.RangeEpoch = nextEpoch
+	return leftDesc, rightDesc
+}
+
+func findRangeDesc(snap []rangedir.RangeDescriptor, id rangedir.RangeID) (rangedir.RangeDescriptor, bool) {
+	for _, d := range snap {
+		if d.RangeID == id {
+			return d, true
+		}
+	}
+	return rangedir.RangeDescriptor{}, false
+}
+
+func (n *Node) lookupRangeDescriptor(ctx context.Context, id rangedir.RangeID) (rangedir.RangeDescriptor, error) {
+	snap, _, err := n.rangeDir.Snapshot(ctx)
+	if err != nil {
+		return rangedir.RangeDescriptor{}, err
+	}
+	d, ok := findRangeDesc(snap, id)
+	if !ok {
+		return rangedir.RangeDescriptor{}, fmt.Errorf("%w: range %d", rangedir.ErrRangeNotFound, id)
+	}
+	return d, nil
+}
+
+func rangeReplicaSetsEqual(a, b rangedir.RangeDescriptor) bool {
+	av := append([]uint64(nil), a.Voters...)
+	bv := append([]uint64(nil), b.Voters...)
+	al := append([]uint64(nil), a.Learners...)
+	bl := append([]uint64(nil), b.Learners...)
+	slices.Sort(av)
+	slices.Sort(bv)
+	slices.Sort(al)
+	slices.Sort(bl)
+	return slices.Equal(av, bv) && slices.Equal(al, bl)
+}
+
+func (n *Node) barrierCandidateURLs(descs ...rangedir.RangeDescriptor) []string {
+	n.routeMu.RLock()
+	peerCopy := make(map[uint64]string, len(n.peerHTTPAddrs))
+	for id, u := range n.peerHTTPAddrs {
+		peerCopy[id] = u
+	}
+	n.routeMu.RUnlock()
+
+	selfURL := strings.TrimRight(strings.TrimSpace(n.AdvertiseHTTPURL()), "/")
+	var out []string
+	seen := make(map[string]struct{}, len(peerCopy))
+	addID := func(id uint64) {
+		if id == 0 || id == n.cfg.NodeID {
+			return
+		}
+		u := strings.TrimRight(strings.TrimSpace(peerCopy[id]), "/")
+		if u == "" || u == selfURL {
+			return
+		}
+		if _, dup := seen[u]; dup {
+			return
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+
+	if n.rangeMgr != nil {
+		for _, d := range descs {
+			addID(n.rangeMgr.RangeLeaderID(d.RangeID))
+		}
+	}
+	for _, d := range descs {
+		addID(d.LeaseholderNodeID)
+	}
+	for _, d := range descs {
+		for _, id := range d.Voters {
+			addID(id)
+		}
+	}
+	ids := make([]uint64, 0, len(peerCopy))
+	for id := range peerCopy {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		addID(id)
+	}
+	return out
+}
+
+func (n *Node) execRemoteRangeBarrier(ctx context.Context, path string, payload any, out any, cands []string) error {
+	if len(cands) == 0 {
+		return fmt.Errorf("%w: no writable primary peers available for %s", virtuallog.ErrNotLeader, path)
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	limit := n.maxForwardRespBytes
+	if limit <= 0 {
+		limit = maxForwardResponseBytes
+	}
+
+	var lastErr error
+	sawNotWritable := false
+	for _, baseURL := range cands {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+path, bytes.NewReader(body))
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+
+		resp, derr := n.forwardClient.Do(req)
+		if derr != nil {
+			lastErr = derr
+			continue
+		}
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if int64(len(respBody)) > limit {
+			lastErr = fmt.Errorf("barrier response from %s too large", baseURL)
+			continue
+		}
+		if resp.StatusCode == http.StatusOK {
+			if out == nil {
+				return nil
+			}
+			if uerr := json.Unmarshal(respBody, out); uerr != nil {
+				return fmt.Errorf("decode barrier response from %s: %w", baseURL, uerr)
+			}
+			return nil
+		}
+
+		var apiErr apiErrorResponse
+		_ = json.Unmarshal(respBody, &apiErr)
+		msg := strings.TrimSpace(apiErr.Error)
+		if msg == "" {
+			msg = strings.TrimSpace(string(respBody))
+		}
+		switch resp.StatusCode {
+		case http.StatusConflict:
+			if apiErr.Code == errCodeReadOnlyReplica || apiErr.Code == errCodeNotLeader {
+				sawNotWritable = true
+				lastErr = fmt.Errorf("exec %s on %s: HTTP %d (%s): %s", path, baseURL, resp.StatusCode, apiErr.Code, msg)
+				continue
+			}
+			if apiErr.Code == errCodeRangeEpochMismatch {
+				return fmt.Errorf("%w: %s", virtuallog.ErrRangeEpochMismatch, msg)
+			}
+			return fmt.Errorf("%w: %s", controlplane.ErrConflict, msg)
+		case http.StatusBadRequest:
+			return fmt.Errorf("%w: %s", rangedir.ErrInvalidRangeLayout, msg)
+		case http.StatusNotFound:
+			sawNotWritable = true
+			lastErr = fmt.Errorf("exec %s on %s: HTTP %d: %s", path, baseURL, resp.StatusCode, msg)
+			continue
+		default:
+			lastErr = fmt.Errorf("exec %s on %s: HTTP %d: %s", path, baseURL, resp.StatusCode, msg)
+			continue
+		}
+	}
+	if lastErr == nil {
+		return fmt.Errorf("%w: no writable primary peer available for %s", virtuallog.ErrNotLeader, path)
+	}
+	if sawNotWritable {
+		return fmt.Errorf("%w: %v", virtuallog.ErrNotLeader, lastErr)
+	}
+	return lastErr
+}
+
+func (n *Node) commitSplitDescriptorsIdempotent(
+	ctx context.Context,
+	parentDesc rangedir.RangeDescriptor,
+	splitKey []byte,
+	newID rangedir.RangeID,
+) (rangedir.RangeDescriptor, rangedir.RangeDescriptor, uint64, error) {
+	left, right, ver, err := n.rangeDir.CommitSplitDescriptors(ctx, parentDesc.RangeID, parentDesc.RangeEpoch, splitKey, newID)
+	if err == nil {
+		return left, right, ver, nil
+	}
+	if !errors.Is(err, rangedir.ErrStaleRangeEpoch) && !errors.Is(err, rangedir.ErrInvalidRangeLayout) {
+		return rangedir.RangeDescriptor{}, rangedir.RangeDescriptor{}, 0, err
+	}
+	snap, snapVer, serr := n.rangeDir.Snapshot(ctx)
+	if serr != nil {
+		return rangedir.RangeDescriptor{}, rangedir.RangeDescriptor{}, 0, err
+	}
+	l, lok := findRangeDesc(snap, parentDesc.RangeID)
+	r, rok := findRangeDesc(snap, newID)
+	if lok && rok && bytes.Equal(l.EndKey, splitKey) && bytes.Equal(r.StartKey, splitKey) && l.RangeEpoch >= parentDesc.RangeEpoch+1 {
+		return l, r, snapVer, nil
+	}
+	return rangedir.RangeDescriptor{}, rangedir.RangeDescriptor{}, 0, err
+}
+
+func (n *Node) commitMergeDescriptorsIdempotent(
+	ctx context.Context,
+	leftDesc, rightDesc rangedir.RangeDescriptor,
+) (rangedir.RangeDescriptor, uint64, error) {
+	merged, ver, err := n.rangeDir.CommitMergeDescriptors(ctx, leftDesc.RangeID, rightDesc.RangeID, leftDesc.RangeEpoch, rightDesc.RangeEpoch)
+	if err == nil {
+		return merged, ver, nil
+	}
+	if !errors.Is(err, rangedir.ErrStaleRangeEpoch) && !errors.Is(err, rangedir.ErrRangeNotFound) {
+		return rangedir.RangeDescriptor{}, 0, err
+	}
+	snap, snapVer, serr := n.rangeDir.Snapshot(ctx)
+	if serr != nil {
+		return rangedir.RangeDescriptor{}, 0, err
+	}
+	l, lok := findRangeDesc(snap, leftDesc.RangeID)
+	_, rok := findRangeDesc(snap, rightDesc.RangeID)
+	wantEpoch := max(leftDesc.RangeEpoch, rightDesc.RangeEpoch) + 1
+	if lok && !rok && l.RangeEpoch >= wantEpoch && rangedir.CompareRangeEnd(l.EndKey, rightDesc.EndKey) == 0 {
+		return l, snapVer, nil
+	}
+	return rangedir.RangeDescriptor{}, 0, err
 }
 
 // --- Multi-range HTTP KV routing (/kv/{key} and /v1/kv/{read,write,delete}) ---

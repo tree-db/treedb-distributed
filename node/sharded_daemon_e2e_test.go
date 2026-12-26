@@ -915,6 +915,8 @@ func TestShardedDaemon_RangeAdminMTLSAuth(t *testing.T) {
 		{http.MethodGet, "/v1/ranges", ""},
 		{http.MethodPost, "/v1/ranges/split", `{"range_id":1,"split_key":"kv/m"}`},
 		{http.MethodPost, "/v1/ranges/merge", `{"left_range_id":1,"right_range_id":2}`},
+		{http.MethodPost, "/v1/ranges/exec-split-barrier", `{}`},
+		{http.MethodPost, "/v1/ranges/exec-merge-barrier", `{}`},
 	} {
 		req, _ := http.NewRequestWithContext(ctx, tc.method, n.HTTPURL()+tc.path, strings.NewReader(tc.body))
 		resp, err := clientHTTP.Do(req)
@@ -2377,6 +2379,283 @@ func TestRangeManager_MountRangeInitialMetaBeforeOpenAndRollbackOnError(t *testi
 	}
 	if gotMeta, found, err := virtuallog.ReadLocalRangeMeta(rm.DB(), desc2.PartitionID()); err != nil || !found || gotMeta.RangeEpoch != 2 {
 		t.Fatalf("expected pre-existing LocalRangeMeta preserved after failed MountRange(2), got found=%v epoch=%d err=%v", found, gotMeta.RangeEpoch, err)
+	}
+}
+
+func TestShardedDaemon_MixedRoleFollowerMetaLeaderSplitMerge(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	ports := reserveLoopbackAddrs(t, 9)
+	httpAddrs := []string{ports[0], ports[1], ports[2]}
+	raftAddrs := []string{ports[3], ports[4], ports[5]}
+	streamAddrs := []string{ports[6], ports[7], ports[8]}
+
+	peers := map[uint64]string{
+		1: raftAddrs[0],
+		2: raftAddrs[1],
+		3: raftAddrs[2],
+	}
+	peerStreamAddrs := map[uint64]string{
+		1: streamAddrs[0],
+		2: streamAddrs[1],
+		3: streamAddrs[2],
+	}
+	peerHTTPAddrs := map[uint64]string{
+		1: "http://" + httpAddrs[0],
+		2: "http://" + httpAddrs[1],
+		3: "http://" + httpAddrs[2],
+	}
+
+	// Node 1 is RoleFollower (non-writable data ranges) yet is a MetaRaft voter
+	// (NodeIDs[0]) with the shortest election timeout so it becomes the
+	// embedded MetaRaftStore leader.
+	roles := []virtuallog.Role{virtuallog.RoleFollower, virtuallog.RolePrimary, virtuallog.RolePrimary}
+	electionTicks := []int{6, 30, 30}
+	nodes := make([]*Node, 3)
+	for i := 0; i < 3; i++ {
+		id := uint64(i + 1)
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:            ModeSelfHosted,
+			Role:            roles[i],
+			NodeID:          id,
+			DataDir:         filepath.Join(t.TempDir(), fmt.Sprintf("n%d", id)),
+			MultiRange:      true,
+			HTTPAddr:        httpAddrs[i],
+			RaftAddr:        raftAddrs[i],
+			P2PStreamAddr:   streamAddrs[i],
+			Peers:           peers,
+			PeerStreamAddrs: peerStreamAddrs,
+			PeerHTTPAddrs:   peerHTTPAddrs,
+			TickInterval:    10 * time.Millisecond,
+			ElectionTick:    electionTicks[i],
+			HeartbeatTick:   1,
+			PollInterval:    15 * time.Millisecond,
+			DisableWALSync:  true,
+		})
+		if err != nil {
+			for j := 0; j < i; j++ {
+				_ = nodes[j].Close(context.Background())
+			}
+			t.Fatalf("NewNode(%d): %v", id, err)
+		}
+		nodes[i] = n
+	}
+	defer func() {
+		for _, n := range nodes {
+			if n != nil {
+				_ = n.Close(context.Background())
+			}
+		}
+	}()
+
+	waitAllRangeCount := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			ok := true
+			for _, n := range nodes {
+				if st, err := n.Status(); err != nil || st.RangeCount != want {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		for _, n := range nodes {
+			st, _ := n.Status()
+			t.Logf("node %d role=%s status=%+v metaLeader=%d", n.cfg.NodeID, n.cfg.Role, st, n.MetaRaftStore().LeaderID())
+		}
+		t.Fatalf("timed out waiting for all 3 nodes to reach RangeCount=%d", want)
+	}
+	waitAllRangeCount(1)
+
+	leaderDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(leaderDeadline) && !nodes[0].MetaRaftStore().IsLeader() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !nodes[0].MetaRaftStore().IsLeader() {
+		t.Fatalf("expected RoleFollower node 1 to hold MetaRaftStore leadership (leader=%d)", nodes[0].MetaRaftStore().LeaderID())
+	}
+	if nodes[0].RangeManager().Host(1).Role() != virtuallog.RoleFollower {
+		t.Fatalf("expected node 1 range 1 role=RoleFollower, got %s", nodes[0].RangeManager().Host(1).Role())
+	}
+	if nodes[1].RangeManager().Host(1).Role() != virtuallog.RolePrimary || nodes[2].RangeManager().Host(1).Role() != virtuallog.RolePrimary {
+		t.Fatalf("expected nodes 2 and 3 range 1 role=RolePrimary")
+	}
+
+	httpClient := &http.Client{Timeout: 15 * time.Second}
+	putKV := func(baseURL, key, val string) string {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, baseURL+"/kv/"+key, strings.NewReader(val))
+		if err != nil {
+			t.Fatalf("build PUT %s: %v", key, err)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT %s: %v", key, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT %s status=%d body=%s", key, resp.StatusCode, string(body))
+		}
+		return resp.Header.Get("X-TreeDB-Range-ID")
+	}
+	getKV := func(baseURL, key string) (string, string) {
+		t.Helper()
+		resp, err := httpClient.Get(baseURL + "/kv/" + key + "?consistency=linearizable")
+		if err != nil {
+			t.Fatalf("GET %s: %v", key, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", key, resp.StatusCode, string(body))
+		}
+		return string(body), resp.Header.Get("X-TreeDB-Range-ID")
+	}
+	postJSON := func(url, body string) (int, []byte) {
+		t.Helper()
+		resp, err := httpClient.Post(url, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST %s: %v", url, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// Internal barrier endpoint on the RoleFollower MUST fail closed with 409
+	// read_only_replica and MUST NOT forward/loop back through MetaRaft routing.
+	snap, _, err := nodes[0].rangeDir.Snapshot(ctx)
+	if err != nil || len(snap) != 1 {
+		t.Fatalf("snapshot initial range: err=%v len=%d", err, len(snap))
+	}
+	roReq, _ := json.Marshal(rangeExecSplitBarrierRequest{
+		Parent:         snap[0],
+		NewRangeID:     99,
+		SplitKey:       []byte("kv/m"),
+		NextRangeEpoch: snap[0].RangeEpoch + 1,
+	})
+	roStatus, roBody := postJSON(nodes[0].HTTPURL()+"/v1/ranges/exec-split-barrier", string(roReq))
+	if roStatus != http.StatusConflict || !strings.Contains(string(roBody), errCodeReadOnlyReplica) {
+		t.Fatalf("expected 409 read_only_replica on RoleFollower exec-split-barrier, got status=%d body=%s", roStatus, string(roBody))
+	}
+
+	// Pre-split writes (one routed through the RoleFollower MetaRaft leader).
+	putKV(nodes[0].HTTPURL(), "a-pre", "val-a-pre")
+	putKV(nodes[1].HTTPURL(), "z-pre", "val-z-pre")
+
+	// 1. POST /v1/ranges/split sent directly to RoleFollower MetaRaft leader.
+	status, raw := postJSON(nodes[0].HTTPURL()+"/v1/ranges/split", `{"range_id":1,"split_key":"kv/m"}`)
+	if status != http.StatusOK {
+		t.Fatalf("split via RoleFollower MetaRaft leader: status=%d body=%s", status, string(raw))
+	}
+	var split1 rangedir.SplitOutcome
+	if err := json.Unmarshal(raw, &split1); err != nil {
+		t.Fatalf("decode split1: %v body=%s", err, string(raw))
+	}
+	if split1.Left.RangeID != 1 || split1.Right.RangeID != 2 {
+		t.Fatalf("unexpected split1 outcome: %+v", split1)
+	}
+	waitAllRangeCount(2)
+
+	if rid := putKV(nodes[0].HTTPURL(), "b-post", "val-b-post"); rid != "1" {
+		t.Fatalf("PUT b-post routed to range %q, want 1", rid)
+	}
+	if rid := putKV(nodes[2].HTTPURL(), "y-post", "val-y-post"); rid != "2" {
+		t.Fatalf("PUT y-post routed to range %q, want 2", rid)
+	}
+	for _, n := range nodes {
+		if v, rid := getKV(n.HTTPURL(), "a-pre"); v != "val-a-pre" || rid != "1" {
+			t.Fatalf("node %d a-pre: v=%q rid=%q", n.cfg.NodeID, v, rid)
+		}
+		if v, rid := getKV(n.HTTPURL(), "z-pre"); v != "val-z-pre" || rid != "2" {
+			t.Fatalf("node %d z-pre: v=%q rid=%q", n.cfg.NodeID, v, rid)
+		}
+	}
+
+	// 2. POST /v1/ranges/merge sent directly to RoleFollower MetaRaft leader.
+	if !nodes[0].MetaRaftStore().IsLeader() {
+		t.Fatalf("RoleFollower node 1 lost MetaRaft leadership before merge 1")
+	}
+	status, raw = postJSON(nodes[0].HTTPURL()+"/v1/ranges/merge", `{"left_range_id":1,"right_range_id":2}`)
+	if status != http.StatusOK {
+		t.Fatalf("merge via RoleFollower MetaRaft leader: status=%d body=%s", status, string(raw))
+	}
+	var merge1 rangedir.MergeOutcome
+	if err := json.Unmarshal(raw, &merge1); err != nil {
+		t.Fatalf("decode merge1: %v body=%s", err, string(raw))
+	}
+	if merge1.Merged.RangeID != 1 || merge1.RetiredRight != 2 {
+		t.Fatalf("unexpected merge1 outcome: %+v", merge1)
+	}
+	waitAllRangeCount(1)
+
+	for _, n := range nodes {
+		for k, want := range map[string]string{
+			"a-pre":  "val-a-pre",
+			"b-post": "val-b-post",
+			"y-post": "val-y-post",
+			"z-pre":  "val-z-pre",
+		} {
+			if v, rid := getKV(n.HTTPURL(), k); v != want || rid != "1" {
+				t.Fatalf("post-merge1 node %d %s: v=%q rid=%q want=%q", n.cfg.NodeID, k, v, rid, want)
+			}
+		}
+	}
+
+	// 3. POST /v1/ranges/split (auto-estimated split key!) sent to RolePrimary
+	// non-leader node 2 (forwards to RoleFollower MetaRaft leader, which
+	// dispatches barrier execution back to a writable RolePrimary peer).
+	if !nodes[0].MetaRaftStore().IsLeader() {
+		t.Fatalf("RoleFollower node 1 lost MetaRaft leadership before split 2")
+	}
+	status, raw = postJSON(nodes[1].HTTPURL()+"/v1/ranges/split", `{"range_id":1}`)
+	if status != http.StatusOK {
+		t.Fatalf("auto split via RolePrimary node 2: status=%d body=%s", status, string(raw))
+	}
+	var split2 rangedir.SplitOutcome
+	if err := json.Unmarshal(raw, &split2); err != nil {
+		t.Fatalf("decode split2: %v body=%s", err, string(raw))
+	}
+	if split2.Left.RangeID != 1 || split2.Right.RangeID != 3 {
+		t.Fatalf("unexpected split2 outcome: %+v (want monotonic right=3)", split2)
+	}
+	waitAllRangeCount(2)
+
+	// 4. POST /v1/ranges/merge sent to RolePrimary non-leader node 3.
+	if !nodes[0].MetaRaftStore().IsLeader() {
+		t.Fatalf("RoleFollower node 1 lost MetaRaft leadership before merge 2")
+	}
+	status, raw = postJSON(nodes[2].HTTPURL()+"/v1/ranges/merge", `{"left_range_id":1,"right_range_id":3}`)
+	if status != http.StatusOK {
+		t.Fatalf("merge via RolePrimary node 3: status=%d body=%s", status, string(raw))
+	}
+	var merge2 rangedir.MergeOutcome
+	if err := json.Unmarshal(raw, &merge2); err != nil {
+		t.Fatalf("decode merge2: %v body=%s", err, string(raw))
+	}
+	if merge2.Merged.RangeID != 1 || merge2.RetiredRight != 3 {
+		t.Fatalf("unexpected merge2 outcome: %+v", merge2)
+	}
+	waitAllRangeCount(1)
+
+	for _, n := range nodes {
+		for k, want := range map[string]string{
+			"a-pre":  "val-a-pre",
+			"b-post": "val-b-post",
+			"y-post": "val-y-post",
+			"z-pre":  "val-z-pre",
+		} {
+			if v, rid := getKV(n.HTTPURL(), k); v != want || rid != "1" {
+				t.Fatalf("post-merge2 node %d %s: v=%q rid=%q want=%q", n.cfg.NodeID, k, v, rid, want)
+			}
+		}
 	}
 }
 
