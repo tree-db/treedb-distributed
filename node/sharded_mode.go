@@ -1,0 +1,1253 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	stdsql "database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/replication"
+
+	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/gateway"
+	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
+	"github.com/tree-db/treedb-distributed/rangedir"
+	"github.com/tree-db/treedb-distributed/transport/tcp"
+	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
+	"github.com/tree-db/treedb-distributed/virtuallog"
+)
+
+const (
+	headerRangeAdminHop      = "X-TreeDB-Range-Admin-Hop"
+	defaultReconcilePassWait = 2 * time.Second
+	errCodeConflict          = "conflict"
+	errCodeNotImplemented    = "not_implemented"
+)
+
+type rangesListResponse struct {
+	CatalogVersion uint64                     `json:"catalog_version"`
+	Ranges         []rangedir.RangeDescriptor `json:"ranges"`
+}
+
+type rangeSplitRequest struct {
+	RangeID     uint64 `json:"range_id"`
+	SplitKey    string `json:"split_key,omitempty"`
+	SplitKeyHex string `json:"split_key_hex,omitempty"`
+}
+
+type rangeMergeRequest struct {
+	LeftRangeID  uint64 `json:"left_range_id"`
+	RightRangeID uint64 `json:"right_range_id"`
+}
+
+type rangeAdminLeaderError struct {
+	Code      string `json:"code"`
+	Error     string `json:"error"`
+	LeaderID  uint64 `json:"leader_id,omitempty"`
+	LeaderURL string `json:"leader_url,omitempty"`
+}
+
+func (n *Node) initMultiRangeMode(ctx context.Context, normCfg NodeConfig) error {
+	rm, err := NewRangeManager(ctx, RangeManagerConfig{
+		NodeID:             normCfg.NodeID,
+		OwnerID:            normCfg.OwnerID,
+		DataDir:            normCfg.DataDir,
+		RaftAddr:           normCfg.RaftAddr,
+		P2PStreamAddr:      normCfg.P2PStreamAddr,
+		Peers:              normCfg.Peers,
+		PeerStreamAddrs:    normCfg.PeerStreamAddrs,
+		DBOptions:          n.hostDBOptions(),
+		DefaultDBProfile:   n.dbProfile(),
+		WALOptions:         safekeeper.DiskWALOptions{DisableSync: normCfg.DisableWALSync},
+		TickInterval:       normCfg.TickInterval,
+		ElectionTick:       normCfg.ElectionTick,
+		HeartbeatTick:      normCfg.HeartbeatTick,
+		PollInterval:       normCfg.PollInterval,
+		ApplyFuncFactory:   n.makeNodeApplyFunc,
+		CanBatchApply:      canBatchKVCommand,
+		TLS:                normCfg.TLS,
+		EnableWANLanes:     normCfg.WANLanes,
+		MaxBulkBytesPerSec: normCfg.WANMaxBulkBytesPerSec,
+	})
+	if err != nil {
+		return fmt.Errorf("node: init range manager: %w", err)
+	}
+	n.rangeMgr = rm
+
+	// Eagerly activate NativeSemanticBackend + CollectionManager + SQL DB on
+	// the quiescent SharedDB before any range writes occur.
+	if _, err := n.collectionStateForDB(rm.DB()); err != nil {
+		return fmt.Errorf("node: init shared collection state: %w", err)
+	}
+
+	voterIDs := append([]uint64(nil), normCfg.NodeIDs...)
+	slices.Sort(voterIDs)
+
+	metaGroupKey := controlplane.DefaultMetaRaftPartitionID + "/e" + strconv.FormatUint(controlplane.DefaultMetaRaftEpoch, 10)
+	metaStore, err := controlplane.NewMetaRaftStore(ctx, controlplane.MetaRaftConfig{
+		DataDir:                filepath.Join(normCfg.DataDir, "meta"),
+		PartitionID:            controlplane.DefaultMetaRaftPartitionID,
+		LocalNodeID:            normCfg.NodeID,
+		NodeIDs:                voterIDs,
+		Transport:              rm.RaftTransport().ScopedTransport(metaGroupKey),
+		PeerAddrs:              filterRemotePeers(normCfg.NodeID, normCfg.Peers),
+		PeerHTTPAddrs:          normCfg.PeerHTTPAddrs,
+		TickInterval:           normCfg.TickInterval,
+		ElectionTick:           normCfg.ElectionTick,
+		HeartbeatTick:          normCfg.HeartbeatTick,
+		DisableWALSync:         normCfg.DisableWALSync,
+		AllowNoSnapshotBackend: true,
+	})
+	if err != nil {
+		return fmt.Errorf("node: init embedded meta raft store: %w", err)
+	}
+	n.metaStore = metaStore
+
+	dir, err := rangedir.NewDirectory(metaStore)
+	if err != nil {
+		return fmt.Errorf("node: init range directory: %w", err)
+	}
+	n.rangeDir = dir
+
+	cache := rangedir.NewRangeCache(dir)
+	n.rangeCache = cache
+
+	splitCoord, err := rangedir.NewSplitCoordinator(rangedir.SplitCoordinatorConfig{
+		Directory: dir,
+		Cache:     cache,
+		Registry:  rm,
+	})
+	if err != nil {
+		return fmt.Errorf("node: init split coordinator: %w", err)
+	}
+	n.splitCoord = splitCoord
+
+	rr, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
+		Cache:    cache,
+		Provider: (*multiRangeGatewayProvider)(n),
+	})
+	if err != nil {
+		return fmt.Errorf("node: init range router: %w", err)
+	}
+	n.rangeRouter = rr
+
+	recCtx, recCancel := context.WithCancel(context.Background())
+	n.reconcileCtx = recCtx
+	n.reconcileCancel = recCancel
+	n.reconcileWakeCh = make(chan struct{}, 1)
+	return nil
+}
+
+// RangeManager returns the node's multi-range SharedDB RangeManager when
+// MultiRange is enabled, or nil in single-partition mode.
+func (n *Node) RangeManager() *RangeManager {
+	if n == nil {
+		return nil
+	}
+	return n.rangeMgr
+}
+
+// MetaRaftStore returns the embedded MetaRaftStore when MultiRange is enabled,
+// or nil in single-partition mode.
+func (n *Node) MetaRaftStore() *controlplane.MetaRaftStore {
+	if n == nil {
+		return nil
+	}
+	return n.metaStore
+}
+
+// RangeCache returns the node's multi-range RangeCache when MultiRange is
+// enabled, or nil in single-partition mode.
+func (n *Node) RangeCache() *rangedir.RangeCache {
+	if n == nil {
+		return nil
+	}
+	return n.rangeCache
+}
+
+// P2PStreamAddr returns the bound host:port address of the multi-range
+// P2PRangeStreamServer, or "" when MultiRange is disabled.
+func (n *Node) P2PStreamAddr() string {
+	if n == nil || n.rangeMgr == nil {
+		return ""
+	}
+	return n.rangeMgr.StreamAddr()
+}
+
+func (n *Node) startRangeReconciler() {
+	if !n.cfg.MultiRange || n.rangeMgr == nil || n.metaStore == nil || n.reconcileCtx == nil {
+		return
+	}
+	interval := n.cfg.PollInterval
+	if interval <= 0 {
+		interval = defaultPollInterval
+	}
+	n.reconcileWG.Add(1)
+	go func() {
+		defer n.reconcileWG.Done()
+		n.runReconcilePass()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		wasLeader := n.metaStore.IsLeader()
+		for {
+			select {
+			case <-n.reconcileCtx.Done():
+				return
+			case <-n.reconcileWakeCh:
+				wasLeader = n.metaStore.IsLeader()
+				n.runReconcilePass()
+			case <-ticker.C:
+				isLeader := n.metaStore.IsLeader()
+				if isLeader && !wasLeader {
+					wasLeader = true
+				} else {
+					wasLeader = isLeader
+				}
+				n.runReconcilePass()
+			}
+		}
+	}()
+}
+
+func (n *Node) stopRangeReconciler() {
+	if n.reconcileCancel != nil {
+		n.reconcileCancel()
+	}
+	n.reconcileWG.Wait()
+}
+
+func (n *Node) triggerRangeReconcile() {
+	if n == nil || n.reconcileWakeCh == nil {
+		return
+	}
+	select {
+	case n.reconcileWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (n *Node) runReconcilePass() {
+	if n.reconcileCtx == nil || n.reconcileCtx.Err() != nil {
+		return
+	}
+	passTimeout := defaultReconcilePassWait
+	if d := n.cfg.PollInterval * 50; d > passTimeout {
+		passTimeout = d
+	}
+	if passTimeout > 5*time.Second {
+		passTimeout = 5 * time.Second
+	}
+	passCtx, cancel := context.WithTimeout(n.reconcileCtx, passTimeout)
+	defer cancel()
+	_ = n.reconcileRangesOnce(passCtx)
+}
+
+func (n *Node) isLocalRangeReplica(desc rangedir.RangeDescriptor) bool {
+	if len(desc.Voters) == 0 && len(desc.Learners) == 0 {
+		return true
+	}
+	return slices.Contains(desc.Voters, n.cfg.NodeID) || slices.Contains(desc.Learners, n.cfg.NodeID)
+}
+
+func (n *Node) rangeMountRole(desc rangedir.RangeDescriptor) virtuallog.Role {
+	if n.cfg.Role == virtuallog.RoleFollower || slices.Contains(desc.Learners, n.cfg.NodeID) {
+		return virtuallog.RoleFollower
+	}
+	return virtuallog.RolePrimary
+}
+
+func (n *Node) reconcileRangesOnce(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	n.reconcileMu.Lock()
+	defer n.reconcileMu.Unlock()
+
+	if n.isClosed() || n.rangeMgr == nil || n.metaStore == nil || n.rangeDir == nil {
+		return nil
+	}
+
+	active, _, err := n.rangeDir.Snapshot(ctx)
+	if errors.Is(err, rangedir.ErrRangeNotFound) {
+		if !n.metaStore.IsLeader() {
+			return nil
+		}
+		voters := append([]uint64(nil), n.cfg.NodeIDs...)
+		slices.Sort(voters)
+		initDesc := rangedir.RangeDescriptor{
+			RangeID:           1,
+			StartKey:          nil,
+			EndKey:            nil,
+			RangeEpoch:        1,
+			ConsensusEpoch:    1,
+			Voters:            voters,
+			LeaseholderNodeID: n.cfg.NodeID,
+			Tier:              virtuallog.TierHotSafekeeper,
+		}
+		if _, _, berr := n.rangeDir.BootstrapInitialRange(ctx, initDesc); berr != nil &&
+			!errors.Is(berr, rangedir.ErrInvalidRangeLayout) &&
+			!errors.Is(berr, controlplane.ErrConflict) {
+			return berr
+		}
+		active, _, err = n.rangeDir.Snapshot(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	if len(active) == 0 {
+		return nil
+	}
+
+	localActive := make(map[rangedir.RangeID]rangedir.RangeDescriptor, len(active))
+	for _, d := range active {
+		if n.isLocalRangeReplica(d) {
+			localActive[d.RangeID] = d
+		}
+	}
+
+	// Phase A: Retire locally mounted ranges no longer active on this node.
+	// Drain before unmounting so sealed merge right-ranges flush all committed
+	// entries into SharedDB before the surviving left-range applies MergeBarrier.
+	mounted := n.rangeMgr.MountedDescriptors()
+	for _, m := range mounted {
+		if _, keep := localActive[m.RangeID]; keep {
+			continue
+		}
+		if h := n.rangeMgr.Host(m.RangeID); h != nil {
+			_, _ = h.SyncOnce(ctx)
+		}
+		overlapsSurviving := false
+		for _, d := range localActive {
+			if d.OverlapsSpan(m.StartKey, m.EndKey) {
+				overlapsSurviving = true
+				break
+			}
+		}
+		if overlapsSurviving {
+			// Merged into a surviving local range: unmount WITHOUT purging keys!
+			_ = n.rangeMgr.UnmountRange(ctx, m.RangeID)
+		} else {
+			_ = n.rangeMgr.RemoveRange(ctx, m.RangeID)
+		}
+	}
+
+	// Phase B: Sync and update bounds/epochs on already-mounted ranges BEFORE
+	// mounting newly split children so activeSpans never sees stale overlaps.
+	var hasPendingBarrier bool
+	for _, desc := range active {
+		if _, isRep := localActive[desc.RangeID]; !isRep {
+			continue
+		}
+		host := n.rangeMgr.Host(desc.RangeID)
+		if host == nil {
+			continue
+		}
+		curBounds, hasBounds := host.RangeBounds()
+		boundsChanged := !hasBounds ||
+			!bytes.Equal(curBounds.StartKey, desc.StartKey) ||
+			!bytes.Equal(curBounds.EndKey, desc.EndKey)
+		epochBehind := host.RangeEpoch() < desc.RangeEpoch
+		if boundsChanged || epochBehind {
+			_, _ = host.SyncOnce(ctx)
+			if ps, ok := host.PendingSplitBarrier(); ok && desc.RangeEpoch >= ps.NextRangeEpoch {
+				_ = host.MarkSplitPublished(ctx, desc.RangeEpoch)
+			}
+			if pm, ok := host.PendingMergeBarrier(); ok && desc.RangeEpoch >= pm.NextRangeEpoch {
+				_ = host.MarkMergePublished(ctx, desc.RangeEpoch)
+			}
+			_ = n.rangeMgr.UpdateRangeBounds(desc.RangeID, desc.StartKey, desc.EndKey, desc.RangeEpoch)
+		} else if host.Role() == virtuallog.RolePrimary {
+			// Keep non-leader RolePrimary replicas continuously synced with Raft.
+			_, _ = host.SyncOnce(ctx)
+		}
+		if _, ok := host.PendingSplitBarrier(); ok {
+			hasPendingBarrier = true
+		} else if _, ok := host.PendingMergeBarrier(); ok {
+			hasPendingBarrier = true
+		} else if _, ok := host.FrozenForMergeState(); ok {
+			hasPendingBarrier = true
+		}
+	}
+
+	// Phase C: Mount any newly appearing active ranges where this node is a replica.
+	// Mount multiple missing ranges concurrently so multi-node restarts with >1
+	// range never stall waiting on mismatched mount ordering across peers.
+	var toMount []rangedir.RangeDescriptor
+	for _, desc := range active {
+		if _, isRep := localActive[desc.RangeID]; !isRep {
+			continue
+		}
+		if n.rangeMgr.Host(desc.RangeID) != nil {
+			continue
+		}
+		toMount = append(toMount, desc)
+	}
+	if len(toMount) == 1 {
+		desc := toMount[0]
+		role := n.rangeMountRole(desc)
+		_, _ = n.rangeMgr.MountRange(ctx, MountRangeConfig{
+			Descriptor:       desc,
+			Role:             role,
+			AutoStartTailing: role == virtuallog.RoleFollower,
+		})
+	} else if len(toMount) > 1 {
+		var mountWG sync.WaitGroup
+		for _, desc := range toMount {
+			d := desc
+			role := n.rangeMountRole(d)
+			mountWG.Add(1)
+			go func() {
+				defer mountWG.Done()
+				_, _ = n.rangeMgr.MountRange(ctx, MountRangeConfig{
+					Descriptor:       d,
+					Role:             role,
+					AutoStartTailing: role == virtuallog.RoleFollower,
+				})
+			}()
+		}
+		mountWG.Wait()
+	}
+
+	// Phase D: Heal any crash-interrupted pending barriers on the MetaRaft leader
+	// and refresh the lock-free RangeCache.
+	if hasPendingBarrier && n.metaStore.IsLeader() && n.splitCoord != nil {
+		_ = n.splitCoord.RecoverAllPending(ctx)
+		if refreshed, _, rerr := n.rangeDir.Snapshot(ctx); rerr == nil && len(refreshed) > 0 {
+			active = refreshed
+		}
+	}
+	_ = n.rangeCache.ReplaceAll(active)
+	return nil
+}
+
+// --- multiRangeGatewayProvider (gateway.HostProvider) ---
+
+type multiRangeGatewayProvider Node
+
+var _ gateway.HostProvider = (*multiRangeGatewayProvider)(nil)
+
+func (p *multiRangeGatewayProvider) NodeID() string {
+	return (*Node)(p).ControlPlaneNodeID()
+}
+
+func (p *multiRangeGatewayProvider) RaftNodeID() uint64 {
+	return (*Node)(p).cfg.NodeID
+}
+
+func (p *multiRangeGatewayProvider) DefaultPartitionID() string {
+	n := (*Node)(p)
+	if n.rangeMgr != nil {
+		if n.rangeMgr.Host(1) != nil {
+			return rangedir.RangeID(1).PartitionID()
+		}
+		if mounted := n.rangeMgr.MountedDescriptors(); len(mounted) > 0 {
+			return mounted[0].PartitionID()
+		}
+	}
+	return rangedir.RangeID(1).PartitionID()
+}
+
+func (p *multiRangeGatewayProvider) LocalHost(partitionID string) *virtuallog.PartitionHost {
+	n := (*Node)(p)
+	if n.rangeMgr == nil {
+		return nil
+	}
+	if partitionID == "" {
+		if h := n.rangeMgr.Host(1); h != nil {
+			return h
+		}
+		if mounted := n.rangeMgr.MountedDescriptors(); len(mounted) > 0 {
+			return n.rangeMgr.Host(mounted[0].RangeID)
+		}
+		return nil
+	}
+	if h := n.rangeMgr.HostByPartitionID(partitionID); h != nil {
+		return h
+	}
+	if id, err := strconv.ParseUint(strings.TrimPrefix(partitionID, "range-"), 10, 64); err == nil && id > 0 {
+		return n.rangeMgr.Host(rangedir.RangeID(id))
+	}
+	return nil
+}
+
+func (p *multiRangeGatewayProvider) sharedCollectionState() *dbCollectionState {
+	n := (*Node)(p)
+	if n.rangeMgr == nil || n.rangeMgr.DB() == nil {
+		return nil
+	}
+	st, err := n.collectionStateForDB(n.rangeMgr.DB())
+	if err != nil {
+		return nil
+	}
+	return st
+}
+
+func (p *multiRangeGatewayProvider) CollectionManager() *collections.CollectionManager {
+	if st := p.sharedCollectionState(); st != nil {
+		return st.mgr
+	}
+	return nil
+}
+
+func (p *multiRangeGatewayProvider) CollectionBackend() *backenddb.DB {
+	if st := p.sharedCollectionState(); st != nil {
+		return st.backend
+	}
+	return nil
+}
+
+func (p *multiRangeGatewayProvider) LocalSQLDB() *stdsql.DB {
+	if st := p.sharedCollectionState(); st != nil {
+		return st.sqlDB
+	}
+	return nil
+}
+
+func (p *multiRangeGatewayProvider) ResolveLeaderHint(ctx context.Context, partitionID, hint string) (string, bool) {
+	return (*nodeGatewayProvider)(p).ResolveLeaderHint(ctx, partitionID, hint)
+}
+
+func (p *multiRangeGatewayProvider) PrimaryCandidates(_ context.Context, partitionID string, _ bool) ([]string, error) {
+	n := (*Node)(p)
+	n.routeMu.RLock()
+	peerCopy := make(map[uint64]string, len(n.peerHTTPAddrs))
+	for id, u := range n.peerHTTPAddrs {
+		peerCopy[id] = u
+	}
+	n.routeMu.RUnlock()
+
+	if len(peerCopy) == 0 {
+		return nil, nil
+	}
+
+	selfURL := strings.TrimRight(strings.TrimSpace(n.AdvertiseHTTPURL()), "/")
+	var out []string
+	seen := make(map[string]struct{}, len(peerCopy))
+	add := func(raw string) {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u == "" || u == selfURL {
+			return
+		}
+		if _, dup := seen[u]; dup {
+			return
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+
+	if n.rangeMgr != nil && partitionID != "" {
+		if leaderID := n.rangeMgr.RangeLeaderIDByPartitionID(partitionID); leaderID != 0 {
+			if u, ok := peerCopy[leaderID]; ok {
+				add(u)
+			}
+		}
+	}
+	ids := make([]uint64, 0, len(peerCopy))
+	for id := range peerCopy {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		add(peerCopy[id])
+	}
+	return out, nil
+}
+
+func (p *multiRangeGatewayProvider) ForwardHTTPClient() *http.Client {
+	return (*Node)(p).forwardClient
+}
+
+func (p *multiRangeGatewayProvider) SelfHTTPURL() string {
+	return (*Node)(p).AdvertiseHTTPURL()
+}
+
+func (p *multiRangeGatewayProvider) RecordWrite(_ string) {}
+
+func (p *multiRangeGatewayProvider) IsClosed() bool {
+	n := (*Node)(p)
+	return n.isClosed() || n.isClockFencedFast()
+}
+
+// --- HTTP Admin API: /v1/ranges, /v1/ranges/split, /v1/ranges/merge ---
+
+func (n *Node) wrapRangeAdmin(next http.HandlerFunc) http.HandlerFunc {
+	if !n.tls.enabled() {
+		return next
+	}
+	enforceAdmin := n.tls.requireClientCert || n.tls.hasCA()
+	mw := tlsconfig.RequireRoleMiddleware(enforceAdmin, tlsconfig.RoleControlPlane, tlsconfig.RoleNode)
+	protected := mw(next)
+	return protected.ServeHTTP
+}
+
+func (n *Node) resolvePeerHTTPURL(nodeID uint64) string {
+	if nodeID == 0 {
+		return ""
+	}
+	if nodeID == n.cfg.NodeID {
+		return strings.TrimRight(strings.TrimSpace(n.AdvertiseHTTPURL()), "/")
+	}
+	n.routeMu.RLock()
+	u := n.peerHTTPAddrs[nodeID]
+	n.routeMu.RUnlock()
+	return strings.TrimRight(strings.TrimSpace(u), "/")
+}
+
+func (n *Node) metaLeaderInfo() (uint64, string) {
+	if n.metaStore == nil {
+		return 0, ""
+	}
+	leaderID := n.metaStore.LeaderID()
+	leaderURL := n.resolvePeerHTTPURL(leaderID)
+	if leaderURL == "" {
+		leaderURL = strings.TrimRight(strings.TrimSpace(n.metaStore.LeaderURL()), "/")
+	}
+	return leaderID, leaderURL
+}
+
+func (n *Node) writeNotMetaLeaderOrForward(w http.ResponseWriter, r *http.Request, rawBody []byte) bool {
+	if n.metaStore != nil && n.metaStore.IsLeader() {
+		return false
+	}
+	leaderID, leaderURL := n.metaLeaderInfo()
+	selfURL := strings.TrimRight(strings.TrimSpace(n.AdvertiseHTTPURL()), "/")
+	if leaderURL != "" && leaderURL != selfURL && r.Header.Get(headerRangeAdminHop) == "" {
+		n.forwardRangeAdminHTTP(w, r, leaderURL, rawBody)
+		return true
+	}
+	status := http.StatusServiceUnavailable
+	msg := "embedded MetaRaftStore has no elected leader yet"
+	if leaderID != 0 {
+		status = http.StatusConflict
+		msg = fmt.Sprintf("node %d is not MetaRaftStore leader (leader=%d)", n.cfg.NodeID, leaderID)
+	}
+	writeJSON(w, status, rangeAdminLeaderError{
+		Code:      errCodeNotLeader,
+		Error:     msg,
+		LeaderID:  leaderID,
+		LeaderURL: leaderURL,
+	})
+	return true
+}
+
+func (n *Node) forwardRangeAdminHTTP(w http.ResponseWriter, r *http.Request, targetBaseURL string, rawBody []byte) {
+	targetURL := strings.TrimRight(targetBaseURL, "/") + r.URL.RequestURI()
+	var bodyReader io.Reader
+	if len(rawBody) > 0 {
+		bodyReader = bytes.NewReader(rawBody)
+	}
+	fwdReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bodyReader)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, errCodeInternal, fmt.Sprintf("build forward request: %v", err))
+		return
+	}
+	if ct := r.Header.Get("Content-Type"); ct != "" {
+		fwdReq.Header.Set("Content-Type", ct)
+	} else if len(rawBody) > 0 {
+		fwdReq.Header.Set("Content-Type", "application/json")
+	}
+	fwdReq.Header.Set("Accept", "application/json")
+	fwdReq.Header.Set(headerRangeAdminHop, "1")
+
+	resp, err := n.forwardClient.Do(fwdReq)
+	if err != nil {
+		status := http.StatusServiceUnavailable
+		if errors.Is(err, context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		}
+		writeAPIError(w, status, errCodeInternal, fmt.Sprintf("forward range admin request to %s: %v", targetBaseURL, err))
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	limit := n.maxForwardRespBytes
+	if limit <= 0 {
+		limit = maxForwardResponseBytes
+	}
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if readErr != nil {
+		writeAPIError(w, http.StatusBadGateway, errCodeInternal, fmt.Sprintf("read forwarded response: %v", readErr))
+		return
+	}
+	if int64(len(respBody)) > limit {
+		writeAPIError(w, http.StatusBadGateway, errCodeInternal, "forwarded range admin response too large")
+		return
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	} else {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(respBody)
+}
+
+func (n *Node) writeRangeAdminError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, rangedir.ErrInvalidRangeLayout), errors.Is(err, virtuallog.ErrInvalidConfig):
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, err.Error())
+	case errors.Is(err, rangedir.ErrRangeNotFound), errors.Is(err, tcp.ErrRangeNotFound):
+		writeAPIError(w, http.StatusNotFound, errCodeNotFound, err.Error())
+	case errors.Is(err, rangedir.ErrStaleRangeEpoch),
+		errors.Is(err, rangedir.ErrRangeEpochMismatch),
+		errors.Is(err, virtuallog.ErrRangeEpochMismatch),
+		errors.Is(err, rangedir.ErrPlacementAffinityMismatch),
+		errors.Is(err, controlplane.ErrConflict):
+		writeAPIError(w, http.StatusConflict, errCodeConflict, err.Error())
+	case errors.Is(err, controlplane.ErrNotLeader), errors.Is(err, virtuallog.ErrNotLeader):
+		leaderID, leaderURL := n.metaLeaderInfo()
+		status := http.StatusConflict
+		if leaderID == 0 {
+			status = http.StatusServiceUnavailable
+		}
+		writeJSON(w, status, rangeAdminLeaderError{
+			Code:      errCodeNotLeader,
+			Error:     err.Error(),
+			LeaderID:  leaderID,
+			LeaderURL: leaderURL,
+		})
+	case errors.Is(err, virtuallog.ErrClosed):
+		writeAPIError(w, http.StatusServiceUnavailable, errCodeClosed, err.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		writeAPIError(w, http.StatusGatewayTimeout, errCodeTimeout, err.Error())
+	default:
+		writeMappedError(w, err)
+	}
+}
+
+func (n *Node) readRawAdminBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = defaultAdminMaxBodyBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func decodeSingleJSON(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("request body must contain a single JSON object")
+	}
+	return nil
+}
+
+func (n *Node) handleV1Ranges(w http.ResponseWriter, r *http.Request) {
+	if !n.cfg.MultiRange || n.rangeDir == nil {
+		writeAPIError(w, http.StatusNotImplemented, errCodeNotImplemented, "multi-range mode (-multi-range) is not enabled on this node")
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+
+	active, ver, err := n.rangeDir.Snapshot(r.Context())
+	if errors.Is(err, rangedir.ErrRangeNotFound) {
+		_ = n.reconcileRangesOnce(r.Context())
+		active, ver, err = n.rangeDir.Snapshot(r.Context())
+		if errors.Is(err, rangedir.ErrRangeNotFound) {
+			if !n.metaStore.IsLeader() {
+				_, leaderURL := n.metaLeaderInfo()
+				selfURL := strings.TrimRight(strings.TrimSpace(n.AdvertiseHTTPURL()), "/")
+				if leaderURL != "" && leaderURL != selfURL && r.Header.Get(headerRangeAdminHop) == "" {
+					n.forwardRangeAdminHTTP(w, r, leaderURL, nil)
+					return
+				}
+			}
+			writeJSON(w, http.StatusOK, rangesListResponse{
+				CatalogVersion: 0,
+				Ranges:         []rangedir.RangeDescriptor{},
+			})
+			return
+		}
+	}
+	if err != nil {
+		if !n.metaStore.IsLeader() {
+			_, leaderURL := n.metaLeaderInfo()
+			selfURL := strings.TrimRight(strings.TrimSpace(n.AdvertiseHTTPURL()), "/")
+			if leaderURL != "" && leaderURL != selfURL && r.Header.Get(headerRangeAdminHop) == "" {
+				n.forwardRangeAdminHTTP(w, r, leaderURL, nil)
+				return
+			}
+		}
+		n.writeRangeAdminError(w, err)
+		return
+	}
+	if len(active) > 0 && n.rangeCache != nil {
+		_ = n.rangeCache.ReplaceAll(active)
+	}
+	writeJSON(w, http.StatusOK, rangesListResponse{
+		CatalogVersion: ver,
+		Ranges:         active,
+	})
+}
+
+func (n *Node) handleV1RangesSplit(w http.ResponseWriter, r *http.Request) {
+	if !n.cfg.MultiRange || n.splitCoord == nil {
+		writeAPIError(w, http.StatusNotImplemented, errCodeNotImplemented, "multi-range mode (-multi-range) is not enabled on this node")
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+
+	rawBody, err := n.readRawAdminBody(w, r, defaultAdminMaxBodyBytes)
+	if err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	var req rangeSplitRequest
+	if err := decodeSingleJSON(rawBody, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if req.RangeID == 0 {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "range_id must be >= 1")
+		return
+	}
+	if req.SplitKey != "" && req.SplitKeyHex != "" {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "split_key and split_key_hex are mutually exclusive")
+		return
+	}
+
+	var splitKey []byte
+	if req.SplitKeyHex != "" {
+		decoded, derr := hex.DecodeString(strings.TrimSpace(req.SplitKeyHex))
+		if derr != nil || len(decoded) == 0 {
+			writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("invalid split_key_hex: %v", derr))
+			return
+		}
+		splitKey = decoded
+	} else if req.SplitKey != "" {
+		splitKey = []byte(req.SplitKey)
+	}
+
+	if n.writeNotMetaLeaderOrForward(w, r, rawBody) {
+		return
+	}
+
+	_ = n.reconcileRangesOnce(r.Context())
+
+	rangeID := rangedir.RangeID(req.RangeID)
+	host := n.rangeMgr.Host(rangeID)
+	if host == nil || host.Role() != virtuallog.RolePrimary {
+		// Check whether the range exists and if another node is primary/leader.
+		snap, _, serr := n.rangeDir.Snapshot(r.Context())
+		if serr != nil {
+			n.writeRangeAdminError(w, serr)
+			return
+		}
+		var (
+			foundDesc rangedir.RangeDescriptor
+			found     bool
+		)
+		for _, d := range snap {
+			if d.RangeID == rangeID {
+				foundDesc = d
+				found = true
+				break
+			}
+		}
+		if !found {
+			writeAPIError(w, http.StatusNotFound, errCodeNotFound, fmt.Sprintf("range %d not found", rangeID))
+			return
+		}
+		primaryID := n.rangeMgr.RangeLeaderID(rangeID)
+		if primaryID == 0 {
+			primaryID = foundDesc.LeaseholderNodeID
+		}
+		if primaryID == 0 && len(foundDesc.Voters) > 0 {
+			primaryID = foundDesc.Voters[0]
+		}
+		primaryURL := n.resolvePeerHTTPURL(primaryID)
+		selfURL := strings.TrimRight(strings.TrimSpace(n.AdvertiseHTTPURL()), "/")
+		if primaryURL != "" && primaryURL != selfURL && r.Header.Get(headerRangeAdminHop) == "" {
+			n.forwardRangeAdminHTTP(w, r, primaryURL, rawBody)
+			return
+		}
+		writeJSON(w, http.StatusConflict, rangeAdminLeaderError{
+			Code:      errCodeNotLeader,
+			Error:     fmt.Sprintf("node %d is not primary for range %d", n.cfg.NodeID, rangeID),
+			LeaderID:  primaryID,
+			LeaderURL: primaryURL,
+		})
+		return
+	}
+
+	if len(splitKey) == 0 {
+		bounds, ok := host.RangeBounds()
+		if !ok {
+			writeAPIError(w, http.StatusConflict, errCodeConflict, fmt.Sprintf("range %d has no range bounds", rangeID))
+			return
+		}
+		estKey, found, estErr := replication.EstimateRangeSplitKey(n.rangeMgr.DB(), bounds)
+		if estErr != nil {
+			n.writeRangeAdminError(w, estErr)
+			return
+		}
+		if !found || len(estKey) == 0 {
+			writeAPIError(w, http.StatusConflict, errCodeConflict, fmt.Sprintf("range %d does not contain enough keys to estimate a split key", rangeID))
+			return
+		}
+		splitKey = estKey
+	}
+
+	outcome, err := n.splitCoord.AdminSplit(r.Context(), rangeID, splitKey)
+	if err != nil {
+		n.writeRangeAdminError(w, err)
+		return
+	}
+	n.triggerRangeReconcile()
+	writeJSON(w, http.StatusOK, outcome)
+}
+
+func (n *Node) handleV1RangesMerge(w http.ResponseWriter, r *http.Request) {
+	if !n.cfg.MultiRange || n.splitCoord == nil {
+		writeAPIError(w, http.StatusNotImplemented, errCodeNotImplemented, "multi-range mode (-multi-range) is not enabled on this node")
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+		return
+	}
+
+	rawBody, err := n.readRawAdminBody(w, r, defaultAdminMaxBodyBytes)
+	if err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	var req rangeMergeRequest
+	if err := decodeSingleJSON(rawBody, &req); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if req.LeftRangeID == 0 || req.RightRangeID == 0 || req.LeftRangeID == req.RightRangeID {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "left_range_id and right_range_id must be distinct non-zero range IDs")
+		return
+	}
+
+	if n.writeNotMetaLeaderOrForward(w, r, rawBody) {
+		return
+	}
+
+	_ = n.reconcileRangesOnce(r.Context())
+
+	outcome, err := n.splitCoord.AdminMerge(r.Context(), rangedir.RangeID(req.LeftRangeID), rangedir.RangeID(req.RightRangeID))
+	if err != nil {
+		n.writeRangeAdminError(w, err)
+		return
+	}
+	n.triggerRangeReconcile()
+	writeJSON(w, http.StatusOK, outcome)
+}
+
+// --- Multi-range HTTP KV routing (/kv/{key} and /v1/kv/{read,write,delete}) ---
+
+func (n *Node) handleMultiRangeKV(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimPrefix(r.URL.Path, "/kv/")
+	if key == "" {
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, "kv key is empty")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		n.handleMultiRangeKVGet(w, r, key)
+	case http.MethodPut:
+		n.handleMultiRangeKVPut(w, r, key)
+	case http.MethodDelete:
+		n.handleMultiRangeKVDelete(w, r, key)
+	default:
+		w.Header().Set("Allow", "GET, PUT, DELETE")
+		writeAPIError(w, http.StatusMethodNotAllowed, errCodeInvalidRequest, "method not allowed")
+	}
+}
+
+func (n *Node) handleMultiRangeKVGet(w http.ResponseWriter, r *http.Request, key string) {
+	q := r.URL.Query()
+	var opts virtuallog.ReadOptions
+	switch strings.ToLower(strings.TrimSpace(q.Get("consistency"))) {
+	case "", "eventual":
+		opts.Consistency = virtuallog.ReadEventual
+	case "session":
+		opts.Consistency = virtuallog.ReadSession
+	case "linearizable":
+		opts.Consistency = virtuallog.ReadLinearizable
+	default:
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("invalid consistency %q", q.Get("consistency")))
+		return
+	}
+	if raw := strings.TrimSpace(q.Get("min_epoch")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("invalid min_epoch %q", raw))
+			return
+		}
+		opts.MinEpoch = v
+	}
+	if raw := strings.TrimSpace(q.Get("min_index")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("invalid min_index %q", raw))
+			return
+		}
+		opts.MinIndex = v
+	}
+
+	dbKey := makeKVDBKey(key)
+	var (
+		val       []byte
+		found     bool
+		appliedWM replication.Watermark
+	)
+	readFn := func(db *treedb.DB) error {
+		got, gerr := db.GetAppend(dbKey, nil)
+		if gerr != nil {
+			if errors.Is(gerr, treedb.ErrKeyNotFound) {
+				found = false
+				return nil
+			}
+			return gerr
+		}
+		found = true
+		val = got
+		return nil
+	}
+	desc, err := n.rangeRouter.ReadKey(r.Context(), dbKey, opts, readFn)
+	if err != nil {
+		// Reconcile once if a newly-split range has not finished mounting locally yet.
+		_ = n.reconcileRangesOnce(r.Context())
+		desc, err = n.rangeRouter.ReadKey(r.Context(), dbKey, opts, readFn)
+	}
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	if h := n.rangeMgr.Host(desc.RangeID); h != nil {
+		if wm, werr := h.Watermark(); werr == nil {
+			appliedWM = wm
+		}
+	}
+	w.Header().Set("X-TreeDB-Range-ID", strconv.FormatUint(uint64(desc.RangeID), 10))
+	w.Header().Set("X-TreeDB-Epoch", strconv.FormatUint(appliedWM.Epoch, 10))
+	w.Header().Set("X-TreeDB-Index", strconv.FormatUint(appliedWM.Index, 10))
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(len(val)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(val)
+}
+
+func (n *Node) handleMultiRangeKVPut(w http.ResponseWriter, r *http.Request, key string) {
+	r.Body = http.MaxBytesReader(w, r.Body, n.cfg.MaxBodyBytes)
+	val, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, errCodeInvalidRequest, "request body too large")
+			return
+		}
+		writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("read body: %v", err))
+		return
+	}
+	payload, err := encodeKVCommand(kvOpPut, key, val)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	n.proposeMultiRangeKV(w, r, key, payload)
+}
+
+func (n *Node) handleMultiRangeKVDelete(w http.ResponseWriter, r *http.Request, key string) {
+	payload, err := encodeKVCommand(kvOpDelete, key, nil)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	n.proposeMultiRangeKV(w, r, key, payload)
+}
+
+func (n *Node) proposeMultiRangeKV(w http.ResponseWriter, r *http.Request, key string, payload []byte) {
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idemKey == "" {
+		idemKey = fmt.Sprintf("auto-%s-%s-%d", n.cfg.OwnerID, n.bootNonce, n.reqSeq.Add(1))
+	}
+	dbKey := makeKVDBKey(key)
+	res, desc, err := n.rangeRouter.SubmitKey(r.Context(), dbKey, idemKey, payload)
+	if err != nil {
+		writeMappedError(w, err)
+		return
+	}
+	w.Header().Set("X-TreeDB-Range-ID", strconv.FormatUint(uint64(desc.RangeID), 10))
+	writeJSON(w, http.StatusOK, KVWriteResponse{
+		Watermark: res.Watermark,
+		Duplicate: res.Duplicate,
+	})
+}
+
+func (n *Node) handleMultiRangeV1Read(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeJepsenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required", false)
+		return
+	}
+	var req JepsenReadRequest
+	if _, ok := n.readJepsenBody(w, r, &req); !ok {
+		return
+	}
+	if req.Key == "" {
+		writeJepsenError(w, http.StatusBadRequest, "invalid_key", "key must be non-empty", false)
+		return
+	}
+	var opts virtuallog.ReadOptions
+	switch strings.ToLower(strings.TrimSpace(req.Consistency)) {
+	case "", "linearizable":
+		opts.Consistency = virtuallog.ReadLinearizable
+	case "eventual":
+		opts.Consistency = virtuallog.ReadEventual
+	default:
+		writeJepsenError(w, http.StatusBadRequest, "invalid_consistency", fmt.Sprintf("unsupported consistency %q (expected \"linearizable\" or \"eventual\")", req.Consistency), false)
+		return
+	}
+	ctx, cancel, ok := n.jepsenRequestContext(w, r.Context(), req.TimeoutMS)
+	if !ok {
+		return
+	}
+	defer cancel()
+
+	dbKey := makeKVDBKey(req.Key)
+	var (
+		val   []byte
+		found bool
+	)
+	readFn := func(db *treedb.DB) error {
+		got, gerr := db.GetAppend(dbKey, nil)
+		if gerr != nil {
+			if errors.Is(gerr, treedb.ErrKeyNotFound) {
+				found = false
+				return nil
+			}
+			return gerr
+		}
+		found = true
+		val = got
+		return nil
+	}
+	_, err := n.rangeRouter.ReadKey(ctx, dbKey, opts, readFn)
+	if err != nil {
+		_ = n.reconcileRangesOnce(ctx)
+		_, err = n.rangeRouter.ReadKey(ctx, dbKey, opts, readFn)
+	}
+	if err != nil {
+		writeJepsenOpError(w, err, false)
+		return
+	}
+	resp := JepsenReadResponse{Found: found}
+	if found {
+		resp.Value = string(val)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (n *Node) handleMultiRangeV1Write(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeJepsenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required", false)
+		return
+	}
+	var req JepsenWriteRequest
+	if _, ok := n.readJepsenBody(w, r, &req); !ok {
+		return
+	}
+	if req.Key == "" {
+		writeJepsenError(w, http.StatusBadRequest, "invalid_key", "key must be non-empty", false)
+		return
+	}
+	ctx, cancel, ok := n.jepsenRequestContext(w, r.Context(), req.TimeoutMS)
+	if !ok {
+		return
+	}
+	defer cancel()
+
+	payload, err := encodeKVCommand(kvOpPut, req.Key, []byte(req.Value))
+	if err != nil {
+		writeJepsenError(w, http.StatusBadRequest, "invalid_request", err.Error(), false)
+		return
+	}
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idemKey == "" {
+		idemKey = fmt.Sprintf("jepsen-w-%s-%s-%d", n.cfg.OwnerID, n.bootNonce, n.reqSeq.Add(1))
+	}
+	if _, _, err := n.rangeRouter.SubmitKey(ctx, makeKVDBKey(req.Key), idemKey, payload); err != nil {
+		writeJepsenOpError(w, err, true)
+		return
+	}
+	writeJSON(w, http.StatusOK, JepsenWriteResponse{OK: true})
+}
+
+func (n *Node) handleMultiRangeV1Delete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeJepsenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required", false)
+		return
+	}
+	var req JepsenDeleteRequest
+	if _, ok := n.readJepsenBody(w, r, &req); !ok {
+		return
+	}
+	if req.Key == "" {
+		writeJepsenError(w, http.StatusBadRequest, "invalid_key", "key must be non-empty", false)
+		return
+	}
+	ctx, cancel, ok := n.jepsenRequestContext(w, r.Context(), req.TimeoutMS)
+	if !ok {
+		return
+	}
+	defer cancel()
+
+	payload, err := encodeKVCommand(kvOpDelete, req.Key, nil)
+	if err != nil {
+		writeJepsenError(w, http.StatusBadRequest, "invalid_request", err.Error(), false)
+		return
+	}
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idemKey == "" {
+		idemKey = fmt.Sprintf("jepsen-d-%s-%s-%d", n.cfg.OwnerID, n.bootNonce, n.reqSeq.Add(1))
+	}
+	if _, _, err := n.rangeRouter.SubmitKey(ctx, makeKVDBKey(req.Key), idemKey, payload); err != nil {
+		writeJepsenOpError(w, err, true)
+		return
+	}
+	writeJSON(w, http.StatusOK, JepsenWriteResponse{OK: true})
+}

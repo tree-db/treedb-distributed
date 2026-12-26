@@ -1,0 +1,1194 @@
+package node
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/protocol/mongo_gateway/wire"
+
+	"github.com/tree-db/treedb-distributed/controlplane"
+	"github.com/tree-db/treedb-distributed/rangedir"
+	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
+	"github.com/tree-db/treedb-distributed/virtuallog"
+)
+
+func TestMultiRangeConfigValidation(t *testing.T) {
+	baseDir := t.TempDir()
+
+	invalidCases := []struct {
+		name string
+		cfg  NodeConfig
+	}{
+		{
+			name: "cloud_hot_rejected",
+			cfg: NodeConfig{
+				Mode:       ModeCloudHot,
+				NodeID:     1,
+				DataDir:    filepath.Join(baseDir, "ch"),
+				MultiRange: true,
+			},
+		},
+		{
+			name: "cloud_cold_rejected",
+			cfg: NodeConfig{
+				Mode:       ModeCloudCold,
+				NodeID:     1,
+				DataDir:    filepath.Join(baseDir, "cc"),
+				MultiRange: true,
+			},
+		},
+		{
+			name: "query_only_rejected",
+			cfg: NodeConfig{
+				Mode:       ModeSelfHosted,
+				Role:       RoleQueryOnly,
+				NodeID:     1,
+				DataDir:    filepath.Join(baseDir, "qo"),
+				MultiRange: true,
+			},
+		},
+		{
+			name: "controlplane_url_rejected",
+			cfg: NodeConfig{
+				Mode:               ModeSelfHosted,
+				NodeID:             1,
+				ControlPlaneNodeID: "1",
+				ControlPlaneURL:    "http://127.0.0.1:7300",
+				DataDir:            filepath.Join(baseDir, "cp"),
+				MultiRange:         true,
+			},
+		},
+		{
+			name: "legacy_p2p_addr_rejected",
+			cfg: NodeConfig{
+				Mode:       ModeSelfHosted,
+				NodeID:     1,
+				DataDir:    filepath.Join(baseDir, "p2p"),
+				MultiRange: true,
+				P2PAddr:    "127.0.0.1:9001",
+			},
+		},
+		{
+			name: "legacy_p2p_snapshot_url_rejected",
+			cfg: NodeConfig{
+				Mode:           ModeSelfHosted,
+				NodeID:         1,
+				DataDir:        filepath.Join(baseDir, "snap"),
+				MultiRange:     true,
+				P2PSnapshotURL: "http://127.0.0.1:9002",
+			},
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.cfg.withDefaultsAndValidate()
+			if !errors.Is(err, virtuallog.ErrInvalidConfig) {
+				t.Fatalf("%s: expected ErrInvalidConfig, got %v", tc.name, err)
+			}
+		})
+	}
+
+	t.Run("valid_defaults_and_empty_partition_allowed", func(t *testing.T) {
+		norm, err := (NodeConfig{
+			Mode:       ModeSelfHosted,
+			NodeID:     1,
+			DataDir:    filepath.Join(baseDir, "ok"),
+			MultiRange: true,
+		}).withDefaultsAndValidate()
+		if err != nil {
+			t.Fatalf("withDefaultsAndValidate: %v", err)
+		}
+		if norm.P2PStreamAddr != "127.0.0.1:0" {
+			t.Fatalf("P2PStreamAddr = %q, want 127.0.0.1:0", norm.P2PStreamAddr)
+		}
+		if norm.P2PAddr != "" {
+			t.Fatalf("P2PAddr = %q, want empty in multi-range mode", norm.P2PAddr)
+		}
+	})
+
+	t.Run("disabled_multi_range_returns_501", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:               ModeSelfHosted,
+			NodeID:             1,
+			PartitionID:        "p0",
+			Epoch:              1,
+			DataDir:            filepath.Join(baseDir, "single"),
+			HTTPAddr:           "127.0.0.1:0",
+			RaftAddr:           "127.0.0.1:0",
+			DisableP2PSnapshot: true,
+			DisableWALSync:     true,
+		})
+		if err != nil {
+			t.Fatalf("NewNode single-partition: %v", err)
+		}
+		defer func() { _ = n.Close(context.Background()) }()
+
+		client := &http.Client{Timeout: 5 * time.Second}
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodGet, "/v1/ranges", ""},
+			{http.MethodPost, "/v1/ranges/split", `{"range_id":1}`},
+			{http.MethodPost, "/v1/ranges/merge", `{"left_range_id":1,"right_range_id":2}`},
+		} {
+			req, err := http.NewRequestWithContext(ctx, tc.method, n.HTTPURL()+tc.path, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("build req %s %s: %v", tc.method, tc.path, err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("do %s %s: %v", tc.method, tc.path, err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNotImplemented {
+				t.Fatalf("%s %s: status=%d, want 501", tc.method, tc.path, resp.StatusCode)
+			}
+		}
+	})
+}
+
+func TestRangeManager_SplitAndRetireMergedRightPreservesKeys(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	rm, err := NewRangeManager(ctx, RangeManagerConfig{
+		NodeID:           1,
+		OwnerID:          "node-1",
+		DataDir:          filepath.Join(t.TempDir(), "rm"),
+		RaftAddr:         "127.0.0.1:0",
+		P2PStreamAddr:    "127.0.0.1:0",
+		TickInterval:     10 * time.Millisecond,
+		ElectionTick:     8,
+		HeartbeatTick:    1,
+		PollInterval:     10 * time.Millisecond,
+		ApplyFuncFactory: makeRangeTestApplyFunc,
+		CanBatchApply:    canBatchKVCommand,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeManager: %v", err)
+	}
+	defer func() { _ = rm.Close() }()
+
+	dir, err := rangedir.NewDirectory(controlplane.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	initDesc, _, err := dir.BootstrapInitialRange(ctx, rangedir.RangeDescriptor{
+		RangeID:           1,
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1},
+		LeaseholderNodeID: 1,
+		Tier:              virtuallog.TierHotSafekeeper,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+	h1, err := rm.MountRange(ctx, MountRangeConfig{
+		Descriptor: initDesc,
+		Role:       virtuallog.RolePrimary,
+	})
+	if err != nil {
+		t.Fatalf("MountRange(1): %v", err)
+	}
+
+	put := func(h *virtuallog.PartitionHost, key, val string) {
+		t.Helper()
+		payload, err := encodeKVCommand(kvOpPut, key, []byte(val))
+		if err != nil {
+			t.Fatalf("encodeKVCommand(%s): %v", key, err)
+		}
+		if _, err := h.Propose(ctx, "k-"+key, payload, nil); err != nil {
+			t.Fatalf("Propose(%s): %v", key, err)
+		}
+	}
+	put(h1, "a1", "va1")
+	put(h1, "z1", "vz1")
+
+	cache := rangedir.NewRangeCache(dir)
+	sc, err := rangedir.NewSplitCoordinator(rangedir.SplitCoordinatorConfig{
+		Directory: dir,
+		Cache:     cache,
+		Registry:  rm,
+	})
+	if err != nil {
+		t.Fatalf("NewSplitCoordinator: %v", err)
+	}
+
+	splitOut, err := sc.AdminSplit(ctx, 1, []byte("m"))
+	if err != nil {
+		t.Fatalf("AdminSplit: %v", err)
+	}
+	if splitOut.Right.RangeID != 2 {
+		t.Fatalf("split right range_id = %d, want 2", splitOut.Right.RangeID)
+	}
+	h2 := rm.HostByPartitionID("range-2")
+	if h2 == nil {
+		t.Fatalf("HostByPartitionID(range-2) = nil after BootSplitRight")
+	}
+	put(h1, "a2", "va2")
+	put(h2, "z2", "vz2")
+
+	mergeOut, err := sc.AdminMerge(ctx, 1, 2)
+	if err != nil {
+		t.Fatalf("AdminMerge: %v", err)
+	}
+	if mergeOut.RetiredRight != 2 || rm.Host(2) != nil || rm.RangeCount() != 1 {
+		t.Fatalf("unexpected post-merge state: outcome=%+v host2=%v count=%d", mergeOut, rm.Host(2), rm.RangeCount())
+	}
+
+	// Verify RetireMergedRight preserved ALL user keys across both merged halves!
+	for k, want := range map[string]string{"a1": "va1", "a2": "va2", "z1": "vz1", "z2": "vz2"} {
+		got, gerr := rm.DB().Get([]byte(k))
+		if gerr != nil || string(got) != want {
+			t.Fatalf("post-merge SharedDB key %q: got=%q err=%v want=%q", k, string(got), gerr, want)
+		}
+	}
+}
+
+func TestShardedDaemon_3NodeMultiProtocolSplitMergeAndRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	// Pre-allocate distinct loopback ports for 3 nodes (HTTP, Raft, P2PStream, PG, Mongo, Native).
+	ports := reserveLoopbackAddrs(t, 18)
+	httpAddrs := []string{ports[0], ports[1], ports[2]}
+	raftAddrs := []string{ports[3], ports[4], ports[5]}
+	streamAddrs := []string{ports[6], ports[7], ports[8]}
+	pgAddrs := []string{ports[9], ports[10], ports[11]}
+	mongoAddrs := []string{ports[12], ports[13], ports[14]}
+	nativeAddrs := []string{ports[15], ports[16], ports[17]}
+
+	peers := map[uint64]string{
+		1: raftAddrs[0],
+		2: raftAddrs[1],
+		3: raftAddrs[2],
+	}
+	peerStreamAddrs := map[uint64]string{
+		1: streamAddrs[0],
+		2: streamAddrs[1],
+		3: streamAddrs[2],
+	}
+	peerHTTPAddrs := map[uint64]string{
+		1: "http://" + httpAddrs[0],
+		2: "http://" + httpAddrs[1],
+		3: "http://" + httpAddrs[2],
+	}
+
+	dataDirs := []string{
+		filepath.Join(t.TempDir(), "node-1"),
+		filepath.Join(t.TempDir(), "node-2"),
+		filepath.Join(t.TempDir(), "node-3"),
+	}
+
+	startCluster := func() []*Node {
+		nodes := make([]*Node, 3)
+		for i := 0; i < 3; i++ {
+			id := uint64(i + 1)
+			n, err := NewNode(ctx, NodeConfig{
+				Mode:                  ModeSelfHosted,
+				NodeID:                id,
+				DataDir:               dataDirs[i],
+				MultiRange:            true,
+				HTTPAddr:              httpAddrs[i],
+				RaftAddr:              raftAddrs[i],
+				P2PStreamAddr:         streamAddrs[i],
+				PGAddr:                pgAddrs[i],
+				MongoAddr:             mongoAddrs[i],
+				NativeAddr:            nativeAddrs[i],
+				Peers:                 peers,
+				PeerStreamAddrs:       peerStreamAddrs,
+				PeerHTTPAddrs:         peerHTTPAddrs,
+				TickInterval:          10 * time.Millisecond,
+				ElectionTick:          8,
+				HeartbeatTick:         1,
+				PollInterval:          15 * time.Millisecond,
+				DisableWALSync:        true,
+				WANLanes:              true,
+				WANMaxBulkBytesPerSec: 64 << 20,
+			})
+			if err != nil {
+				for j := 0; j < i; j++ {
+					_ = nodes[j].Close(context.Background())
+				}
+				t.Fatalf("NewNode(%d): %v", id, err)
+			}
+			nodes[i] = n
+		}
+		return nodes
+	}
+
+	nodes := startCluster()
+	closeCluster := func(ns []*Node) {
+		for _, n := range ns {
+			if n != nil {
+				if err := n.Close(context.Background()); err != nil {
+					t.Errorf("Node(%d).Close: %v", n.cfg.NodeID, err)
+				}
+			}
+		}
+	}
+	defer func() { closeCluster(nodes) }()
+
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+
+	// Wait for initial Range 1 bootstrap & all 3 nodes to mount Range 1.
+	waitRangeCount := func(ns []*Node, want int) {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			allOK := true
+			for _, n := range ns {
+				st, err := n.Status()
+				if err != nil || !st.MultiRange || st.RangeCount != want {
+					allOK = false
+					break
+				}
+			}
+			if allOK {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		for _, n := range ns {
+			st, _ := n.Status()
+			t.Logf("node %d status: %+v metaLeader=%d", n.cfg.NodeID, st, n.MetaRaftStore().LeaderID())
+		}
+		t.Fatalf("timed out waiting for all 3 nodes to reach RangeCount=%d", want)
+	}
+	waitRangeCount(nodes, 1)
+
+	// Verify NodeStatus fields & GET /v1/ranges.
+	for _, n := range nodes {
+		st, err := n.Status()
+		if err != nil {
+			t.Fatalf("Status node %d: %v", n.cfg.NodeID, err)
+		}
+		if !st.MultiRange || st.RangeCount != 1 || st.P2PStreamAddr == "" || st.RaftAddr == "" || !st.WANLanes {
+			t.Fatalf("unexpected NodeStatus on node %d: %+v", n.cfg.NodeID, st)
+		}
+	}
+
+	getRanges := func(baseURL string) rangesListResponse {
+		t.Helper()
+		resp, err := httpClient.Get(baseURL + "/v1/ranges")
+		if err != nil {
+			t.Fatalf("GET %s/v1/ranges: %v", baseURL, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s/v1/ranges status=%d body=%s", baseURL, resp.StatusCode, string(body))
+		}
+		var out rangesListResponse
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("decode /v1/ranges: %v body=%s", err, string(body))
+		}
+		return out
+	}
+
+	putKV := func(baseURL, key, val string) string {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, baseURL+"/kv/"+key, strings.NewReader(val))
+		if err != nil {
+			t.Fatalf("build PUT %s: %v", key, err)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT %s: %v", key, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT %s status=%d body=%s", key, resp.StatusCode, string(body))
+		}
+		return resp.Header.Get("X-TreeDB-Range-ID")
+	}
+
+	getKV := func(baseURL, key string) (string, string) {
+		t.Helper()
+		resp, err := httpClient.Get(baseURL + "/kv/" + key + "?consistency=linearizable")
+		if err != nil {
+			t.Fatalf("GET %s: %v", key, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", key, resp.StatusCode, string(body))
+		}
+		return string(body), resp.Header.Get("X-TreeDB-Range-ID")
+	}
+
+	initialRanges := getRanges(nodes[0].HTTPURL())
+	if len(initialRanges.Ranges) != 1 || initialRanges.Ranges[0].RangeID != 1 {
+		t.Fatalf("initial /v1/ranges = %+v, want [range 1]", initialRanges)
+	}
+
+	// 1. Pre-split KV writes across both sides of "kv/m".
+	putKV(nodes[0].HTTPURL(), "alpha-01", "val-alpha-01")
+	putKV(nodes[1].HTTPURL(), "delta-01", "val-delta-01")
+	putKV(nodes[2].HTTPURL(), "zeta-01", "val-zeta-01")
+	putKV(nodes[0].HTTPURL(), "omega-01", "val-omega-01")
+
+	// Find the MetaRaft leader and a non-leader node.
+	var metaLeader, metaFollower *Node
+	for _, n := range nodes {
+		if n.MetaRaftStore().IsLeader() {
+			metaLeader = n
+		} else if metaFollower == nil {
+			metaFollower = n
+		}
+	}
+	if metaLeader == nil || metaFollower == nil {
+		t.Fatalf("expected both MetaRaft leader and follower (leader=%v follower=%v)", metaLeader, metaFollower)
+	}
+
+	// 2. pgwire writes + DIST-2 SET LOCALITY DDL on MetaRaft leader.
+	pgc := dialNodePGTest(t, metaLeader.PGAddr())
+	if res := pgc.SimpleQuery(`CREATE TABLE orders (id TEXT PRIMARY KEY, qty BIGINT)`); res.err != nil {
+		_ = pgc.Close()
+		t.Fatalf("pgwire CREATE TABLE: %v", res.err)
+	}
+	if res := pgc.SimpleQuery(`INSERT INTO orders (id, qty) VALUES ('ord-a1', 10)`); res.err != nil {
+		_ = pgc.Close()
+		t.Fatalf("pgwire INSERT ord-a1: %v", res.err)
+	}
+	if res := pgc.SimpleQuery(`INSERT INTO orders (id, qty) VALUES ('ord-z1', 20)`); res.err != nil {
+		_ = pgc.Close()
+		t.Fatalf("pgwire INSERT ord-z1: %v", res.err)
+	}
+	if res := pgc.SimpleQuery(`ALTER TABLE orders SET LOCALITY REGIONAL BY ROW`); res.err != nil {
+		_ = pgc.Close()
+		t.Fatalf("pgwire DIST-2 SET LOCALITY DDL: %v", res.err)
+	}
+	_ = pgc.Close()
+
+	// Verify DIST-2 placement policy committed into embedded MetaRaftStore!
+	metaState, _, err := metaLeader.MetaRaftStore().Load(ctx)
+	if err != nil {
+		t.Fatalf("MetaRaftStore.Load after SET LOCALITY: %v", err)
+	}
+	pol, ok := metaState.PlacementPolicies["orders"]
+	if !ok || pol == nil || pol.Mode != controlplane.PlacementModeRegionalByRow {
+		t.Fatalf("expected orders placement policy REGIONAL_BY_ROW in MetaRaftStore, got %+v", metaState.PlacementPolicies)
+	}
+
+	// 3. mongo_gateway writes.
+	mgc := dialNodeMongoTest(t, nodes[1].MongoAddr())
+	if resp, err := mgc.RunCommand(bson.D{
+		{Key: "insert", Value: "events"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "evt-a1"}, {Key: "n", Value: int64(1)}},
+			bson.D{{Key: "_id", Value: "evt-z1"}, {Key: "n", Value: int64(2)}},
+		}},
+		{Key: "$db", Value: "app"},
+	}); err != nil || !nodeMongoRespOK(resp) {
+		_ = mgc.Close()
+		t.Fatalf("mongo insert pre-split: err=%v resp=%s", err, resp.String())
+	}
+	_ = mgc.Close()
+
+	// 4. Verify validation rejects bad split requests.
+	for _, badBody := range []string{
+		`{"range_id":0,"split_key":"kv/m"}`,
+		`{"range_id":1,"split_key":"kv/m","split_key_hex":"6b762f6d"}`,
+	} {
+		resp, err := httpClient.Post(metaLeader.HTTPURL()+"/v1/ranges/split", "application/json", strings.NewReader(badBody))
+		if err != nil {
+			t.Fatalf("POST bad split %s: %v", badBody, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST bad split %s: status=%d want 400", badBody, resp.StatusCode)
+		}
+	}
+
+	// 5. POST /v1/ranges/split sent to a FOLLOWER (proving transparent forwarding to MetaRaft leader!).
+	splitResp, err := httpClient.Post(metaFollower.HTTPURL()+"/v1/ranges/split", "application/json", strings.NewReader(`{"range_id":1,"split_key":"kv/m"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/ranges/split via follower: %v", err)
+	}
+	splitRaw, _ := io.ReadAll(splitResp.Body)
+	_ = splitResp.Body.Close()
+	if splitResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/ranges/split status=%d body=%s", splitResp.StatusCode, string(splitRaw))
+	}
+	var splitOutcome rangedir.SplitOutcome
+	if err := json.Unmarshal(splitRaw, &splitOutcome); err != nil {
+		t.Fatalf("decode SplitOutcome: %v body=%s", err, string(splitRaw))
+	}
+	if splitOutcome.Left.RangeID != 1 || splitOutcome.Right.RangeID != 2 {
+		t.Fatalf("unexpected SplitOutcome: %+v", splitOutcome)
+	}
+
+	// Verify ALL 3 NODES mount Range 2 via follower reconciler!
+	waitRangeCount(nodes, 2)
+	for _, n := range nodes {
+		if n.RangeManager().Host(1) == nil || n.RangeManager().Host(2) == nil {
+			t.Fatalf("node %d missing mounted range 1 or 2 after split", n.cfg.NodeID)
+		}
+	}
+
+	// Verify cross-range reads & writes across BOTH ranges!
+	rLeft := putKV(nodes[2].HTTPURL(), "beta-02", "val-beta-02")
+	rRight := putKV(nodes[1].HTTPURL(), "sigma-02", "val-sigma-02")
+	if rLeft != "1" {
+		t.Fatalf("PUT beta-02 routed to range %q, want 1", rLeft)
+	}
+	if rRight != "2" {
+		t.Fatalf("PUT sigma-02 routed to range %q, want 2", rRight)
+	}
+
+	for _, n := range nodes {
+		if v, rid := getKV(n.HTTPURL(), "alpha-01"); v != "val-alpha-01" || rid != "1" {
+			t.Fatalf("node %d alpha-01: v=%q rid=%q", n.cfg.NodeID, v, rid)
+		}
+		if v, rid := getKV(n.HTTPURL(), "beta-02"); v != "val-beta-02" || rid != "1" {
+			t.Fatalf("node %d beta-02: v=%q rid=%q", n.cfg.NodeID, v, rid)
+		}
+		if v, rid := getKV(n.HTTPURL(), "zeta-01"); v != "val-zeta-01" || rid != "2" {
+			t.Fatalf("node %d zeta-01: v=%q rid=%q", n.cfg.NodeID, v, rid)
+		}
+		if v, rid := getKV(n.HTTPURL(), "sigma-02"); v != "val-sigma-02" || rid != "2" {
+			t.Fatalf("node %d sigma-02: v=%q rid=%q", n.cfg.NodeID, v, rid)
+		}
+	}
+
+	// Post-split pgwire + mongo writes.
+	pgc2 := dialNodePGTest(t, nodes[2].PGAddr())
+	if res := pgc2.SimpleQuery(`INSERT INTO orders (id, qty) VALUES ('ord-m2', 30)`); res.err != nil {
+		_ = pgc2.Close()
+		t.Fatalf("pgwire post-split INSERT: %v", res.err)
+	}
+	qres := pgc2.SimpleQuery(`SELECT id, qty FROM orders ORDER BY id`)
+	_ = pgc2.Close()
+	if qres.err != nil || len(qres.rows) != 3 {
+		t.Fatalf("pgwire post-split SELECT: rows=%v err=%v", qres.rows, qres.err)
+	}
+
+	// 6. POST /v1/ranges/merge via FOLLOWER -> merges Range 1 + Range 2 cleanly!
+	mergeResp, err := httpClient.Post(metaFollower.HTTPURL()+"/v1/ranges/merge", "application/json", strings.NewReader(`{"left_range_id":1,"right_range_id":2}`))
+	if err != nil {
+		t.Fatalf("POST /v1/ranges/merge: %v", err)
+	}
+	mergeRaw, _ := io.ReadAll(mergeResp.Body)
+	_ = mergeResp.Body.Close()
+	if mergeResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/ranges/merge status=%d body=%s", mergeResp.StatusCode, string(mergeRaw))
+	}
+	var mergeOutcome rangedir.MergeOutcome
+	if err := json.Unmarshal(mergeRaw, &mergeOutcome); err != nil {
+		t.Fatalf("decode MergeOutcome: %v body=%s", err, string(mergeRaw))
+	}
+	if mergeOutcome.Merged.RangeID != 1 || mergeOutcome.RetiredRight != 2 {
+		t.Fatalf("unexpected MergeOutcome: %+v", mergeOutcome)
+	}
+
+	// Verify ALL 3 NODES converge back to RangeCount == 1 WITHOUT losing any right-half keys!
+	waitRangeCount(nodes, 1)
+	for _, n := range nodes {
+		if n.RangeManager().Host(2) != nil {
+			t.Fatalf("node %d still has retired range 2 mounted", n.cfg.NodeID)
+		}
+		for k, want := range map[string]string{
+			"alpha-01": "val-alpha-01",
+			"beta-02":  "val-beta-02",
+			"delta-01": "val-delta-01",
+			"zeta-01":  "val-zeta-01",
+			"sigma-02": "val-sigma-02",
+			"omega-01": "val-omega-01",
+		} {
+			if got, rid := getKV(n.HTTPURL(), k); got != want || rid != "1" {
+				t.Fatalf("post-merge node %d key %q: got=%q rid=%q want=%q", n.cfg.NodeID, k, got, rid, want)
+			}
+		}
+	}
+
+	// 7. Auto-estimate split_key (omitted in request) -> proves EstimateRangeSplitKey AND monotonic RangeID (3, never reusing retired 2)!
+	autoSplitResp, err := httpClient.Post(metaLeader.HTTPURL()+"/v1/ranges/split", "application/json", strings.NewReader(`{"range_id":1}`))
+	if err != nil {
+		t.Fatalf("POST auto /v1/ranges/split: %v", err)
+	}
+	autoSplitRaw, _ := io.ReadAll(autoSplitResp.Body)
+	_ = autoSplitResp.Body.Close()
+	if autoSplitResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST auto /v1/ranges/split status=%d body=%s", autoSplitResp.StatusCode, string(autoSplitRaw))
+	}
+	var autoOutcome rangedir.SplitOutcome
+	if err := json.Unmarshal(autoSplitRaw, &autoOutcome); err != nil {
+		t.Fatalf("decode auto SplitOutcome: %v", err)
+	}
+	if autoOutcome.Right.RangeID != 3 {
+		t.Fatalf("expected monotonic child RangeID=3 (never reusing retired 2), got %d", autoOutcome.Right.RangeID)
+	}
+	waitRangeCount(nodes, 2)
+	putKV(nodes[0].HTTPURL(), "post-auto-split", "durable-after-restart")
+
+	// 8. Full 3-node close & restart recovery!
+	closeCluster(nodes)
+	nodes = nil
+
+	nodes = startCluster()
+	waitRangeCount(nodes, 2)
+
+	restartedRanges := getRanges(nodes[0].HTTPURL())
+	if len(restartedRanges.Ranges) != 2 || restartedRanges.Ranges[0].RangeID != 1 || restartedRanges.Ranges[1].RangeID != 3 {
+		t.Fatalf("restarted /v1/ranges = %+v, want [1, 3]", restartedRanges.Ranges)
+	}
+
+	// Verify ALL committed KV keys, SQL rows, Mongo docs, and DIST-2 placement policy survived full 3-node restart!
+	for _, n := range nodes {
+		for k, want := range map[string]string{
+			"alpha-01":        "val-alpha-01",
+			"beta-02":         "val-beta-02",
+			"zeta-01":         "val-zeta-01",
+			"sigma-02":        "val-sigma-02",
+			"post-auto-split": "durable-after-restart",
+		} {
+			if got, _ := getKV(n.HTTPURL(), k); got != want {
+				t.Fatalf("restarted node %d key %q: got=%q want=%q", n.cfg.NodeID, k, got, want)
+			}
+		}
+	}
+
+	pgRestart := dialNodePGTest(t, nodes[0].PGAddr())
+	qRestart := pgRestart.SimpleQuery(`SELECT id, qty FROM orders ORDER BY id`)
+	_ = pgRestart.Close()
+	if qRestart.err != nil || len(qRestart.rows) != 3 {
+		t.Fatalf("restarted pgwire SELECT orders: rows=%v err=%v", qRestart.rows, qRestart.err)
+	}
+
+	mgRestart := dialNodeMongoTest(t, nodes[0].MongoAddr())
+	docs := nodeMongoFindDocs(t, mgRestart, "app", "events")
+	_ = mgRestart.Close()
+	if len(docs) != 2 {
+		t.Fatalf("restarted mongo app.events docs=%d want 2", len(docs))
+	}
+
+	restartedState, _, err := nodes[0].MetaRaftStore().Load(ctx)
+	if err != nil {
+		t.Fatalf("restarted MetaRaftStore.Load: %v", err)
+	}
+	if p := restartedState.PlacementPolicies["orders"]; p == nil || p.Mode != controlplane.PlacementModeRegionalByRow {
+		t.Fatalf("restarted orders placement policy lost: %+v", restartedState.PlacementPolicies)
+	}
+}
+
+func TestShardedDaemon_SubprocessCLI_3NodeMultiRange(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	// Verify CLI fail-closed mutual exclusions first.
+	for _, badArgs := range [][]string{
+		{"-data-dir=" + t.TempDir(), "-node-id=1", "-multi-range", "-p2p-addr=127.0.0.1:9999"},
+		{"-data-dir=" + t.TempDir(), "-node-id=1", "-multi-range", "-controlplane-url=http://127.0.0.1:7300"},
+	} {
+		cmd := exec.CommandContext(ctx, builtNodeBin, badArgs...)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("expected non-zero exit for invalid CLI args %v, output:\n%s", badArgs, string(out))
+		}
+	}
+
+	ports := reserveLoopbackAddrs(t, 9)
+	httpAddrs := []string{ports[0], ports[1], ports[2]}
+	raftAddrs := []string{ports[3], ports[4], ports[5]}
+	streamAddrs := []string{ports[6], ports[7], ports[8]}
+
+	peersFlag := fmt.Sprintf("1=%s,2=%s,3=%s", raftAddrs[0], raftAddrs[1], raftAddrs[2])
+	peerStreamFlag := fmt.Sprintf("1=%s,2=%s,3=%s", streamAddrs[0], streamAddrs[1], streamAddrs[2])
+	peerHTTPFlag := fmt.Sprintf("1=http://%s,2=http://%s,3=http://%s", httpAddrs[0], httpAddrs[1], httpAddrs[2])
+
+	procs := make([]*managedProcess, 3)
+	for i := 0; i < 3; i++ {
+		id := i + 1
+		procs[i] = startProcess(t, fmt.Sprintf("mr-node-%d", id), builtNodeBin,
+			"-mode=selfhosted",
+			fmt.Sprintf("-node-id=%d", id),
+			"-multi-range",
+			"-data-dir="+filepath.Join(t.TempDir(), fmt.Sprintf("n%d", id)),
+			"-http-addr="+httpAddrs[i],
+			"-raft-addr="+raftAddrs[i],
+			"-p2p-stream-addr="+streamAddrs[i],
+			"-peers="+peersFlag,
+			"-peer-stream-addrs="+peerStreamFlag,
+			"-peer-http-addrs="+peerHTTPFlag,
+			"-tick-interval=10ms",
+			"-election-tick=8",
+			"-heartbeat-tick=1",
+			"-poll-interval=15ms",
+			"-disable-wal-sync",
+		)
+	}
+	defer func() {
+		for _, p := range procs {
+			if p != nil {
+				p.Stop()
+			}
+		}
+	}()
+
+	urls := []string{"http://" + httpAddrs[0], "http://" + httpAddrs[1], "http://" + httpAddrs[2]}
+	for i, u := range urls {
+		if exited, err := waitProcessHealthyErr(ctx, u, "/healthz", procs[i], 20*time.Second); err != nil {
+			t.Fatalf("subprocess node %d unhealthy (exited=%v): %v", i+1, exited, err)
+		}
+	}
+
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	waitProcRangeCount := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			allOK := true
+			for _, u := range urls {
+				resp, err := httpClient.Get(u + "/admin/status")
+				if err != nil {
+					allOK = false
+					break
+				}
+				var st NodeStatus
+				decErr := json.NewDecoder(resp.Body).Decode(&st)
+				_ = resp.Body.Close()
+				if decErr != nil || !st.MultiRange || st.RangeCount != want || st.P2PStreamAddr == "" {
+					allOK = false
+					break
+				}
+			}
+			if allOK {
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for 3 subprocesses to reach range_count=%d", want)
+	}
+	waitProcRangeCount(1)
+
+	// Write keys, split, verify 2 ranges across all 3 subprocesses, merge, verify keys preserved!
+	for _, kv := range [][2]string{{"a-cli", "va"}, {"z-cli", "vz"}} {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPut, urls[0]+"/kv/"+kv[0], strings.NewReader(kv[1]))
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT %s: %v", kv[0], err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT %s status=%d body=%s", kv[0], resp.StatusCode, string(body))
+		}
+	}
+
+	resp, err := httpClient.Post(urls[1]+"/v1/ranges/split", "application/json", strings.NewReader(`{"range_id":1,"split_key":"kv/m"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/ranges/split subprocess: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("subprocess split status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	waitProcRangeCount(2)
+
+	resp, err = httpClient.Post(urls[2]+"/v1/ranges/merge", "application/json", strings.NewReader(`{"left_range_id":1,"right_range_id":2}`))
+	if err != nil {
+		t.Fatalf("POST /v1/ranges/merge subprocess: %v", err)
+	}
+	raw, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("subprocess merge status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	waitProcRangeCount(1)
+
+	for _, kv := range [][2]string{{"a-cli", "va"}, {"z-cli", "vz"}} {
+		resp, err := httpClient.Get(urls[2] + "/kv/" + kv[0] + "?consistency=linearizable")
+		if err != nil {
+			t.Fatalf("GET %s: %v", kv[0], err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(got) != kv[1] {
+			t.Fatalf("GET %s: status=%d got=%q want=%q", kv[0], resp.StatusCode, string(got), kv[1])
+		}
+	}
+}
+
+func TestShardedDaemon_RangeAdminMTLSAuth(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	pki := newClusterTestPKI(t, "range-admin-mtls-ca")
+	caFile := filepath.Join(dir, "ca.pem")
+	writeFileAtomic(t, caFile, pki.caPEM)
+
+	nodeCert, nodeKey, _ := pki.issue(t, tlsconfig.RoleNode, "node-1")
+	nodeCertFile := filepath.Join(dir, "node.crt")
+	nodeKeyFile := filepath.Join(dir, "node.key")
+	writeFileAtomic(t, nodeCertFile, nodeCert)
+	writeFileAtomic(t, nodeKeyFile, nodeKey)
+
+	n, err := NewNode(ctx, NodeConfig{
+		Mode:           ModeSelfHosted,
+		NodeID:         1,
+		DataDir:        filepath.Join(dir, "n1"),
+		MultiRange:     true,
+		HTTPAddr:       "127.0.0.1:0",
+		RaftAddr:       "127.0.0.1:0",
+		P2PStreamAddr:  "127.0.0.1:0",
+		TickInterval:   10 * time.Millisecond,
+		ElectionTick:   8,
+		HeartbeatTick:  1,
+		PollInterval:   15 * time.Millisecond,
+		DisableWALSync: true,
+		TLS: TLSConfig{
+			CertFile:          nodeCertFile,
+			KeyFile:           nodeKeyFile,
+			CAFile:            caFile,
+			RequireClientCert: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode mTLS multi-range: %v", err)
+	}
+	defer func() { _ = n.Close(context.Background()) }()
+
+	mkClient := func(role tlsconfig.Role, id string) *http.Client {
+		t.Helper()
+		cPEM, kPEM, _ := pki.issue(t, role, id)
+		cFile := filepath.Join(dir, id+".crt")
+		kFile := filepath.Join(dir, id+".key")
+		writeFileAtomic(t, cFile, cPEM)
+		writeFileAtomic(t, kFile, kPEM)
+		bundle, err := tlsconfig.NewDynamicCertBundle(tlsconfig.Config{
+			CertFile: cFile,
+			KeyFile:  kFile,
+			CAFile:   caFile,
+		})
+		if err != nil {
+			t.Fatalf("NewDynamicCertBundle(%s): %v", id, err)
+		}
+		t.Cleanup(func() { _ = bundle.Close() })
+		return tlsconfig.NewBundleHTTPClient(bundle, tlsconfig.ClientOptions{}, 2*time.Second, 5*time.Second, 5*time.Second)
+	}
+
+	// Wait for initial range 1 bootstrap.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, err := n.Status(); err == nil && st.RangeCount == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// RoleClient MUST be rejected with 403 Forbidden on /v1/ranges*.
+	clientHTTP := mkClient(tlsconfig.RoleClient, "client-1")
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/v1/ranges", ""},
+		{http.MethodPost, "/v1/ranges/split", `{"range_id":1,"split_key":"kv/m"}`},
+		{http.MethodPost, "/v1/ranges/merge", `{"left_range_id":1,"right_range_id":2}`},
+	} {
+		req, _ := http.NewRequestWithContext(ctx, tc.method, n.HTTPURL()+tc.path, strings.NewReader(tc.body))
+		resp, err := clientHTTP.Do(req)
+		if err != nil {
+			t.Fatalf("client %s %s: %v", tc.method, tc.path, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("RoleClient %s %s: status=%d, want 403", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	// RoleControlPlane MUST be allowed on GET /v1/ranges.
+	adminHTTP := mkClient(tlsconfig.RoleControlPlane, "cp-admin-1")
+	resp, err := adminHTTP.Get(n.HTTPURL() + "/v1/ranges")
+	if err != nil {
+		t.Fatalf("admin GET /v1/ranges: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("RoleControlPlane GET /v1/ranges: status=%d body=%s", resp.StatusCode, string(body))
+	}
+}
+
+// --- Minimal pgwire & mongo wire helpers for sharded daemon E2E tests ---
+
+type nodePGClient struct {
+	conn net.Conn
+	r    *bufio.Reader
+	w    *bufio.Writer
+}
+
+type nodePGResult struct {
+	cols []string
+	rows [][]string
+	err  error
+}
+
+func dialNodePGTest(tb testing.TB, addr string) *nodePGClient {
+	tb.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		tb.Fatalf("dial pgwire %s: %v", addr, err)
+	}
+	c := &nodePGClient{
+		conn: conn,
+		r:    bufio.NewReaderSize(conn, 32<<10),
+		w:    bufio.NewWriterSize(conn, 32<<10),
+	}
+	var payload bytes.Buffer
+	_ = binary.Write(&payload, binary.BigEndian, uint32(196608))
+	payload.WriteString("user\x00treedb\x00database\x00treedb\x00\x00")
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(4+payload.Len()))
+	if _, err := c.w.Write(hdr[:]); err != nil {
+		_ = conn.Close()
+		tb.Fatalf("pg startup hdr: %v", err)
+	}
+	if _, err := c.w.Write(payload.Bytes()); err != nil {
+		_ = conn.Close()
+		tb.Fatalf("pg startup payload: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		_ = conn.Close()
+		tb.Fatalf("pg startup flush: %v", err)
+	}
+	for {
+		msgType, body, err := c.readMsg()
+		if err != nil {
+			_ = conn.Close()
+			tb.Fatalf("pg startup read: %v", err)
+		}
+		if msgType == 'E' {
+			_ = conn.Close()
+			tb.Fatalf("pg startup error: %s", string(body))
+		}
+		if msgType == 'Z' {
+			break
+		}
+	}
+	return c
+}
+
+func (c *nodePGClient) Close() error {
+	if c == nil || c.conn == nil {
+		return nil
+	}
+	_, _ = c.w.Write([]byte{'X', 0, 0, 0, 4})
+	_ = c.w.Flush()
+	return c.conn.Close()
+}
+
+func (c *nodePGClient) readMsg() (byte, []byte, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(c.r, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	length := int(binary.BigEndian.Uint32(hdr[1:5]))
+	if length < 4 {
+		return 0, nil, fmt.Errorf("invalid pg msg len %d", length)
+	}
+	body := make([]byte, length-4)
+	if len(body) > 0 {
+		if _, err := io.ReadFull(c.r, body); err != nil {
+			return 0, nil, err
+		}
+	}
+	return hdr[0], body, nil
+}
+
+func (c *nodePGClient) SimpleQuery(sql string) nodePGResult {
+	var res nodePGResult
+	var hdr [5]byte
+	hdr[0] = 'Q'
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(4+len(sql)+1))
+	if _, err := c.w.Write(hdr[:]); err != nil {
+		res.err = err
+		return res
+	}
+	if _, err := c.w.WriteString(sql); err != nil {
+		res.err = err
+		return res
+	}
+	if err := c.w.WriteByte(0); err != nil {
+		res.err = err
+		return res
+	}
+	if err := c.w.Flush(); err != nil {
+		res.err = err
+		return res
+	}
+	for {
+		msgType, body, err := c.readMsg()
+		if err != nil {
+			res.err = err
+			return res
+		}
+		switch msgType {
+		case 'T':
+			if len(body) < 2 {
+				continue
+			}
+			n := int(binary.BigEndian.Uint16(body[:2]))
+			off := 2
+			res.cols = make([]string, 0, n)
+			for i := 0; i < n && off < len(body); i++ {
+				nul := bytes.IndexByte(body[off:], 0)
+				if nul < 0 {
+					break
+				}
+				res.cols = append(res.cols, string(body[off:off+nul]))
+				off += nul + 1 + 18
+			}
+		case 'D':
+			if len(body) < 2 {
+				continue
+			}
+			n := int(binary.BigEndian.Uint16(body[:2]))
+			off := 2
+			row := make([]string, n)
+			for i := 0; i < n && off+4 <= len(body); i++ {
+				colLen := int(int32(binary.BigEndian.Uint32(body[off : off+4])))
+				off += 4
+				if colLen < 0 {
+					row[i] = "<NULL>"
+					continue
+				}
+				if off+colLen > len(body) {
+					break
+				}
+				row[i] = string(body[off : off+colLen])
+				off += colLen
+			}
+			res.rows = append(res.rows, row)
+		case 'E':
+			res.err = errors.New(string(body))
+		case 'Z':
+			return res
+		}
+	}
+}
+
+type nodeMongoClient struct {
+	conn   net.Conn
+	r      *bufio.Reader
+	reqSeq int32
+}
+
+func dialNodeMongoTest(tb testing.TB, addr string) *nodeMongoClient {
+	tb.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		tb.Fatalf("dial mongo %s: %v", addr, err)
+	}
+	return &nodeMongoClient{
+		conn: conn,
+		r:    bufio.NewReaderSize(conn, 32<<10),
+	}
+}
+
+func (c *nodeMongoClient) Close() error {
+	if c == nil || c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
+
+func (c *nodeMongoClient) RunCommand(cmd bson.D) (bson.Raw, error) {
+	rawDoc, err := bson.Marshal(cmd)
+	if err != nil {
+		return nil, err
+	}
+	c.reqSeq++
+	frame, err := wire.AppendMsgMessage(nil, c.reqSeq, 0, 0, rawDoc)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := c.conn.Write(frame); err != nil {
+		return nil, err
+	}
+	_, body, err := wire.ReadMessage(c.r, 0)
+	if err != nil {
+		return nil, err
+	}
+	msg, err := wire.ParseMsg(body)
+	if err != nil {
+		return nil, err
+	}
+	return bson.Raw(msg.Body), nil
+}
+
+func nodeMongoRespOK(resp bson.Raw) bool {
+	val, err := resp.LookupErr("ok")
+	if err != nil {
+		return false
+	}
+	switch val.Type {
+	case bson.TypeDouble:
+		return val.Double() == 1
+	case bson.TypeInt32:
+		return val.Int32() == 1
+	case bson.TypeInt64:
+		return val.Int64() == 1
+	default:
+		return false
+	}
+}
+
+func nodeMongoFindDocs(tb testing.TB, c *nodeMongoClient, dbName, collName string) []bson.Raw {
+	tb.Helper()
+	resp, err := c.RunCommand(bson.D{
+		{Key: "find", Value: collName},
+		{Key: "filter", Value: bson.D{}},
+		{Key: "$db", Value: dbName},
+	})
+	if err != nil || !nodeMongoRespOK(resp) {
+		tb.Fatalf("mongo find %s.%s: err=%v resp=%s", dbName, collName, err, resp.String())
+	}
+	cursorDoc, ok := resp.Lookup("cursor").DocumentOK()
+	if !ok {
+		tb.Fatalf("mongo cursor lookup failed: %s", resp.String())
+	}
+	batch, ok := cursorDoc.Lookup("firstBatch").ArrayOK()
+	if !ok {
+		tb.Fatalf("mongo cursor.firstBatch lookup failed: %s", resp.String())
+	}
+	vals, err := batch.Values()
+	if err != nil {
+		tb.Fatalf("mongo firstBatch values: %v", err)
+	}
+	out := make([]bson.Raw, 0, len(vals))
+	for _, v := range vals {
+		if d, ok := v.DocumentOK(); ok {
+			out = append(out, d)
+		}
+	}
+	return out
+}
