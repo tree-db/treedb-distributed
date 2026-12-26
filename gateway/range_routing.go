@@ -561,11 +561,14 @@ func (rr *RangeRouter) extractSQLRoutingKey(query string, args []driver.NamedVal
 			return k
 		}
 	}
+	if tbl, _, ok := ExtractUniqueIndexFromCreateIndexSQL(query); ok && tbl != "" {
+		return []byte(canonicalPolicyTarget(tbl))
+	}
 	if m := sqlFirstLitRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
 		return []byte(m[1])
 	}
 	if m := sqlTableNameRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
-		return []byte(m[1])
+		return []byte(canonicalPolicyTarget(m[1]))
 	}
 	return []byte("sql")
 }
@@ -656,9 +659,12 @@ func (a *rangeSubmitterAdapter) SubmitCommandEntryWithPreCommitV1(
 }
 
 type rangeSQLConnector struct {
-	rr        *RangeRouter
-	local     driver.Connector
-	branchMgr *controlplane.PITRBranchManager
+	rr            *RangeRouter
+	local         driver.Connector
+	branchMgr     *controlplane.PITRBranchManager
+	metadataStore controlplane.MetadataStore
+	collections   *collections.CollectionManager
+	schemaTracker *schemaConstraintTracker
 }
 
 func (c *rangeSQLConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -666,16 +672,26 @@ func (c *rangeSQLConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &rangeSQLConn{rr: c.rr, local: localConn, branchMgr: c.branchMgr}, nil
+	return &rangeSQLConn{
+		rr:            c.rr,
+		local:         localConn,
+		branchMgr:     c.branchMgr,
+		metadataStore: c.metadataStore,
+		collections:   c.collections,
+		schemaTracker: c.schemaTracker,
+	}, nil
 }
 
 func (c *rangeSQLConnector) Driver() driver.Driver { return c.local.Driver() }
 
 type rangeSQLConn struct {
-	rr           *RangeRouter
-	local        driver.Conn
-	branchMgr    *controlplane.PITRBranchManager
-	inReadOnlyTx bool
+	rr            *RangeRouter
+	local         driver.Conn
+	branchMgr     *controlplane.PITRBranchManager
+	metadataStore controlplane.MetadataStore
+	collections   *collections.CollectionManager
+	schemaTracker *schemaConstraintTracker
+	inReadOnlyTx  bool
 }
 
 type rangeReadOnlySQLTx struct {
@@ -761,9 +777,63 @@ func (c *rangeSQLConn) execCloneDatabaseDDL(ctx context.Context, query string, a
 	return err
 }
 
+func (c *rangeSQLConn) resolveDurableSchema(ctx context.Context, target, query string) (*TableSchemaConstraints, bool, error) {
+	if c.rr != nil {
+		var routingKey []byte
+		if c.rr.sqlKeyExtractor != nil {
+			routingKey = c.rr.extractSQLRoutingKey(query, nil)
+		}
+		if len(routingKey) == 0 {
+			routingKey = []byte(canonicalPolicyTarget(target))
+		}
+		if len(routingKey) == 0 {
+			routingKey = c.rr.extractSQLRoutingKey(query, nil)
+		}
+		var (
+			schema *TableSchemaConstraints
+			found  bool
+		)
+		_, err := c.rr.ReadKey(ctx, routingKey, virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(db *treedb.DB) error {
+			if db != nil {
+				if backend, berr := db.NativeSemanticBackend(); berr == nil && backend != nil {
+					if c.collections != nil && c.collections.BackendIdentity() == backend {
+						var lerr error
+						schema, found, lerr = resolveCollectionManagerSchema(c.collections, target)
+						return lerr
+					}
+					rangeMgr := collections.NewCollectionManager(backend)
+					defer func() { _ = rangeMgr.Close() }()
+					var lerr error
+					schema, found, lerr = resolveCollectionManagerSchema(rangeMgr, target)
+					if lerr != nil || found {
+						return lerr
+					}
+				}
+			}
+			if c.collections != nil {
+				var lerr error
+				schema, found, lerr = resolveCollectionManagerSchema(c.collections, target)
+				return lerr
+			}
+			return nil
+		})
+		return schema, found, err
+	}
+	if c.collections == nil {
+		return nil, false, nil
+	}
+	return resolveCollectionManagerSchema(c.collections, target)
+}
+
 func (c *rangeSQLConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	if IsCloneDatabaseDDL(query) {
 		if err := c.execCloneDatabaseDDL(ctx, query, args); err != nil {
+			return nil, err
+		}
+		return rangeSQLResult{rowsAffected: 0}, nil
+	}
+	if handled, err := tryExecClusterPolicyDDL(ctx, c.metadataStore, c.schemaTracker, c.resolveDurableSchema, c.inReadOnlyTx, false, query, args); handled {
+		if err != nil {
 			return nil, err
 		}
 		return rangeSQLResult{rowsAffected: 0}, nil
@@ -790,16 +860,27 @@ func (c *rangeSQLConn) ExecContext(ctx context.Context, query string, args []dri
 	if c.inReadOnlyTx {
 		return nil, tdbsql.ErrReadOnlyTransaction
 	}
+	if tbl, ok := extractConstraintDDLTarget(query); ok {
+		unlock := c.schemaTracker.lockTable(tbl)
+		defer unlock()
+	}
 	applyRes, err := c.rr.SubmitSQL(ctx, nil, query, args, false, "")
 	if err != nil {
 		return nil, err
 	}
+	c.schemaTracker.RecordDDL(query)
 	return rangeSQLResult{rowsAffected: applyRes.RowsAffected, lastInsertID: applyRes.LastInsertID}, nil
 }
 
 func (c *rangeSQLConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if IsCloneDatabaseDDL(query) {
 		if err := c.execCloneDatabaseDDL(ctx, query, args); err != nil {
+			return nil, err
+		}
+		return &rangeSQLRows{}, nil
+	}
+	if handled, err := tryExecClusterPolicyDDL(ctx, c.metadataStore, c.schemaTracker, c.resolveDurableSchema, c.inReadOnlyTx, false, query, args); handled {
+		if err != nil {
 			return nil, err
 		}
 		return &rangeSQLRows{}, nil
@@ -850,10 +931,15 @@ func (c *rangeSQLConn) QueryContext(ctx context.Context, query string, args []dr
 	if c.inReadOnlyTx {
 		return nil, tdbsql.ErrReadOnlyTransaction
 	}
+	if tbl, ok := extractConstraintDDLTarget(query); ok {
+		unlock := c.schemaTracker.lockTable(tbl)
+		defer unlock()
+	}
 	applyRes, err := c.rr.SubmitSQL(ctx, nil, query, args, true, "")
 	if err != nil {
 		return nil, err
 	}
+	c.schemaTracker.RecordDDL(query)
 	return &rangeSQLRows{cols: applyRes.Columns, rows: applyRes.Rows}, nil
 }
 
@@ -1047,7 +1133,18 @@ func StartRangeProtocolServers(ctx context.Context, rr *RangeRouter, cfg Protoco
 			sqlOpts = append(sqlOpts, tdbsql.WithDefaultFormat(cfg.PGDefaultFormat))
 		}
 		localConn := tdbsql.NewConnector(mgr, sqlOpts...)
-		replDB := stdsql.OpenDB(&rangeSQLConnector{rr: rr, local: localConn, branchMgr: cfg.BranchManager})
+		var trackerKey any = rr
+		if mgr != nil {
+			trackerKey = mgr
+		}
+		replDB := stdsql.OpenDB(&rangeSQLConnector{
+			rr:            rr,
+			local:         localConn,
+			branchMgr:     cfg.BranchManager,
+			metadataStore: cfg.MetadataStore,
+			collections:   mgr,
+			schemaTracker: sharedSchemaConstraintTracker(trackerKey),
+		})
 		srv := pgwire.New(nil, pgwire.Config{
 			DefaultEngine: cfg.PGDefaultEngine,
 			DefaultFormat: cfg.PGDefaultFormat,

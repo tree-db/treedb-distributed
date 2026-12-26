@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	stdsql "database/sql"
 	"database/sql/driver"
@@ -8,6 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,14 +20,76 @@ import (
 	"treedb.dev/protocol/pgwire"
 	tdbsql "treedb.dev/sql"
 
+	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/hlc"
 	"github.com/tree-db/treedb-distributed/txn"
 )
 
+type sqlUniqueIndexDef struct {
+	Name    string   `json:"name"`
+	Columns []string `json:"columns"`
+}
+
 type sqlTableDef struct {
-	Name    string
-	Columns []string
-	PKCol   string
+	Name          string                 `json:"name"`
+	Columns       []string               `json:"columns"`
+	ColumnTypes   map[string]string      `json:"column_types,omitempty"`
+	PKCol         string                 `json:"pk_col"`
+	Constraints   TableSchemaConstraints `json:"constraints"`
+	UniqueIndexes []sqlUniqueIndexDef    `json:"unique_indexes,omitempty"`
+}
+
+func (d *sqlTableDef) clone() *sqlTableDef {
+	if d == nil {
+		return nil
+	}
+	var colTypes map[string]string
+	if len(d.ColumnTypes) > 0 {
+		colTypes = make(map[string]string, len(d.ColumnTypes))
+		for k, v := range d.ColumnTypes {
+			colTypes[k] = v
+		}
+	}
+	cp := &sqlTableDef{
+		Name:        d.Name,
+		Columns:     append([]string(nil), d.Columns...),
+		ColumnTypes: colTypes,
+		PKCol:       d.PKCol,
+		Constraints: TableSchemaConstraints{
+			TableName:              d.Constraints.TableName,
+			ForeignKeys:            append([]string(nil), d.Constraints.ForeignKeys...),
+			UniqueSecondaryIndexes: append([]string(nil), d.Constraints.UniqueSecondaryIndexes...),
+			StrictCheckConstraints: append([]string(nil), d.Constraints.StrictCheckConstraints...),
+		},
+	}
+	if len(d.UniqueIndexes) > 0 {
+		cp.UniqueIndexes = make([]sqlUniqueIndexDef, len(d.UniqueIndexes))
+		for i, u := range d.UniqueIndexes {
+			cp.UniqueIndexes[i] = sqlUniqueIndexDef{
+				Name:    u.Name,
+				Columns: append([]string(nil), u.Columns...),
+			}
+		}
+	}
+	return cp
+}
+
+func (d *sqlTableDef) schemaConstraintsSnapshot(target string) *TableSchemaConstraints {
+	name := strings.ToLower(target)
+	if name == "" && d != nil {
+		name = strings.ToLower(d.Name)
+	}
+	out := &TableSchemaConstraints{TableName: name}
+	if d == nil {
+		return out
+	}
+	out.ForeignKeys = appendUniqueStrings(out.ForeignKeys, d.Constraints.ForeignKeys...)
+	out.UniqueSecondaryIndexes = appendUniqueStrings(out.UniqueSecondaryIndexes, d.Constraints.UniqueSecondaryIndexes...)
+	out.StrictCheckConstraints = appendUniqueStrings(out.StrictCheckConstraints, d.Constraints.StrictCheckConstraints...)
+	for _, u := range d.UniqueIndexes {
+		out.UniqueSecondaryIndexes = appendUniqueStrings(out.UniqueSecondaryIndexes, u.Name)
+	}
+	return out
 }
 
 // DistributedSQLDriver implements database/sql/driver.Driver over TxnCoordinator.
@@ -36,9 +102,11 @@ func (d *DistributedSQLDriver) Open(string) (driver.Conn, error) {
 // DistributedSQLConnector backs pgwire.Server with multi-shard SSI / SI
 // transactions via txn.TxnCoordinator.
 type DistributedSQLConnector struct {
-	coord  *txn.TxnCoordinator
-	mu     sync.RWMutex
-	tables map[string]*sqlTableDef
+	coord         *txn.TxnCoordinator
+	mu            sync.RWMutex
+	tables        map[string]*sqlTableDef
+	metadataStore controlplane.MetadataStore
+	schemaTracker *schemaConstraintTracker
 }
 
 // NewDistributedSQLConnector creates a database/sql/driver.Connector wired onto
@@ -48,9 +116,32 @@ func NewDistributedSQLConnector(coord *txn.TxnCoordinator) (*DistributedSQLConne
 		return nil, fmt.Errorf("%w: nil TxnCoordinator", txn.ErrInvalidConfig)
 	}
 	return &DistributedSQLConnector{
-		coord:  coord,
-		tables: make(map[string]*sqlTableDef),
+		coord:         coord,
+		tables:        make(map[string]*sqlTableDef),
+		schemaTracker: sharedSchemaConstraintTracker(coord),
 	}, nil
+}
+
+// SetMetadataStore configures the control-plane MetadataStore used by
+// declarative SQL SET LOCALITY, ALTER DATABASE ... SURVIVE, and ASYNC
+// ACTIVE_ACTIVE CONFLICT POLICY DDL statements.
+func (c *DistributedSQLConnector) SetMetadataStore(store controlplane.MetadataStore) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.metadataStore = store
+	c.mu.Unlock()
+}
+
+func (c *DistributedSQLConnector) getMetadataStore() controlplane.MetadataStore {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	st := c.metadataStore
+	c.mu.RUnlock()
+	return st
 }
 
 // NewDistributedPGServer mounts a real PostgreSQL wire v3 server (pgwire.Server)
@@ -76,29 +167,118 @@ func (c *DistributedSQLConnector) Connect(ctx context.Context) (driver.Conn, err
 func (c *DistributedSQLConnector) Driver() driver.Driver { return &DistributedSQLDriver{} }
 
 func (c *DistributedSQLConnector) registerTable(def *sqlTableDef) {
+	if def == nil {
+		return
+	}
 	c.mu.Lock()
-	c.tables[strings.ToLower(def.Name)] = def
+	c.tables[strings.ToLower(def.Name)] = def.clone()
 	c.mu.Unlock()
 }
 
-func (c *DistributedSQLConnector) lookupTable(name string) (*sqlTableDef, bool) {
+func (c *DistributedSQLConnector) lookupTableCached(name string) (*sqlTableDef, bool) {
 	c.mu.RLock()
-	def, ok := c.tables[strings.ToLower(name)]
-	c.mu.RUnlock()
-	return def, ok
+	defer c.mu.RUnlock()
+	for _, key := range normalizeSchemaLookupNames(name) {
+		if def, ok := c.tables[key]; ok {
+			return def.clone(), true
+		}
+	}
+	return nil, false
+}
+
+func normalizeSchemaLookupNames(name string) []string {
+	norm := strings.ToLower(name)
+	if norm == "" {
+		return nil
+	}
+	if !strings.Contains(norm, ".") {
+		return []string{norm, "public." + norm}
+	}
+	if short, ok := strings.CutPrefix(norm, "public."); ok {
+		return []string{norm, short}
+	}
+	return []string{norm}
+}
+
+func (c *DistributedSQLConnector) loadTableDefInTx(ctx context.Context, tx *txn.CoordinatorTx, name string) (*sqlTableDef, bool, error) {
+	for _, key := range normalizeSchemaLookupNames(name) {
+		var (
+			raw   []byte
+			found bool
+			err   error
+		)
+		if tx.ReadOnly() {
+			raw, found, err = tx.Get(ctx, sqlSchemaKey(key))
+		} else {
+			raw, found, err = tx.GetFenced(ctx, sqlSchemaKey(key))
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if !found {
+			continue
+		}
+		var def sqlTableDef
+		if uerr := json.Unmarshal(raw, &def); uerr != nil {
+			return nil, false, uerr
+		}
+		return &def, true, nil
+	}
+	return nil, false, nil
+}
+
+func (c *DistributedSQLConnector) loadTableDefDurable(ctx context.Context, name string) (*sqlTableDef, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx := c.coord.BeginReadOnly(txn.IsolationSerializable)
+	defer func() { _ = tx.Abort(ctx) }()
+	for _, key := range normalizeSchemaLookupNames(name) {
+		raw, found, err := tx.Get(ctx, sqlSchemaKey(key))
+		if err != nil {
+			return nil, false, err
+		}
+		if !found {
+			continue
+		}
+		var def sqlTableDef
+		if uerr := json.Unmarshal(raw, &def); uerr != nil {
+			return nil, false, uerr
+		}
+		c.registerTable(&def)
+		return &def, true, nil
+	}
+	return nil, false, nil
+}
+
+func (c *DistributedSQLConnector) lookupTable(ctx context.Context, name string) (*sqlTableDef, bool, error) {
+	def, found, err := c.loadTableDefDurable(ctx, name)
+	if err != nil || found {
+		return def, found, err
+	}
+	cached, ok := c.lookupTableCached(name)
+	return cached, ok, nil
 }
 
 // DistributedSQLTx wraps an active multi-shard txn.CoordinatorTx for a pgwire
 // SQL session, mapping conflict errors to PostgreSQL SQLSTATE 40001.
 type DistributedSQLTx struct {
-	conn     *distributedSQLConn
-	tx       *txn.CoordinatorTx
-	readOnly bool
+	conn         *distributedSQLConn
+	tx           *txn.CoordinatorTx
+	readOnly     bool
+	fencedTables []string
 }
 
 func (t *DistributedSQLTx) Isolation() txn.IsolationLevel { return t.tx.Isolation() }
 func (t *DistributedSQLTx) ReadTS() hlc.Timestamp         { return t.tx.ReadTS() }
 func (t *DistributedSQLTx) CommitTS() hlc.Timestamp       { return t.tx.CommitTS() }
+
+func (t *DistributedSQLTx) recordFencedTable(tableName string) {
+	if t == nil || tableName == "" {
+		return
+	}
+	t.fencedTables = appendUniqueStrings(t.fencedTables, canonicalPolicyTarget(tableName))
+}
 
 func (t *DistributedSQLTx) Commit() error {
 	if t == nil || t.tx == nil {
@@ -106,8 +286,14 @@ func (t *DistributedSQLTx) Commit() error {
 	}
 	c := t.conn
 	tx := t.tx
+	fenced := t.fencedTables
+	t.fencedTables = nil
 	if c != nil {
 		c.activeTx = nil
+	}
+	if c != nil && c.connector != nil && len(fenced) > 0 {
+		unlock := c.connector.schemaTracker.lockTables(fenced)
+		defer unlock()
 	}
 	if err := tx.Commit(context.Background()); err != nil {
 		return mapTxnErrToSQLState(err)
@@ -121,6 +307,7 @@ func (t *DistributedSQLTx) Rollback() error {
 	}
 	c := t.conn
 	tx := t.tx
+	t.fencedTables = nil
 	if c != nil {
 		c.activeTx = nil
 	}
@@ -210,21 +397,70 @@ func mapTxnErrToSQLState(err error) error {
 	return err
 }
 
+func (c *distributedSQLConn) resolveDurableSchema(ctx context.Context, target, _ string) (*TableSchemaConstraints, bool, error) {
+	def, found, err := c.connector.loadTableDefDurable(ctx, target)
+	if err != nil {
+		return nil, false, err
+	}
+	if !found {
+		return nil, false, nil
+	}
+	return def.schemaConstraintsSnapshot(canonicalPolicyTarget(def.Name)), true, nil
+}
+
 func (c *distributedSQLConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	q := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(query), ";"))
+	inReadOnlyTx := c.activeTx != nil && c.activeTx.readOnly
+	inActiveTx := c.activeTx != nil
+	if handled, err := tryExecClusterPolicyDDL(ctx, c.connector.getMetadataStore(), c.connector.schemaTracker, c.resolveDurableSchema, inReadOnlyTx, inActiveTx, query, args); handled {
+		if err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+	}
+
+	q := strings.TrimSpace(strings.TrimSuffix(stripLeadingLocalityCommentsAndSpace(query), ";"))
 	if q == "" {
 		return driver.RowsAffected(0), nil
 	}
 	upper := strings.ToUpper(q)
+	leadTokens := scanLeadingDDLTokens(q, 3)
 
 	switch {
-	case strings.HasPrefix(upper, "CREATE TABLE"):
-		def, err := parseCreateTable(q)
-		if err != nil {
-			return nil, err
+	case len(leadTokens) >= 2 && strings.EqualFold(leadTokens[0], "CREATE") && strings.EqualFold(leadTokens[1], "TABLE"):
+		if inReadOnlyTx {
+			return nil, tdbsql.ErrReadOnlyTransaction
 		}
-		c.connector.registerTable(def)
-		return driver.RowsAffected(0), nil
+		defPreview, _, perr := parseCreateTable(q)
+		if perr != nil {
+			return nil, perr
+		}
+		if c.activeTx == nil {
+			unlock := c.connector.schemaTracker.lockTable(defPreview.Name)
+			defer unlock()
+		} else {
+			c.activeTx.recordFencedTable(defPreview.Name)
+		}
+		return c.execInTx(ctx, func(tx *txn.CoordinatorTx) (int64, error) {
+			return c.execCreateTable(ctx, tx, q, query)
+		})
+
+	case len(leadTokens) >= 3 && strings.EqualFold(leadTokens[0], "CREATE") && strings.EqualFold(leadTokens[1], "UNIQUE") && strings.EqualFold(leadTokens[2], "INDEX"):
+		if inReadOnlyTx {
+			return nil, tdbsql.ErrReadOnlyTransaction
+		}
+		parsedPreview, perr := parseCreateUniqueIndexSQL(query)
+		if perr != nil {
+			return nil, perr
+		}
+		if c.activeTx == nil {
+			unlock := c.connector.schemaTracker.lockTable(parsedPreview.TableName)
+			defer unlock()
+		} else {
+			c.activeTx.recordFencedTable(parsedPreview.TableName)
+		}
+		return c.execInTx(ctx, func(tx *txn.CoordinatorTx) (int64, error) {
+			return c.execCreateUniqueIndex(ctx, tx, query)
+		})
 
 	case strings.HasPrefix(upper, "INSERT INTO"):
 		if c.activeTx != nil && c.activeTx.readOnly {
@@ -259,7 +495,16 @@ func (c *distributedSQLConn) ExecContext(ctx context.Context, query string, args
 }
 
 func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	q := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(query), ";"))
+	inReadOnlyTx := c.activeTx != nil && c.activeTx.readOnly
+	inActiveTx := c.activeTx != nil
+	if handled, err := tryExecClusterPolicyDDL(ctx, c.connector.getMetadataStore(), c.connector.schemaTracker, c.resolveDurableSchema, inReadOnlyTx, inActiveTx, query, args); handled {
+		if err != nil {
+			return nil, err
+		}
+		return &distributedSQLRows{}, nil
+	}
+
+	q := strings.TrimSpace(strings.TrimSuffix(stripLeadingLocalityCommentsAndSpace(query), ";"))
 	upper := strings.ToUpper(q)
 	if !strings.HasPrefix(upper, "SELECT ") {
 		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateFeatureNotSupported, Message: "unsupported distributed SQL query: " + q}
@@ -272,10 +517,6 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 		// Simple constant query like `SELECT 1`
 		return &distributedSQLRows{cols: []string{"?column?"}, rows: [][]driver.Value{{sel.cols[0]}}}, nil
 	}
-	def, ok := c.connector.lookupTable(sel.table)
-	if !ok {
-		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateUndefinedTable, Message: fmt.Sprintf("relation %q does not exist", sel.table)}
-	}
 
 	if sel.forUpdate && c.activeTx != nil && c.activeTx.readOnly {
 		return nil, &tdbsql.SQLStateError{
@@ -287,15 +528,40 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 	var (
 		tx         *txn.CoordinatorTx
 		autocommit bool
+		def        *sqlTableDef
+		ok         bool
 	)
 	if sel.hasAsOf {
+		def, ok, err = c.connector.lookupTable(ctx, sel.table)
+		if err != nil {
+			return nil, mapTxnErrToSQLState(err)
+		}
+		if !ok {
+			return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateUndefinedTable, Message: fmt.Sprintf("relation %q does not exist", sel.table)}
+		}
 		tx = c.connector.coord.BeginReadOnlyAt(sel.asOfTS)
 		autocommit = true
 	} else if c.activeTx != nil {
 		tx = c.activeTx.tx
+		def, ok, err = c.connector.loadTableDefInTx(ctx, tx, sel.table)
+		if err != nil {
+			return nil, mapTxnErrToSQLState(err)
+		}
+		if !ok {
+			return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateUndefinedTable, Message: fmt.Sprintf("relation %q does not exist", sel.table)}
+		}
 	} else {
 		tx = c.connector.coord.Begin(txn.IsolationSerializable)
 		autocommit = true
+		def, ok, err = c.connector.loadTableDefInTx(ctx, tx, sel.table)
+		if err != nil {
+			_ = tx.Abort(ctx)
+			return nil, mapTxnErrToSQLState(err)
+		}
+		if !ok {
+			_ = tx.Abort(ctx)
+			return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateUndefinedTable, Message: fmt.Sprintf("relation %q does not exist", sel.table)}
+		}
 	}
 	if autocommit {
 		defer func() { _ = tx.Abort(ctx) }()
@@ -306,8 +572,10 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 		outCols = def.Columns
 	}
 
-	var matched []map[string]string
-	if sel.whereCol != "" && strings.EqualFold(sel.whereCol, def.PKCol) {
+	var matched []map[string]*string
+	if sel.whereCol != "" && sel.whereIsNull {
+		// In SQL three-valued logic, `col = NULL` evaluates to UNKNOWN (never matches any row).
+	} else if sel.whereCol != "" && strings.EqualFold(sel.whereCol, def.PKCol) {
 		key := sqlRowKey(def.Name, sel.whereVal)
 		var (
 			raw   []byte
@@ -323,7 +591,7 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 			return nil, mapTxnErrToSQLState(gerr)
 		}
 		if found {
-			var row map[string]string
+			var row map[string]*string
 			if uerr := json.Unmarshal(raw, &row); uerr != nil {
 				return nil, uerr
 			}
@@ -336,12 +604,15 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 			return nil, mapTxnErrToSQLState(serr)
 		}
 		for _, e := range entries {
-			var row map[string]string
+			var row map[string]*string
 			if uerr := json.Unmarshal(e.Value, &row); uerr != nil {
 				return nil, uerr
 			}
-			if sel.whereCol != "" && row[strings.ToLower(sel.whereCol)] != sel.whereVal {
-				continue
+			if sel.whereCol != "" {
+				ptr, present := row[strings.ToLower(sel.whereCol)]
+				if !present || ptr == nil || *ptr != sel.whereVal {
+					continue
+				}
 			}
 			if sel.forUpdate {
 				if _, _, ferr := tx.GetForUpdate(ctx, e.Key); ferr != nil {
@@ -356,7 +627,9 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 	for _, r := range matched {
 		vals := make([]driver.Value, len(outCols))
 		for i, col := range outCols {
-			vals[i] = r[strings.ToLower(col)]
+			if ptr := r[strings.ToLower(col)]; ptr != nil {
+				vals[i] = *ptr
+			}
 		}
 		rows = append(rows, vals)
 	}
@@ -391,12 +664,180 @@ func (c *distributedSQLConn) execInTx(ctx context.Context, fn func(tx *txn.Coord
 	return driver.RowsAffected(affected), nil
 }
 
+func (c *distributedSQLConn) execCreateTable(ctx context.Context, tx *txn.CoordinatorTx, q, rawQuery string) (int64, error) {
+	def, ifNotExists, err := parseCreateTable(q)
+	if err != nil {
+		return 0, err
+	}
+	schemaName, relName := sqlTableSchemaAndRel(def.Name)
+	relKey := sqlRelationNameKey(schemaName, relName)
+	if _, relExists, rerr := tx.GetFenced(ctx, relKey); rerr != nil {
+		return 0, rerr
+	} else if relExists {
+		if ifNotExists {
+			return 0, nil
+		}
+		return 0, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateDuplicateTable,
+			Message: fmt.Sprintf("relation %q already exists", def.Name),
+		}
+	}
+	if _, exists, lerr := c.connector.loadTableDefInTx(ctx, tx, def.Name); lerr != nil {
+		return 0, lerr
+	} else if exists {
+		if ifNotExists {
+			return 0, nil
+		}
+		return 0, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateDuplicateTable,
+			Message: fmt.Sprintf("relation %q already exists", def.Name),
+		}
+	}
+	def.Constraints = ExtractTableConstraintsFromCreateSQL(rawQuery)
+	if def.Constraints.TableName == "" {
+		def.Constraints.TableName = def.Name
+	}
+	rawDef, err := json.Marshal(def)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Put(relKey, []byte("table:"+def.Name)); err != nil {
+		return 0, err
+	}
+	if err := tx.Put(sqlSchemaKey(def.Name), rawDef); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
+func (c *distributedSQLConn) execCreateUniqueIndex(ctx context.Context, tx *txn.CoordinatorTx, rawQuery string) (int64, error) {
+	parsed, err := parseCreateUniqueIndexSQL(rawQuery)
+	if err != nil {
+		return 0, err
+	}
+	def, ok, err := c.connector.loadTableDefInTx(ctx, tx, parsed.TableName)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateUndefinedTable,
+			Message: fmt.Sprintf("relation %q does not exist", parsed.TableName),
+		}
+	}
+	schemaName, _ := sqlTableSchemaAndRel(def.Name)
+	relKey := sqlRelationNameKey(schemaName, parsed.IndexName)
+	if _, relExists, rerr := tx.GetFenced(ctx, relKey); rerr != nil {
+		return 0, rerr
+	} else if relExists {
+		if parsed.IfNotExists {
+			return 0, nil
+		}
+		return 0, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateDuplicateTable,
+			Message: fmt.Sprintf("relation %q already exists", parsed.IndexName),
+		}
+	}
+	for _, existing := range def.UniqueIndexes {
+		if strings.EqualFold(existing.Name, parsed.IndexName) {
+			if parsed.IfNotExists {
+				return 0, nil
+			}
+			return 0, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateDuplicateTable,
+				Message: fmt.Sprintf("relation %q already exists", parsed.IndexName),
+			}
+		}
+	}
+	for _, col := range parsed.Columns {
+		if !slices.Contains(def.Columns, col) {
+			return 0, &tdbsql.SQLStateError{
+				Code:    "42703",
+				Message: fmt.Sprintf("column %q of relation %q does not exist", col, def.Name),
+			}
+		}
+		colType := def.ColumnTypes[col]
+		if !isSupportedUniqueIndexType(colType) {
+			return 0, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateFeatureNotSupported,
+				Message: fmt.Sprintf("CREATE UNIQUE INDEX on column %q of type %q is not supported", col, colType),
+			}
+		}
+	}
+
+	// Validate existing rows transactionally (fenced even under REPEATABLE READ)
+	// and backfill secondary unique index entries.
+	prefix := sqlTablePrefix(def.Name)
+	entries, err := tx.ScanFenced(ctx, prefix, sqlPrefixUpper(prefix))
+	if err != nil {
+		return 0, err
+	}
+	pkLower := strings.ToLower(def.PKCol)
+	seen := make(map[string]string, len(entries))
+	type idxEntry struct {
+		key []byte
+		pk  string
+	}
+	var backfill []idxEntry
+	for _, e := range entries {
+		var row map[string]*string
+		if uerr := json.Unmarshal(e.Value, &row); uerr != nil {
+			return 0, uerr
+		}
+		uKey, hasNull, kerr := sqlUniqueIndexKey(def, parsed.IndexName, parsed.Columns, row)
+		if kerr != nil {
+			return 0, kerr
+		}
+		if hasNull {
+			continue
+		}
+		rowPK := ""
+		if ptr := row[pkLower]; ptr != nil {
+			rowPK = *ptr
+		}
+		if prevPK, dup := seen[string(uKey)]; dup {
+			return 0, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateUniqueViolation,
+				Message: fmt.Sprintf("could not create unique index %q: duplicate key value violates unique constraint (pks %s, %s)", parsed.IndexName, prevPK, rowPK),
+			}
+		}
+		seen[string(uKey)] = rowPK
+		backfill = append(backfill, idxEntry{key: uKey, pk: rowPK})
+	}
+	for _, b := range backfill {
+		if err := tx.Put(b.key, []byte(b.pk)); err != nil {
+			return 0, err
+		}
+	}
+
+	def.UniqueIndexes = append(def.UniqueIndexes, sqlUniqueIndexDef{
+		Name:    parsed.IndexName,
+		Columns: append([]string(nil), parsed.Columns...),
+	})
+	def.Constraints.TableName = def.Name
+	def.Constraints.UniqueSecondaryIndexes = appendUniqueStrings(def.Constraints.UniqueSecondaryIndexes, parsed.IndexName)
+	rawDef, err := json.Marshal(def)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Put(relKey, []byte("index:"+def.Name)); err != nil {
+		return 0, err
+	}
+	if err := tx.Put(sqlSchemaKey(def.Name), rawDef); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
 func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.CoordinatorTx, q string, args []driver.NamedValue) (int64, error) {
 	table, cols, vals, err := parseInsert(q, args)
 	if err != nil {
 		return 0, err
 	}
-	def, ok := c.connector.lookupTable(table)
+	def, ok, err := c.connector.loadTableDefInTx(ctx, tx, table)
+	if err != nil {
+		return 0, err
+	}
 	if !ok {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateUndefinedTable, Message: fmt.Sprintf("relation %q does not exist", table)}
 	}
@@ -406,14 +847,20 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 	if len(cols) != len(vals) {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "INSERT column/value count mismatch"}
 	}
-	row := make(map[string]string, len(cols))
+	row := make(map[string]*string, len(cols))
 	for i, col := range cols {
-		row[strings.ToLower(col)] = vals[i]
+		if vals[i].isNull {
+			row[strings.ToLower(col)] = nil
+		} else {
+			v := vals[i].val
+			row[strings.ToLower(col)] = &v
+		}
 	}
-	pk, ok := row[strings.ToLower(def.PKCol)]
-	if !ok || pk == "" {
+	pkPtr, ok := row[strings.ToLower(def.PKCol)]
+	if !ok || pkPtr == nil || *pkPtr == "" {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateNotNullViolation, Message: "missing primary key value"}
 	}
+	pk := *pkPtr
 	key := sqlRowKey(def.Name, pk)
 	if _, exists, gerr := tx.Get(ctx, key); gerr != nil {
 		return 0, gerr
@@ -423,6 +870,25 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 			Message: fmt.Sprintf("duplicate key value violates unique constraint %q (%s=%s)", def.Name, def.PKCol, pk),
 		}
 	}
+	var uniqueKeys [][]byte
+	for _, idx := range def.UniqueIndexes {
+		uKey, hasNull, kerr := sqlUniqueIndexKey(def, idx.Name, idx.Columns, row)
+		if kerr != nil {
+			return 0, kerr
+		}
+		if hasNull {
+			continue
+		}
+		if owner, exists, gerr := tx.Get(ctx, uKey); gerr != nil {
+			return 0, gerr
+		} else if exists {
+			return 0, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateUniqueViolation,
+				Message: fmt.Sprintf("duplicate key value violates unique constraint %q (existing pk=%s)", idx.Name, string(owner)),
+			}
+		}
+		uniqueKeys = append(uniqueKeys, uKey)
+	}
 	raw, err := json.Marshal(row)
 	if err != nil {
 		return 0, err
@@ -430,20 +896,31 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 	if err := tx.Put(key, raw); err != nil {
 		return 0, err
 	}
+	for _, uKey := range uniqueKeys {
+		if err := tx.Put(uKey, []byte(pk)); err != nil {
+			return 0, err
+		}
+	}
 	return 1, nil
 }
 
 func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.CoordinatorTx, q string, args []driver.NamedValue) (int64, error) {
-	table, sets, whereCol, whereVal, err := parseUpdate(q, args)
+	table, sets, whereCol, whereVal, whereIsNull, err := parseUpdate(q, args)
 	if err != nil {
 		return 0, err
 	}
-	def, ok := c.connector.lookupTable(table)
+	def, ok, err := c.connector.loadTableDefInTx(ctx, tx, table)
+	if err != nil {
+		return 0, err
+	}
 	if !ok {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateUndefinedTable, Message: fmt.Sprintf("relation %q does not exist", table)}
 	}
 	if whereCol == "" || !strings.EqualFold(whereCol, def.PKCol) {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateFeatureNotSupported, Message: "UPDATE requires WHERE <pk> = <val>"}
+	}
+	if whereIsNull {
+		return 0, nil
 	}
 	oldKey := sqlRowKey(def.Name, whereVal)
 	raw, found, err := tx.Get(ctx, oldKey)
@@ -453,23 +930,31 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 	if !found {
 		return 0, nil
 	}
-	var row map[string]string
-	if err := json.Unmarshal(raw, &row); err != nil {
+	var oldRow map[string]*string
+	if err := json.Unmarshal(raw, &oldRow); err != nil {
 		return 0, err
+	}
+	newRow := make(map[string]*string, len(oldRow)+len(sets))
+	for k, v := range oldRow {
+		newRow[k] = v
 	}
 	for k, v := range sets {
-		row[strings.ToLower(k)] = v
+		if v.isNull {
+			newRow[strings.ToLower(k)] = nil
+		} else {
+			val := v.val
+			newRow[strings.ToLower(k)] = &val
+		}
 	}
 	pkLower := strings.ToLower(def.PKCol)
-	newPK, updatesPK := sets[pkLower]
-	if updatesPK && newPK == "" {
-		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateNotNullViolation, Message: "primary key cannot be empty"}
+	newPK := whereVal
+	if pkSet, updatesPK := sets[pkLower]; updatesPK {
+		if pkSet.isNull || pkSet.val == "" {
+			return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateNotNullViolation, Message: "primary key cannot be empty"}
+		}
+		newPK = pkSet.val
 	}
-	updated, err := json.Marshal(row)
-	if err != nil {
-		return 0, err
-	}
-	if updatesPK && newPK != whereVal {
+	if newPK != whereVal {
 		newKey := sqlRowKey(def.Name, newPK)
 		if _, dup, gerr := tx.Get(ctx, newKey); gerr != nil {
 			return 0, gerr
@@ -479,40 +964,121 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 				Message: fmt.Sprintf("duplicate key value violates unique constraint %q (%s=%s)", def.Name, def.PKCol, newPK),
 			}
 		}
+	}
+
+	type idxUpdate struct {
+		delKey []byte
+		putKey []byte
+	}
+	var idxUpdates []idxUpdate
+	for _, idx := range def.UniqueIndexes {
+		oldUKey, oldNull, kerr := sqlUniqueIndexKey(def, idx.Name, idx.Columns, oldRow)
+		if kerr != nil {
+			return 0, kerr
+		}
+		newUKey, newNull, kerr := sqlUniqueIndexKey(def, idx.Name, idx.Columns, newRow)
+		if kerr != nil {
+			return 0, kerr
+		}
+		sameKey := !oldNull && !newNull && bytes.Equal(oldUKey, newUKey)
+		if !newNull && !sameKey {
+			if owner, exists, gerr := tx.Get(ctx, newUKey); gerr != nil {
+				return 0, gerr
+			} else if exists && string(owner) != whereVal {
+				return 0, &tdbsql.SQLStateError{
+					Code:    pgwire.SQLStateUniqueViolation,
+					Message: fmt.Sprintf("duplicate key value violates unique constraint %q (existing pk=%s)", idx.Name, string(owner)),
+				}
+			}
+		}
+		var u idxUpdate
+		if !oldNull && !sameKey {
+			u.delKey = oldUKey
+		}
+		if !newNull && (!sameKey || newPK != whereVal) {
+			u.putKey = newUKey
+		}
+		if u.delKey != nil || u.putKey != nil {
+			idxUpdates = append(idxUpdates, u)
+		}
+	}
+
+	updated, err := json.Marshal(newRow)
+	if err != nil {
+		return 0, err
+	}
+	if newPK != whereVal {
 		if err := tx.Delete(oldKey); err != nil {
 			return 0, err
 		}
-		if err := tx.Put(newKey, updated); err != nil {
+		if err := tx.Put(sqlRowKey(def.Name, newPK), updated); err != nil {
 			return 0, err
 		}
-		return 1, nil
+	} else {
+		if err := tx.Put(oldKey, updated); err != nil {
+			return 0, err
+		}
 	}
-	if err := tx.Put(oldKey, updated); err != nil {
-		return 0, err
+	for _, u := range idxUpdates {
+		if u.delKey != nil {
+			if err := tx.Delete(u.delKey); err != nil {
+				return 0, err
+			}
+		}
+		if u.putKey != nil {
+			if err := tx.Put(u.putKey, []byte(newPK)); err != nil {
+				return 0, err
+			}
+		}
 	}
 	return 1, nil
 }
 
 func (c *distributedSQLConn) execDelete(ctx context.Context, tx *txn.CoordinatorTx, q string, args []driver.NamedValue) (int64, error) {
-	table, whereCol, whereVal, err := parseDelete(q, args)
+	table, whereCol, whereVal, whereIsNull, err := parseDelete(q, args)
 	if err != nil {
 		return 0, err
 	}
-	def, ok := c.connector.lookupTable(table)
+	def, ok, err := c.connector.loadTableDefInTx(ctx, tx, table)
+	if err != nil {
+		return 0, err
+	}
 	if !ok {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateUndefinedTable, Message: fmt.Sprintf("relation %q does not exist", table)}
 	}
 	if whereCol == "" || !strings.EqualFold(whereCol, def.PKCol) {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateFeatureNotSupported, Message: "DELETE requires WHERE <pk> = <val>"}
 	}
-	key := sqlRowKey(def.Name, whereVal)
-	if _, exists, gerr := tx.Get(ctx, key); gerr != nil {
-		return 0, gerr
-	} else if !exists {
+	if whereIsNull {
 		return 0, nil
+	}
+	key := sqlRowKey(def.Name, whereVal)
+	raw, exists, gerr := tx.Get(ctx, key)
+	if gerr != nil {
+		return 0, gerr
+	}
+	if !exists {
+		return 0, nil
+	}
+	var oldRow map[string]*string
+	if len(def.UniqueIndexes) > 0 {
+		if uerr := json.Unmarshal(raw, &oldRow); uerr != nil {
+			return 0, uerr
+		}
 	}
 	if err := tx.Delete(key); err != nil {
 		return 0, err
+	}
+	for _, idx := range def.UniqueIndexes {
+		uKey, hasNull, kerr := sqlUniqueIndexKey(def, idx.Name, idx.Columns, oldRow)
+		if kerr != nil {
+			return 0, kerr
+		}
+		if !hasNull {
+			if err := tx.Delete(uKey); err != nil {
+				return 0, err
+			}
+		}
 	}
 	return 1, nil
 }
@@ -559,12 +1125,214 @@ func (r *distributedSQLRows) Next(dest []driver.Value) error {
 
 // --- Lightweight SQL Helpers & Key Encoding ---
 
+func encodeSQLKeyIdent(ident string) string {
+	return url.PathEscape(strings.ToLower(ident))
+}
+
+func sqlTableSchemaAndRel(tableName string) (schema, rel string) {
+	lower := strings.ToLower(tableName)
+	if idx := strings.IndexByte(lower, '.'); idx > 0 && idx+1 < len(lower) {
+		return lower[:idx], lower[idx+1:]
+	}
+	return "public", lower
+}
+
+func sqlRelationNameKey(schemaName, relName string) []byte {
+	return []byte("sys/sql/rel/" + encodeSQLKeyIdent(schemaName) + "/" + encodeSQLKeyIdent(relName))
+}
+
+func sqlSchemaKey(table string) []byte {
+	return []byte("sys/sql/schema/" + encodeSQLKeyIdent(table))
+}
+
+func isSupportedUniqueIndexType(colType string) bool {
+	switch colType {
+	case "", "text", "char", "int", "bool", "real", "float", "numeric", "uuid":
+		return true
+	default:
+		return false
+	}
+}
+
+func lowerHexByte(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c, true
+	case c >= 'a' && c <= 'f':
+		return c, true
+	case c >= 'A' && c <= 'F':
+		return c + ('a' - 'A'), true
+	default:
+		return 0, false
+	}
+}
+
+// parseCanonicalUUID parses standard RFC 4122 / PostgreSQL UUID spellings
+// (hyphenated 36-char, unhyphenated 32-char, braced `{...}`, and `urn:uuid:...`)
+// and returns the canonical 36-character lowercase hyphenated representation.
+func parseCanonicalUUID(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 9 && strings.EqualFold(s[:9], "urn:uuid:") {
+		s = s[9:]
+	} else if len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}' {
+		s = s[1 : len(s)-1]
+	}
+	var hexBuf [32]byte
+	switch len(s) {
+	case 32:
+		for i := 0; i < 32; i++ {
+			c, ok := lowerHexByte(s[i])
+			if !ok {
+				return "", false
+			}
+			hexBuf[i] = c
+		}
+	case 36:
+		if s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+			return "", false
+		}
+		j := 0
+		for i := 0; i < 36; i++ {
+			if i == 8 || i == 13 || i == 18 || i == 23 {
+				continue
+			}
+			c, ok := lowerHexByte(s[i])
+			if !ok {
+				return "", false
+			}
+			hexBuf[j] = c
+			j++
+		}
+	default:
+		return "", false
+	}
+	var out [36]byte
+	copy(out[0:8], hexBuf[0:8])
+	out[8] = '-'
+	copy(out[9:13], hexBuf[8:12])
+	out[13] = '-'
+	copy(out[14:18], hexBuf[12:16])
+	out[18] = '-'
+	copy(out[19:23], hexBuf[16:20])
+	out[23] = '-'
+	copy(out[24:36], hexBuf[20:32])
+	return string(out[:]), true
+}
+
+func canonicalizeUniqueIndexValue(colName, colType, raw string) (string, error) {
+	switch colType {
+	case "", "text":
+		return raw, nil
+	case "char":
+		// PostgreSQL BPCHAR/CHAR(n) equality ignores trailing ASCII spaces.
+		return strings.TrimRight(raw, " "), nil
+	case "uuid":
+		canon, ok := parseCanonicalUUID(raw)
+		if !ok {
+			return "", &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type uuid on column %q: %q", colName, raw),
+			}
+		}
+		return canon, nil
+	case "int":
+		n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err != nil {
+			return "", &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for integer column %q: %q", colName, raw),
+			}
+		}
+		return strconv.FormatInt(n, 10), nil
+	case "bool":
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "true", "t", "1", "yes", "y", "on":
+			return "true", nil
+		case "false", "f", "0", "no", "n", "off":
+			return "false", nil
+		default:
+			return "", &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for boolean column %q: %q", colName, raw),
+			}
+		}
+	case "real":
+		f, err := strconv.ParseFloat(strings.TrimSpace(raw), 32)
+		if err != nil {
+			return "", &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for real column %q: %q", colName, raw),
+			}
+		}
+		f32 := float32(f)
+		if f32 == 0 {
+			f32 = 0 // normalize -0.0 to 0.0
+		}
+		return strconv.FormatFloat(float64(f32), 'g', -1, 32), nil
+	case "float":
+		f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+		if err != nil {
+			return "", &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for floating-point column %q: %q", colName, raw),
+			}
+		}
+		if f == 0 {
+			f = 0 // normalize -0.0 to 0.0
+		}
+		return strconv.FormatFloat(f, 'g', -1, 64), nil
+	case "numeric":
+		rat, ok := new(big.Rat).SetString(strings.TrimSpace(raw))
+		if !ok {
+			return "", &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for numeric column %q: %q", colName, raw),
+			}
+		}
+		return rat.RatString(), nil
+	default:
+		return "", &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("unique index equality for column %q of type %q is not supported", colName, colType),
+		}
+	}
+}
+
+func sqlUniqueIndexKey(def *sqlTableDef, indexName string, cols []string, row map[string]*string) ([]byte, bool, error) {
+	var b strings.Builder
+	b.WriteString("sql_uidx/")
+	b.WriteString(encodeSQLKeyIdent(def.Name))
+	b.WriteByte('/')
+	b.WriteString(encodeSQLKeyIdent(indexName))
+	b.WriteByte('/')
+	for _, col := range cols {
+		colLower := strings.ToLower(col)
+		ptr, ok := row[colLower]
+		if !ok || ptr == nil {
+			return nil, true, nil
+		}
+		colType := ""
+		if def != nil && def.ColumnTypes != nil {
+			colType = def.ColumnTypes[colLower]
+		}
+		val, err := canonicalizeUniqueIndexValue(colLower, colType, *ptr)
+		if err != nil {
+			return nil, false, err
+		}
+		b.WriteString(strconv.Itoa(len(val)))
+		b.WriteByte(':')
+		b.WriteString(val)
+		b.WriteByte(';')
+	}
+	return []byte(b.String()), false, nil
+}
+
 func sqlTablePrefix(table string) []byte {
-	return []byte("sql/" + strings.ToLower(strings.TrimSpace(table)) + "/")
+	return []byte("sql/" + encodeSQLKeyIdent(table) + "/")
 }
 
 func sqlRowKey(table, pk string) []byte {
-	return []byte("sql/" + strings.ToLower(strings.TrimSpace(table)) + "/" + pk)
+	return []byte("sql/" + encodeSQLKeyIdent(table) + "/" + pk)
 }
 
 func sqlPrefixUpper(prefix []byte) []byte {
@@ -578,27 +1346,52 @@ func sqlPrefixUpper(prefix []byte) []byte {
 	return nil
 }
 
-// resolveSQLValueExpr binds PostgreSQL $N positional parameters strictly as
-// data (never rewriting SQL query text) and unquotes SQL scalar literals.
-func resolveSQLValueExpr(raw string, args []driver.NamedValue) (string, error) {
+type sqlScalarValue struct {
+	val    string
+	isNull bool
+}
+
+// resolveSQLScalarExpr binds PostgreSQL $N positional parameters strictly as
+// data (preserving nil as SQL NULL) and unquotes SQL scalar literals (treating
+// unquoted NULL case-insensitively as SQL NULL).
+func resolveSQLScalarExpr(raw string, args []driver.NamedValue) (sqlScalarValue, error) {
 	s := strings.TrimSpace(raw)
 	if len(s) >= 2 && s[0] == '$' {
 		if idx, err := strconv.Atoi(s[1:]); err == nil && idx >= 1 {
 			for _, a := range args {
 				if a.Ordinal == idx {
-					return formatDriverArgValue(a.Value), nil
+					if a.Value == nil {
+						return sqlScalarValue{isNull: true}, nil
+					}
+					return sqlScalarValue{val: formatDriverArgValue(a.Value)}, nil
 				}
 			}
 			if idx <= len(args) {
-				return formatDriverArgValue(args[idx-1].Value), nil
+				if args[idx-1].Value == nil {
+					return sqlScalarValue{isNull: true}, nil
+				}
+				return sqlScalarValue{val: formatDriverArgValue(args[idx-1].Value)}, nil
 			}
-			return "", &tdbsql.SQLStateError{
+			return sqlScalarValue{}, &tdbsql.SQLStateError{
 				Code:    pgwire.SQLStateInvalidParameter,
 				Message: fmt.Sprintf("missing parameter %s", s),
 			}
 		}
 	}
-	return unquoteSQLScalar(s), nil
+	if strings.EqualFold(s, "NULL") {
+		return sqlScalarValue{isNull: true}, nil
+	}
+	return sqlScalarValue{val: unquoteSQLScalar(s)}, nil
+}
+
+// resolveSQLValueExpr binds PostgreSQL $N positional parameters strictly as
+// data (never rewriting SQL query text) and unquotes SQL scalar literals.
+func resolveSQLValueExpr(raw string, args []driver.NamedValue) (string, error) {
+	sv, err := resolveSQLScalarExpr(raw, args)
+	if err != nil {
+		return "", err
+	}
+	return sv.val, nil
 }
 
 func formatDriverArgValue(v driver.Value) string {
@@ -612,77 +1405,364 @@ func formatDriverArgValue(v driver.Value) string {
 	}
 }
 
+func unquoteSQLIdentifier(s string) string {
+	return unquoteDDLIdent(s)
+}
+
 func unquoteSQLScalar(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
 		return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
 	}
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		return s[1 : len(s)-1]
+		return strings.ReplaceAll(s[1:len(s)-1], `""`, `"`)
 	}
 	return s
 }
 
-func parseCreateTable(q string) (*sqlTableDef, error) {
-	openIdx := strings.IndexByte(q, '(')
-	closeIdx := strings.LastIndexByte(q, ')')
-	if openIdx < 0 || closeIdx <= openIdx {
-		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed CREATE TABLE"}
-	}
-	headerFields := strings.Fields(q[:openIdx])
-	if len(headerFields) < 3 {
-		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "missing table name"}
-	}
-	name := strings.ToLower(unquoteSQLScalar(headerFields[len(headerFields)-1]))
-	body := q[openIdx+1 : closeIdx]
-	var cols []string
-	var pk string
-	for _, part := range strings.Split(body, ",") {
-		fields := strings.Fields(strings.TrimSpace(part))
-		if len(fields) == 0 {
+func indexUnquotedByte(s string, target byte) int {
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					i++
+					continue
+				}
+				quote = 0
+			}
 			continue
 		}
-		colName := strings.ToLower(unquoteSQLScalar(fields[0]))
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c == target {
+			return i
+		}
+	}
+	return -1
+}
+
+func parseCreateTable(q string) (*sqlTableDef, bool, error) {
+	sanitized := stripSQLCommentsAndLiterals(q)
+	openIdx, closeIdx, name := findCreateTableBody(sanitized)
+	if openIdx < 0 || closeIdx <= openIdx || name == "" {
+		return nil, false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed CREATE TABLE"}
+	}
+	ifNotExists := hasTokenSeq(sqlUpperWordTokens(sanitized[:openIdx]), "IF", "NOT", "EXISTS")
+	body := sanitized[openIdx+1 : closeIdx]
+	var cols []string
+	colTypes := make(map[string]string)
+	var pk string
+	for _, part := range splitTopLevelCommas(body) {
+		clean := strings.TrimSpace(part)
+		if clean == "" {
+			continue
+		}
+		if clean[0] != '"' {
+			lead := strings.ToUpper(leadingIdentWord(clean))
+			switch lead {
+			case "CONSTRAINT", "PRIMARY", "FOREIGN", "UNIQUE", "CHECK":
+				tablePK, pkErr := extractTablePrimaryKeyCol(clean)
+				if pkErr != nil {
+					return nil, false, pkErr
+				}
+				if tablePK != "" {
+					if pk != "" {
+						return nil, false, &tdbsql.SQLStateError{
+							Code:    pgwire.SQLStateFeatureNotSupported,
+							Message: "multiple PRIMARY KEY constraints are not supported in distributed SQL",
+						}
+					}
+					pk = tablePK
+				}
+				continue
+			}
+		}
+		colName, rest := extractLeadingColumnIdentAndRest(clean)
+		if colName == "" {
+			continue
+		}
 		cols = append(cols, colName)
-		if strings.Contains(strings.ToUpper(part), "PRIMARY KEY") && pk == "" {
+		colTypes[colName] = parseDeclaredColumnTypeFamily(rest)
+		if hasTokenSeq(sqlUpperWordTokens(clean), "PRIMARY", "KEY") {
+			if pk != "" {
+				return nil, false, &tdbsql.SQLStateError{
+					Code:    pgwire.SQLStateFeatureNotSupported,
+					Message: "multiple PRIMARY KEY constraints are not supported in distributed SQL",
+				}
+			}
 			pk = colName
 		}
 	}
 	if len(cols) == 0 {
-		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "CREATE TABLE requires >= 1 column"}
+		return nil, false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "CREATE TABLE requires >= 1 column"}
 	}
 	if pk == "" {
 		pk = cols[0]
 	}
-	return &sqlTableDef{Name: name, Columns: cols, PKCol: pk}, nil
+	return &sqlTableDef{Name: name, Columns: cols, ColumnTypes: colTypes, PKCol: pk}, ifNotExists, nil
 }
 
-func parseInsert(q string, args []driver.NamedValue) (table string, cols, vals []string, err error) {
+func leadingIdentWord(s string) string {
+	i := 0
+	for i < len(s) && isSQLIdentPart(s[i]) {
+		i++
+	}
+	return s[:i]
+}
+
+func extractLeadingColumnIdentAndRest(s string) (string, string) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", ""
+	}
+	if s[0] == '"' {
+		i := 1
+		for i < len(s) {
+			if s[i] == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i += 2
+					continue
+				}
+				return strings.ToLower(strings.ReplaceAll(s[1:i], `""`, `"`)), strings.TrimSpace(s[i+1:])
+			}
+			i++
+		}
+		return "", ""
+	}
+	i := 0
+	for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' && s[i] != '(' && s[i] != ',' {
+		i++
+	}
+	return strings.ToLower(unquoteDDLIdent(s[:i])), strings.TrimSpace(s[i:])
+}
+
+func parseDeclaredColumnTypeFamily(rest string) string {
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return "text"
+	}
+	// Scan declared type words and optional parenthesized type modifiers (e.g.
+	// FLOAT(24), NUMERIC(10, 2), VARCHAR(64)), stopping before column constraint
+	// keywords or unexpected delimiters. Every branch strictly advances i.
+	var typeWords []string
+	var (
+		hasModifier  bool
+		lastModifier string
+	)
+	i := 0
+	for i < len(rest) {
+		for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t' || rest[i] == '\n' || rest[i] == '\r') {
+			i++
+		}
+		if i >= len(rest) {
+			break
+		}
+		if rest[i] == ',' {
+			break
+		}
+		if rest[i] == '"' {
+			start := i
+			i++
+			for i < len(rest) {
+				if rest[i] == '"' {
+					if i+1 < len(rest) && rest[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			typeWords = append(typeWords, strings.ToUpper(rest[start:i]))
+			continue
+		}
+		if rest[i] == '(' {
+			depth := 1
+			i++
+			modStart := i
+			inQuote := false
+			for i < len(rest) && depth > 0 {
+				c := rest[i]
+				if c == '"' {
+					if inQuote && i+1 < len(rest) && rest[i+1] == '"' {
+						i += 2
+						continue
+					}
+					inQuote = !inQuote
+					i++
+					continue
+				}
+				if !inQuote {
+					if c == '(' {
+						depth++
+					} else if c == ')' {
+						depth--
+					}
+				}
+				i++
+			}
+			modEnd := i
+			if depth == 0 && modEnd > modStart {
+				modEnd-- // exclude closing ')'
+			}
+			hasModifier = true
+			lastModifier = strings.TrimSpace(rest[modStart:modEnd])
+			continue
+		}
+		start := i
+		for i < len(rest) && rest[i] != ' ' && rest[i] != '\t' && rest[i] != '\n' && rest[i] != '\r' && rest[i] != '(' && rest[i] != ',' && rest[i] != '"' {
+			i++
+		}
+		if i == start {
+			i++
+			continue
+		}
+		word := strings.ToUpper(rest[start:i])
+		switch word {
+		case "PRIMARY", "NOT", "NULL", "UNIQUE", "CHECK", "REFERENCES", "DEFAULT", "CONSTRAINT", "GENERATED", "COLLATE", "AS":
+			i = len(rest)
+		default:
+			typeWords = append(typeWords, word)
+		}
+	}
+	if len(typeWords) == 0 {
+		return "text"
+	}
+	joined := strings.Join(typeWords, " ")
+	if strings.Contains(joined, "[") || strings.HasSuffix(joined, " ARRAY") || joined == "ARRAY" {
+		return joined
+	}
+	switch joined {
+	case "INT", "INT2", "INT4", "INT8", "INTEGER", "SMALLINT", "BIGINT", "SERIAL", "BIGSERIAL", "SMALLSERIAL":
+		return "int"
+	case "BOOL", "BOOLEAN":
+		return "bool"
+	case "REAL", "FLOAT4":
+		return "real"
+	case "FLOAT":
+		if hasModifier {
+			p, err := strconv.Atoi(lastModifier)
+			if err != nil || p < 1 || p > 53 {
+				return "float_invalid"
+			}
+			if p <= 24 {
+				return "real"
+			}
+		}
+		return "float"
+	case "FLOAT8", "DOUBLE", "DOUBLE PRECISION":
+		return "float"
+	case "NUMERIC", "DECIMAL", "DEC":
+		if hasModifier {
+			return "numeric_scaled"
+		}
+		return "numeric"
+	case "CHAR", "CHARACTER", "BPCHAR":
+		return "char"
+	case "TEXT", "VARCHAR", "CHARACTER VARYING", "STRING", "NAME":
+		return "text"
+	case "UUID":
+		return "uuid"
+	default:
+		return joined
+	}
+}
+
+func extractTablePrimaryKeyCol(clause string) (string, error) {
+	if !hasTokenSeq(sqlUpperWordTokens(clause), "PRIMARY", "KEY") {
+		return "", nil
+	}
+	upper := strings.ToUpper(clause)
+	pkIdx := strings.Index(upper, "PRIMARY")
+	if pkIdx < 0 {
+		return "", nil
+	}
+	afterPK := clause[pkIdx:]
+	openPos := strings.IndexByte(afterPK, '(')
+	if openPos < 0 {
+		return "", &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed table-level PRIMARY KEY constraint"}
+	}
+	depth := 0
+	closePos := -1
+	inQuote := false
+	for i := openPos; i < len(afterPK); i++ {
+		c := afterPK[i]
+		if c == '"' {
+			if inQuote && i+1 < len(afterPK) && afterPK[i+1] == '"' {
+				i++
+				continue
+			}
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote {
+			continue
+		}
+		if c == '(' {
+			depth++
+		} else if c == ')' {
+			depth--
+			if depth == 0 {
+				closePos = i
+				break
+			}
+		}
+	}
+	if closePos <= openPos {
+		return "", &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "unclosed '(' in PRIMARY KEY constraint"}
+	}
+	parts := splitTopLevelCommas(afterPK[openPos+1 : closePos])
+	var cols []string
+	for _, p := range parts {
+		col, _ := extractLeadingColumnIdentAndRest(p)
+		if col == "" {
+			return "", &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "empty column in PRIMARY KEY constraint"}
+		}
+		cols = append(cols, col)
+	}
+	if len(cols) == 0 {
+		return "", &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "PRIMARY KEY constraint requires a column"}
+	}
+	if len(cols) > 1 {
+		return "", &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: "composite PRIMARY KEY constraints are not supported in distributed SQL",
+		}
+	}
+	return cols[0], nil
+}
+
+func parseInsert(q string, args []driver.NamedValue) (table string, cols []string, vals []sqlScalarValue, err error) {
 	upper := strings.ToUpper(q)
 	valIdx := strings.Index(upper, " VALUES")
 	if valIdx < 0 {
 		return "", nil, nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "INSERT missing VALUES"}
 	}
 	head := strings.TrimSpace(q[len("INSERT INTO"):valIdx])
-	if lp := strings.IndexByte(head, '('); lp >= 0 {
+	if lp := indexUnquotedByte(head, '('); lp >= 0 {
 		rp := strings.LastIndexByte(head, ')')
 		if rp <= lp {
 			return "", nil, nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed INSERT column list"}
 		}
-		table = strings.ToLower(unquoteSQLScalar(head[:lp]))
-		for _, c := range strings.Split(head[lp+1:rp], ",") {
-			cols = append(cols, strings.ToLower(unquoteSQLScalar(c)))
+		table = strings.ToLower(unquoteSQLIdentifier(head[:lp]))
+		for _, c := range splitTopLevelCommas(head[lp+1 : rp]) {
+			cols = append(cols, strings.ToLower(unquoteSQLIdentifier(c)))
 		}
 	} else {
-		table = strings.ToLower(unquoteSQLScalar(head))
+		table = strings.ToLower(unquoteSQLIdentifier(head))
 	}
 	vpart := strings.TrimSpace(q[valIdx+len(" VALUES"):])
 	lp, rp := strings.IndexByte(vpart, '('), strings.LastIndexByte(vpart, ')')
 	if lp < 0 || rp <= lp {
 		return "", nil, nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed INSERT VALUES"}
 	}
-	for _, v := range splitSQLComma(vpart[lp+1 : rp]) {
-		rv, rerr := resolveSQLValueExpr(v, args)
+	for _, v := range splitTopLevelCommas(vpart[lp+1 : rp]) {
+		rv, rerr := resolveSQLScalarExpr(v, args)
 		if rerr != nil {
 			return "", nil, nil, rerr
 		}
@@ -691,18 +1771,18 @@ func parseInsert(q string, args []driver.NamedValue) (table string, cols, vals [
 	return table, cols, vals, nil
 }
 
-func parseUpdate(q string, args []driver.NamedValue) (table string, sets map[string]string, whereCol, whereVal string, err error) {
+func parseUpdate(q string, args []driver.NamedValue) (table string, sets map[string]sqlScalarValue, whereCol, whereVal string, whereIsNull bool, err error) {
 	if len(q) <= len("UPDATE ") {
-		return "", nil, "", "", &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed UPDATE statement"}
+		return "", nil, "", "", false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed UPDATE statement"}
 	}
 	upper := strings.ToUpper(q)
 	setIdx := strings.Index(upper, " SET ")
 	if setIdx < 0 || setIdx <= len("UPDATE ") {
-		return "", nil, "", "", &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "UPDATE missing table name or SET clause"}
+		return "", nil, "", "", false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "UPDATE missing table name or SET clause"}
 	}
-	table = strings.ToLower(unquoteSQLScalar(q[len("UPDATE "):setIdx]))
+	table = strings.ToLower(unquoteSQLIdentifier(q[len("UPDATE "):setIdx]))
 	if table == "" {
-		return "", nil, "", "", &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "UPDATE missing table name"}
+		return "", nil, "", "", false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "UPDATE missing table name"}
 	}
 	rest := q[setIdx+len(" SET "):]
 	restUpper := strings.ToUpper(rest)
@@ -710,48 +1790,53 @@ func parseUpdate(q string, args []driver.NamedValue) (table string, sets map[str
 	setPart := rest
 	if whereIdx >= 0 {
 		setPart = rest[:whereIdx]
+		var wsv sqlScalarValue
 		var werr error
-		whereCol, whereVal, werr = parseSimpleEq(rest[whereIdx+len(" WHERE "):], args)
+		whereCol, wsv, werr = parseSimpleEqScalar(rest[whereIdx+len(" WHERE "):], args)
 		if werr != nil {
-			return "", nil, "", "", werr
+			return "", nil, "", "", false, werr
 		}
+		whereVal, whereIsNull = wsv.val, wsv.isNull
 	}
-	sets = make(map[string]string)
-	for _, assign := range splitSQLComma(setPart) {
-		k, v, perr := parseSimpleEq(assign, args)
+	sets = make(map[string]sqlScalarValue)
+	for _, assign := range splitTopLevelCommas(setPart) {
+		k, v, perr := parseSimpleEqScalar(assign, args)
 		if perr != nil {
-			return "", nil, "", "", perr
+			return "", nil, "", "", false, perr
 		}
 		if k != "" {
 			sets[strings.ToLower(k)] = v
 		}
 	}
-	return table, sets, whereCol, whereVal, nil
+	return table, sets, whereCol, whereVal, whereIsNull, nil
 }
 
-func parseDelete(q string, args []driver.NamedValue) (table, whereCol, whereVal string, err error) {
+func parseDelete(q string, args []driver.NamedValue) (table, whereCol, whereVal string, whereIsNull bool, err error) {
 	rest := strings.TrimSpace(q[len("DELETE FROM"):])
 	upper := strings.ToUpper(rest)
 	if wIdx := strings.Index(upper, " WHERE "); wIdx >= 0 {
-		table = strings.ToLower(unquoteSQLScalar(rest[:wIdx]))
-		whereCol, whereVal, err = parseSimpleEq(rest[wIdx+len(" WHERE "):], args)
+		table = strings.ToLower(unquoteSQLIdentifier(rest[:wIdx]))
+		var wsv sqlScalarValue
+		whereCol, wsv, err = parseSimpleEqScalar(rest[wIdx+len(" WHERE "):], args)
 		if err != nil {
-			return "", "", "", err
+			return "", "", "", false, err
 		}
+		whereVal, whereIsNull = wsv.val, wsv.isNull
 	} else {
-		table = strings.ToLower(unquoteSQLScalar(rest))
+		table = strings.ToLower(unquoteSQLIdentifier(rest))
 	}
-	return table, whereCol, whereVal, nil
+	return table, whereCol, whereVal, whereIsNull, nil
 }
 
 type parsedSelect struct {
-	cols      []string
-	table     string
-	whereCol  string
-	whereVal  string
-	forUpdate bool
-	hasAsOf   bool
-	asOfTS    hlc.Timestamp
+	cols        []string
+	table       string
+	whereCol    string
+	whereVal    string
+	whereIsNull bool
+	forUpdate   bool
+	hasAsOf     bool
+	asOfTS      hlc.Timestamp
 }
 
 func parseSelectQuery(q string, args []driver.NamedValue) (parsedSelect, error) {
@@ -797,19 +1882,21 @@ func parseSelectQuery(q string, args []driver.NamedValue) (parsedSelect, error) 
 		out.cols = []string{val}
 		return out, nil
 	}
-	for _, c := range strings.Split(work[:fromIdx], ",") {
-		out.cols = append(out.cols, strings.ToLower(unquoteSQLScalar(c)))
+	for _, c := range splitTopLevelCommas(work[:fromIdx]) {
+		out.cols = append(out.cols, strings.ToLower(unquoteSQLIdentifier(c)))
 	}
 	rest := strings.TrimSpace(work[fromIdx+len(" FROM "):])
 	if wIdx := strings.Index(strings.ToUpper(rest), " WHERE "); wIdx >= 0 {
-		out.table = strings.ToLower(unquoteSQLScalar(rest[:wIdx]))
+		out.table = strings.ToLower(unquoteSQLIdentifier(rest[:wIdx]))
+		var wsv sqlScalarValue
 		var werr error
-		out.whereCol, out.whereVal, werr = parseSimpleEq(rest[wIdx+len(" WHERE "):], args)
+		out.whereCol, wsv, werr = parseSimpleEqScalar(rest[wIdx+len(" WHERE "):], args)
 		if werr != nil {
 			return out, werr
 		}
+		out.whereVal, out.whereIsNull = wsv.val, wsv.isNull
 	} else {
-		out.table = strings.ToLower(unquoteSQLScalar(rest))
+		out.table = strings.ToLower(unquoteSQLIdentifier(rest))
 	}
 	return out, nil
 }
@@ -828,32 +1915,14 @@ func parseAsOfTimestamp(raw string) (hlc.Timestamp, error) {
 	}
 }
 
-func parseSimpleEq(expr string, args []driver.NamedValue) (string, string, error) {
-	eq := strings.IndexByte(expr, '=')
+func parseSimpleEqScalar(expr string, args []driver.NamedValue) (string, sqlScalarValue, error) {
+	eq := indexUnquotedByte(expr, '=')
 	if eq < 0 {
-		return "", "", nil
+		return "", sqlScalarValue{}, nil
 	}
-	val, err := resolveSQLValueExpr(expr[eq+1:], args)
+	val, err := resolveSQLScalarExpr(expr[eq+1:], args)
 	if err != nil {
-		return "", "", err
+		return "", sqlScalarValue{}, err
 	}
-	return strings.TrimSpace(unquoteSQLScalar(expr[:eq])), val, nil
-}
-
-func splitSQLComma(s string) []string {
-	var parts []string
-	inQuote := false
-	start := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\'' {
-			inQuote = !inQuote
-		} else if s[i] == ',' && !inQuote {
-			parts = append(parts, strings.TrimSpace(s[start:i]))
-			start = i + 1
-		}
-	}
-	if start <= len(s) {
-		parts = append(parts, strings.TrimSpace(s[start:]))
-	}
-	return parts
+	return unquoteSQLIdentifier(expr[:eq]), val, nil
 }

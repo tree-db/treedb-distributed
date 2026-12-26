@@ -13,7 +13,10 @@ import (
 	"github.com/tree-db/treedb-distributed/controlplane"
 )
 
-const maxPolicyCASRetries = 16
+const (
+	maxPolicyCASRetries          = 16
+	sqlStateActiveSQLTransaction = "25001"
+)
 
 // CollectionPlacementOptions declares multi-region placement metadata for
 // MongoDB and NativeWire collections.
@@ -30,6 +33,150 @@ type CollectionPlacementOptions struct {
 	RowRegionKeyPrefix string
 }
 
+// stripLeadingLocalityCommentsAndSpace trims leading whitespace, SQL line
+// comments (-- ...), and nested PostgreSQL block comments (/* ... /* ... */ ... */).
+func stripLeadingLocalityCommentsAndSpace(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		if strings.HasPrefix(s, "--") {
+			idx := strings.IndexByte(s, '\n')
+			if idx < 0 {
+				return ""
+			}
+			s = s[idx+1:]
+			continue
+		}
+		if strings.HasPrefix(s, "/*") {
+			depth := 1
+			i := 2
+			for i < len(s) && depth > 0 {
+				if s[i] == '/' && i+1 < len(s) && s[i+1] == '*' {
+					depth++
+					i += 2
+				} else if s[i] == '*' && i+1 < len(s) && s[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			if depth > 0 {
+				return ""
+			}
+			s = s[i:]
+			continue
+		}
+		return s
+	}
+}
+
+// IsLocalityDDL reports whether ddl is a declarative SQL locality or survival
+// statement handled by ParseLocalityDDL:
+//   - ALTER TABLE <ident> SET LOCALITY ... (excluding ASYNC conflict-policy DDL)
+//   - ALTER DATABASE <ident> SURVIVE ...
+//
+// Ordinary ALTER TABLE statements (such as ALTER TABLE t ADD COLUMN c INT)
+// return false so they pass through untouched to the SQL engine.
+func IsLocalityDDL(ddl string) bool {
+	s := stripLeadingLocalityCommentsAndSpace(ddl)
+	if len(s) < 6 || !strings.EqualFold(s[:5], "ALTER") || isSQLIdentPart(s[5]) {
+		return false
+	}
+	tokens := scanLeadingDDLTokens(s, 6)
+	if len(tokens) < 4 || !strings.EqualFold(tokens[0], "ALTER") {
+		return false
+	}
+	switch strings.ToUpper(tokens[1]) {
+	case "TABLE":
+		if len(tokens) < 5 || !strings.EqualFold(tokens[3], "SET") || !strings.EqualFold(tokens[4], "LOCALITY") {
+			return false
+		}
+		if len(tokens) >= 6 && strings.EqualFold(tokens[5], "ASYNC") {
+			return false
+		}
+		return true
+	case "DATABASE":
+		return strings.EqualFold(tokens[3], "SURVIVE")
+	default:
+		return false
+	}
+}
+
+func scanLeadingDDLTokens(s string, maxTokens int) []string {
+	var tokens []string
+	var cur strings.Builder
+	var quote byte
+	for i := 0; i < len(s) && len(tokens) < maxTokens; i++ {
+		c := s[i]
+		if quote != 0 {
+			cur.WriteByte(c)
+			if c == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					cur.WriteByte(s[i+1])
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		if c == '-' && i+1 < len(s) && s[i+1] == '-' {
+			if cur.Len() > 0 {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+			}
+			i += 2
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(s) && s[i+1] == '*' {
+			if cur.Len() > 0 {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+			}
+			depth := 1
+			i += 2
+			for i < len(s) && depth > 0 {
+				if s[i] == '/' && i+1 < len(s) && s[i+1] == '*' {
+					depth++
+					i += 2
+				} else if s[i] == '*' && i+1 < len(s) && s[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			i--
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+			cur.WriteByte(c)
+		case ' ', '\t', '\n', '\r', '\f', '\v':
+			if cur.Len() > 0 {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+			}
+		case ';':
+			if cur.Len() > 0 {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+			}
+			return tokens
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if quote == 0 && cur.Len() > 0 && len(tokens) < maxTokens {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
+}
+
 // ParseLocalityDDL parses declarative SQL locality and survival DDL:
 //   - ALTER TABLE <t> SET LOCALITY REGIONAL IN <region>
 //   - ALTER TABLE <t> SET LOCALITY REGIONAL BY ROW [AS <col>]
@@ -37,7 +184,8 @@ type CollectionPlacementOptions struct {
 //   - ALTER TABLE <t> SET LOCALITY MULTI REGION [SURVIVE REGION FAILURE]
 //   - ALTER DATABASE <db> SURVIVE {ZONE | REGION} FAILURE
 func ParseLocalityDDL(ddl string) (*controlplane.PlacementPolicy, error) {
-	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(ddl), ";"))
+	cleaned := stripLeadingLocalityCommentsAndSpace(ddl)
+	trimmed := strings.TrimSpace(strings.TrimSuffix(cleaned, ";"))
 	if trimmed == "" {
 		return nil, sqlSyntaxErr("empty locality DDL statement")
 	}
@@ -130,7 +278,7 @@ func parseAlterTableLocality(tokens []string) (*controlplane.PlacementPolicy, er
 
 	norm, err := pol.Normalized()
 	if err != nil {
-		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateInvalidParameter, Message: err.Error()}
+		return nil, wrapSQLState(pgwire.SQLStateInvalidParameter, err.Error(), err)
 	}
 	return &norm, nil
 }
@@ -154,7 +302,7 @@ func parseAlterDatabaseSurvive(tokens []string) (*controlplane.PlacementPolicy, 
 	}
 	norm, err := pol.Normalized()
 	if err != nil {
-		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateInvalidParameter, Message: err.Error()}
+		return nil, wrapSQLState(pgwire.SQLStateInvalidParameter, err.Error(), err)
 	}
 	return &norm, nil
 }
@@ -177,7 +325,31 @@ func ApplyLocalityDDL(ctx context.Context, store controlplane.MetadataStore, ddl
 	if err != nil {
 		return nil, err
 	}
-	return persistPlacementPolicyCAS(ctx, store, *pol)
+	saved, err := persistPlacementPolicyCAS(ctx, store, *pol)
+	if err != nil {
+		return nil, mapLocalityDDLError(err)
+	}
+	return saved, nil
+}
+
+func mapLocalityDDLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var sqlErr *tdbsql.SQLStateError
+	if errors.As(err, &sqlErr) {
+		return err
+	}
+	switch {
+	case errors.Is(err, ErrConflictPolicyGuardrail),
+		errors.Is(err, ErrInvalidConflictPolicy),
+		errors.Is(err, controlplane.ErrInsufficientRegions),
+		errors.Is(err, controlplane.ErrInvalidPlacementPolicy),
+		errors.Is(err, controlplane.ErrInvalidArgument):
+		return wrapSQLState(pgwire.SQLStateInvalidParameter, err.Error(), err)
+	default:
+		return err
+	}
 }
 
 // ApplyCollectionPlacementPolicy validates MongoDB/NativeWire collection
@@ -284,6 +456,11 @@ func tokenizeLocalityDDL(s string) ([]string, error) {
 		if quote != 0 {
 			cur.WriteByte(c)
 			if c == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					cur.WriteByte(quote)
+					i++
+					continue
+				}
 				quote = 0
 			}
 			continue
@@ -316,7 +493,7 @@ func unquoteDDLIdent(s string) string {
 		return ""
 	}
 	// Split on unquoted '.' so schema-qualified quoted identifiers like
-	// `"shop"."orders"` unquote cleanly per segment.
+	// `"shop"."orders"` or `"shop"."a""b"` unquote cleanly per segment.
 	var segs []string
 	var cur strings.Builder
 	var quote byte
@@ -325,6 +502,11 @@ func unquoteDDLIdent(s string) string {
 		if quote != 0 {
 			cur.WriteByte(c)
 			if c == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					cur.WriteByte(quote)
+					i++
+					continue
+				}
 				quote = 0
 			}
 			continue
@@ -346,8 +528,10 @@ func unquoteDDLIdent(s string) string {
 	out := make([]string, len(segs))
 	for i, seg := range segs {
 		seg = strings.TrimSpace(seg)
-		if len(seg) >= 2 && ((seg[0] == '\'' && seg[len(seg)-1] == '\'') || (seg[0] == '"' && seg[len(seg)-1] == '"')) {
-			seg = seg[1 : len(seg)-1]
+		if len(seg) >= 2 && seg[0] == '\'' && seg[len(seg)-1] == '\'' {
+			seg = strings.ReplaceAll(seg[1:len(seg)-1], "''", "'")
+		} else if len(seg) >= 2 && seg[0] == '"' && seg[len(seg)-1] == '"' {
+			seg = strings.ReplaceAll(seg[1:len(seg)-1], `""`, `"`)
 		}
 		if seg == "" {
 			return ""
