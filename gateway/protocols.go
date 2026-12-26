@@ -181,6 +181,7 @@ func StartProtocolServers(ctx context.Context, provider HostProvider, cfg Protoc
 		localConn := tdbsql.NewConnector(mgr, sqlOpts...)
 		replConn := newReplicatedSQLConnector(router, localConn, cfg.BranchManager)
 		replConn.metadataStore = cfg.MetadataStore
+		replConn.collections = mgr
 		replDB := stdsql.OpenDB(replConn)
 
 		pgCfg := pgwire.Config{
@@ -607,6 +608,7 @@ type replicatedSQLConnector struct {
 	local         *tdbsql.Connector
 	branchMgr     *controlplane.PITRBranchManager
 	metadataStore controlplane.MetadataStore
+	collections   *collections.CollectionManager
 	schemaTracker *schemaConstraintTracker
 	seq           atomic.Uint64
 }
@@ -733,6 +735,25 @@ func (c *replicatedSQLConn) execCloneDatabaseDDL(ctx context.Context, query stri
 	return err
 }
 
+func (c *replicatedSQLConn) resolveDurableSchema(ctx context.Context, target string) (*TableSchemaConstraints, bool, error) {
+	if c.connector == nil || c.connector.collections == nil {
+		return nil, false, nil
+	}
+	if c.connector.router != nil {
+		var (
+			schema *TableSchemaConstraints
+			found  bool
+		)
+		err := c.connector.router.WithSQLReadBarrier(ctx, func() error {
+			var lerr error
+			schema, found, lerr = resolveCollectionManagerSchema(c.connector.collections, target)
+			return lerr
+		})
+		return schema, found, err
+	}
+	return resolveCollectionManagerSchema(c.connector.collections, target)
+}
+
 func (c *replicatedSQLConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	if IsCloneDatabaseDDL(query) {
 		if err := c.execCloneDatabaseDDL(ctx, query, args); err != nil {
@@ -740,7 +761,7 @@ func (c *replicatedSQLConn) ExecContext(ctx context.Context, query string, args 
 		}
 		return replicatedSQLResult{rowsAffected: 0}, nil
 	}
-	if handled, err := tryExecClusterPolicyDDL(ctx, c.connector.metadataStore, c.connector.schemaTracker, c.inReadOnlyTx, false, query, args); handled {
+	if handled, err := tryExecClusterPolicyDDL(ctx, c.connector.metadataStore, c.connector.schemaTracker, c.resolveDurableSchema, c.inReadOnlyTx, false, query, args); handled {
 		if err != nil {
 			return nil, err
 		}
@@ -797,7 +818,7 @@ func (c *replicatedSQLConn) QueryContext(ctx context.Context, query string, args
 		}
 		return &replicatedSQLRows{}, nil
 	}
-	if handled, err := tryExecClusterPolicyDDL(ctx, c.connector.metadataStore, c.connector.schemaTracker, c.inReadOnlyTx, false, query, args); handled {
+	if handled, err := tryExecClusterPolicyDDL(ctx, c.connector.metadataStore, c.connector.schemaTracker, c.resolveDurableSchema, c.inReadOnlyTx, false, query, args); handled {
 		if err != nil {
 			return nil, err
 		}

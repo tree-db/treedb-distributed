@@ -805,3 +805,334 @@ func TestPGWire_DistributedSQLConnector_LocalityAndConflictPolicyDDL(t *testing.
 		t.Fatalf("distributed GetAsyncConflictPolicy(clean_cache) = (%+v, %v)", cleanPol, err)
 	}
 }
+
+func TestPGWire_GuardrailsSurviveRestartAndRejectUnknownTables_AllConnectors(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("ReplicatedSQLConnector", func(t *testing.T) {
+		provider, _ := startSingleRangeProviderAndRouter(t)
+		store := seedThreeRegionStore(t)
+
+		// Server 1 creates constrained tables, a standalone unique index, and a clean table.
+		ps1, err := gateway.StartProtocolServers(ctx, provider, gateway.ProtocolConfig{
+			PGAddr:        "127.0.0.1:0",
+			MetadataStore: store,
+		})
+		if err != nil {
+			t.Fatalf("StartProtocolServers(1): %v", err)
+		}
+		c1 := dialPGTest(t, ps1.PGAddr())
+		for _, q := range []string{
+			`CREATE TABLE r_restart_parents (id INT PRIMARY KEY)`,
+			`CREATE TABLE r_restart_guarded (id INT PRIMARY KEY, pid INT REFERENCES r_restart_parents(id), qty INT CHECK (qty > 0))`,
+			`CREATE TABLE r_restart_idx (id INT PRIMARY KEY, email TEXT)`,
+			`CREATE UNIQUE INDEX r_restart_idx_email ON r_restart_idx (email)`,
+			`CREATE TABLE r_restart_clean (id INT PRIMARY KEY, payload TEXT)`,
+		} {
+			if res := c1.SimpleQuery(q); res.err != nil {
+				t.Fatalf("server1 %q: %v", q, res.err)
+			}
+		}
+		_ = c1.Close()
+		_ = ps1.Close(context.Background())
+
+		// Brand-new Server 2 (fresh empty in-memory tracker) over same durable provider + MetadataStore.
+		ps2, err := gateway.StartProtocolServers(ctx, provider, gateway.ProtocolConfig{
+			PGAddr:        "127.0.0.1:0",
+			MetadataStore: store,
+		})
+		if err != nil {
+			t.Fatalf("StartProtocolServers(2): %v", err)
+		}
+		defer func() { _ = ps2.Close(context.Background()) }()
+
+		c2 := dialPGTest(t, ps2.PGAddr())
+		defer func() { _ = c2.Close() }()
+
+		assertPGWireSQLState(t, c2.SimpleQuery(`ALTER TABLE r_restart_guarded SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`),
+			pgwire.SQLStateInvalidParameter, "replicated restart FK/CHECK table without FORCE")
+		assertPGWireSQLState(t, c2.SimpleQuery(`ALTER TABLE r_restart_idx SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`),
+			pgwire.SQLStateInvalidParameter, "replicated restart unique-index table without FORCE")
+		assertPGWireSQLState(t, c2.SimpleQuery(`ALTER TABLE r_unknown_missing SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`),
+			pgwire.SQLStateInvalidParameter, "replicated unknown table without FORCE")
+		if res := c2.SimpleQuery(`ALTER TABLE r_unknown_missing SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW) FORCE`); res.err != nil {
+			t.Fatalf("replicated unknown table with FORCE: %v", res.err)
+		}
+		if res := c2.SimpleQuery(`ALTER TABLE r_restart_clean SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`); res.err != nil {
+			t.Fatalf("replicated restart clean table without FORCE: %v", res.err)
+		}
+		if res := c2.SimpleQuery(`ALTER TABLE r_restart_idx SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW) FORCE`); res.err != nil {
+			t.Fatalf("replicated restart unique-index table with FORCE: %v", res.err)
+		}
+	})
+
+	t.Run("RangeSQLConnector", func(t *testing.T) {
+		_, rr := startSingleRangeProviderAndRouter(t)
+		store := seedThreeRegionStore(t)
+
+		ps1, err := gateway.StartRangeProtocolServers(ctx, rr, gateway.ProtocolConfig{
+			PGAddr:        "127.0.0.1:0",
+			MetadataStore: store,
+		})
+		if err != nil {
+			t.Fatalf("StartRangeProtocolServers(1): %v", err)
+		}
+		c1 := dialPGTest(t, ps1.PGAddr())
+		for _, q := range []string{
+			`CREATE TABLE rg_restart_parents (id INT PRIMARY KEY)`,
+			`CREATE TABLE rg_restart_guarded (id INT PRIMARY KEY, pid INT REFERENCES rg_restart_parents(id), qty INT CHECK (qty > 0))`,
+			`CREATE TABLE rg_restart_idx (id INT PRIMARY KEY, email TEXT)`,
+			`CREATE UNIQUE INDEX rg_restart_idx_email ON rg_restart_idx (email)`,
+			`CREATE TABLE rg_restart_clean (id INT PRIMARY KEY, payload TEXT)`,
+		} {
+			if res := c1.SimpleQuery(q); res.err != nil {
+				t.Fatalf("range server1 %q: %v", q, res.err)
+			}
+		}
+		_ = c1.Close()
+		_ = ps1.Close(context.Background())
+
+		// Brand-new Range Server 2 (fresh empty in-memory tracker) over same durable RangeRouter + MetadataStore.
+		ps2, err := gateway.StartRangeProtocolServers(ctx, rr, gateway.ProtocolConfig{
+			PGAddr:        "127.0.0.1:0",
+			MetadataStore: store,
+		})
+		if err != nil {
+			t.Fatalf("StartRangeProtocolServers(2): %v", err)
+		}
+		defer func() { _ = ps2.Close(context.Background()) }()
+
+		c2 := dialPGTest(t, ps2.PGAddr())
+		defer func() { _ = c2.Close() }()
+
+		assertPGWireSQLState(t, c2.SimpleQuery(`ALTER TABLE rg_restart_guarded SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`),
+			pgwire.SQLStateInvalidParameter, "range restart FK/CHECK table without FORCE")
+		assertPGWireSQLState(t, c2.SimpleQuery(`ALTER TABLE rg_restart_idx SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`),
+			pgwire.SQLStateInvalidParameter, "range restart unique-index table without FORCE")
+		assertPGWireSQLState(t, c2.SimpleQuery(`ALTER TABLE rg_unknown_missing SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`),
+			pgwire.SQLStateInvalidParameter, "range unknown table without FORCE")
+		if res := c2.SimpleQuery(`ALTER TABLE rg_unknown_missing SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW) FORCE`); res.err != nil {
+			t.Fatalf("range unknown table with FORCE: %v", res.err)
+		}
+		if res := c2.SimpleQuery(`ALTER TABLE rg_restart_clean SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`); res.err != nil {
+			t.Fatalf("range restart clean table without FORCE: %v", res.err)
+		}
+		if res := c2.SimpleQuery(`ALTER TABLE rg_restart_idx SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW) FORCE`); res.err != nil {
+			t.Fatalf("range restart unique-index table with FORCE: %v", res.err)
+		}
+	})
+
+	t.Run("DistributedSQLConnector", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, [][]byte{
+			[]byte("sql/m/"),
+		})
+		store := seedThreeRegionStore(t)
+
+		// Connector 1 creates constrained tables, unique index, and clean table.
+		conn1, err := gateway.NewDistributedSQLConnector(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedSQLConnector(1): %v", err)
+		}
+		conn1.SetMetadataStore(store)
+		db1 := stdsql.OpenDB(conn1)
+		for _, q := range []string{
+			`CREATE TABLE d_restart_guarded (id TEXT PRIMARY KEY, pid TEXT REFERENCES parents(id), qty INT CHECK (qty > 0))`,
+			`CREATE TABLE d_restart_idx (id TEXT PRIMARY KEY, email TEXT)`,
+			`CREATE UNIQUE INDEX d_restart_idx_email ON d_restart_idx (email)`,
+			`CREATE TABLE d_restart_clean (id TEXT PRIMARY KEY, payload TEXT)`,
+		} {
+			if _, err := db1.ExecContext(ctx, q); err != nil {
+				t.Fatalf("dist conn1 %q: %v", q, err)
+			}
+		}
+		_ = db1.Close()
+
+		// Brand-new Connector 2 (fresh empty in-memory maps) over same durable MVCC coordinator + MetadataStore.
+		conn2, err := gateway.NewDistributedSQLConnector(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedSQLConnector(2): %v", err)
+		}
+		conn2.SetMetadataStore(store)
+		db2 := stdsql.OpenDB(conn2)
+		pgSrv2 := pgwire.New(nil, pgwire.Config{DB: db2})
+		ln2, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen2: %v", err)
+		}
+		defer func() {
+			_ = pgSrv2.Close()
+			_ = ln2.Close()
+			_ = db2.Close()
+		}()
+		go func() { _ = pgSrv2.Serve(ln2) }()
+
+		c2 := dialPGTest(t, ln2.Addr().String())
+		defer func() { _ = c2.Close() }()
+
+		assertPGWireSQLState(t, c2.SimpleQuery(`ALTER TABLE d_restart_guarded SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`),
+			pgwire.SQLStateInvalidParameter, "distributed restart FK/CHECK table without FORCE")
+		_, err = db2.ExecContext(ctx, `ALTER TABLE d_restart_idx SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`)
+		assertDriverSQLState(t, err, pgwire.SQLStateInvalidParameter, "distributed restart unique-index table without FORCE")
+		if !errors.Is(err, gateway.ErrConflictPolicyGuardrail) {
+			t.Fatalf("expected ErrConflictPolicyGuardrail after restart, got %v", err)
+		}
+
+		_, err = db2.ExecContext(ctx, `ALTER TABLE d_unknown_missing SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`)
+		assertDriverSQLState(t, err, pgwire.SQLStateInvalidParameter, "distributed unknown table without FORCE")
+		if !errors.Is(err, gateway.ErrConflictPolicyGuardrail) {
+			t.Fatalf("expected ErrConflictPolicyGuardrail for unknown table, got %v", err)
+		}
+		if res := c2.SimpleQuery(`ALTER TABLE d_unknown_missing SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW) FORCE`); res.err != nil {
+			t.Fatalf("distributed unknown table with FORCE: %v", res.err)
+		}
+		if res := c2.SimpleQuery(`ALTER TABLE d_restart_clean SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`); res.err != nil {
+			t.Fatalf("distributed restart clean table without FORCE: %v", res.err)
+		}
+		if res := c2.SimpleQuery(`ALTER TABLE d_restart_idx SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW) FORCE`); res.err != nil {
+			t.Fatalf("distributed restart unique-index table with FORCE: %v", res.err)
+		}
+	})
+}
+
+func TestPGWire_DistributedSQLConnector_UniqueIndexEnforcementAndRestart(t *testing.T) {
+	ctx := t.Context()
+	coord, _ := buildGatewayMultiShardCoordinator(t, [][]byte{
+		[]byte("sql/m/"),
+		[]byte("sql_uidx/"),
+	})
+	store := seedThreeRegionStore(t)
+
+	conn1, err := gateway.NewDistributedSQLConnector(coord)
+	if err != nil {
+		t.Fatalf("NewDistributedSQLConnector(1): %v", err)
+	}
+	conn1.SetMetadataStore(store)
+	db1 := stdsql.OpenDB(conn1)
+	pgSrv1 := pgwire.New(nil, pgwire.Config{DB: db1})
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen1: %v", err)
+	}
+	go func() { _ = pgSrv1.Serve(ln1) }()
+
+	c1 := dialPGTest(t, ln1.Addr().String())
+
+	// 1. Unknown table (42P01) and unknown column (42703) reject CREATE UNIQUE INDEX.
+	assertPGWireSQLState(t, c1.SimpleQuery(`CREATE UNIQUE INDEX idx_no_tbl ON no_such_table (email)`),
+		pgwire.SQLStateUndefinedTable, "CREATE UNIQUE INDEX unknown table")
+	if res := c1.SimpleQuery(`CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT, tenant TEXT, code TEXT)`); res.err != nil {
+		t.Fatalf("CREATE TABLE users: %v", res.err)
+	}
+	assertPGWireSQLState(t, c1.SimpleQuery(`CREATE UNIQUE INDEX idx_no_col ON users (no_such_col)`),
+		"42703", "CREATE UNIQUE INDEX unknown column")
+
+	// 2. Existing duplicate non-NULL rows reject CREATE UNIQUE INDEX with SQLSTATE 23505.
+	if res := c1.SimpleQuery(`INSERT INTO users (id, email, tenant, code) VALUES ('u1', 'dup@example.com', 't1', 'c1')`); res.err != nil {
+		t.Fatalf("INSERT u1: %v", res.err)
+	}
+	if res := c1.SimpleQuery(`INSERT INTO users (id, email, tenant, code) VALUES ('u2', 'dup@example.com', 't1', 'c2')`); res.err != nil {
+		t.Fatalf("INSERT u2: %v", res.err)
+	}
+	assertPGWireSQLState(t, c1.SimpleQuery(`CREATE UNIQUE INDEX idx_users_email ON users (email)`),
+		pgwire.SQLStateUniqueViolation, "CREATE UNIQUE INDEX with existing duplicates")
+
+	// 3. Remove duplicate, then CREATE UNIQUE INDEX succeeds (and IF NOT EXISTS is idempotent).
+	if res := c1.SimpleQuery(`DELETE FROM users WHERE id = 'u2'`); res.err != nil {
+		t.Fatalf("DELETE u2: %v", res.err)
+	}
+	if res := c1.SimpleQuery(`CREATE UNIQUE INDEX idx_users_email ON users (email)`); res.err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX idx_users_email: %v", res.err)
+	}
+	assertPGWireSQLState(t, c1.SimpleQuery(`CREATE UNIQUE INDEX idx_users_email ON users (email)`),
+		pgwire.SQLStateDuplicateTable, "duplicate CREATE UNIQUE INDEX without IF NOT EXISTS")
+	if res := c1.SimpleQuery(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email)`); res.err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX IF NOT EXISTS: %v", res.err)
+	}
+
+	// 4. Composite unique index (tenant, code).
+	if res := c1.SimpleQuery(`CREATE UNIQUE INDEX idx_users_tenant_code ON users (tenant, code)`); res.err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX composite: %v", res.err)
+	}
+
+	// 5. INSERT duplicate email on different PK fails with 23505; NULL emails succeed (SQL NULL distinctness).
+	assertPGWireSQLState(t, c1.SimpleQuery(`INSERT INTO users (id, email, tenant, code) VALUES ('u3', 'dup@example.com', 't1', 'c3')`),
+		pgwire.SQLStateUniqueViolation, "INSERT duplicate email")
+	assertPGWireSQLState(t, c1.SimpleQuery(`INSERT INTO users (id, email, tenant, code) VALUES ('u3', 'other@example.com', 't1', 'c1')`),
+		pgwire.SQLStateUniqueViolation, "INSERT duplicate composite (tenant, code)")
+	if res := c1.SimpleQuery(`INSERT INTO users (id, email, tenant, code) VALUES ('u_null1', NULL, 't1', NULL)`); res.err != nil {
+		t.Fatalf("INSERT u_null1: %v", res.err)
+	}
+	if res := c1.SimpleQuery(`INSERT INTO users (id, email, tenant, code) VALUES ('u_null2', NULL, 't1', NULL)`); res.err != nil {
+		t.Fatalf("INSERT u_null2 (NULL distinctness): %v", res.err)
+	}
+	if res := c1.SimpleQuery(`INSERT INTO users (id) VALUES ('u_omitted')`); res.err != nil {
+		t.Fatalf("INSERT u_omitted (omitted NULL): %v", res.err)
+	}
+
+	// 6. UPDATE duplicate fails with 23505; UPDATE to NULL frees old email; DELETE frees email; PK rename keeps index accurate.
+	assertPGWireSQLState(t, c1.SimpleQuery(`UPDATE users SET email = 'dup@example.com' WHERE id = 'u_null1'`),
+		pgwire.SQLStateUniqueViolation, "UPDATE duplicate email")
+	if res := c1.SimpleQuery(`UPDATE users SET email = 'u1_v2@example.com' WHERE id = 'u1'`); res.err != nil {
+		t.Fatalf("UPDATE u1 email: %v", res.err)
+	}
+	if res := c1.SimpleQuery(`UPDATE users SET email = 'dup@example.com' WHERE id = 'u_null1'`); res.err != nil {
+		t.Fatalf("UPDATE u_null1 to freed email: %v", res.err)
+	}
+	if res := c1.SimpleQuery(`UPDATE users SET email = NULL WHERE id = 'u_null1'`); res.err != nil {
+		t.Fatalf("UPDATE u_null1 email=NULL: %v", res.err)
+	}
+	if res := c1.SimpleQuery(`INSERT INTO users (id, email, tenant, code) VALUES ('u_reused', 'dup@example.com', 't2', 'c1')`); res.err != nil {
+		t.Fatalf("INSERT u_reused after NULL free: %v", res.err)
+	}
+	if res := c1.SimpleQuery(`UPDATE users SET id = 'u_reused_pk2' WHERE id = 'u_reused'`); res.err != nil {
+		t.Fatalf("UPDATE PK rename: %v", res.err)
+	}
+	assertPGWireSQLState(t, c1.SimpleQuery(`INSERT INTO users (id, email, tenant, code) VALUES ('u_dup_after_pk_rename', 'dup@example.com', 't3', 'c1')`),
+		pgwire.SQLStateUniqueViolation, "INSERT duplicate after PK rename")
+	if res := c1.SimpleQuery(`DELETE FROM users WHERE id = 'u_reused_pk2'`); res.err != nil {
+		t.Fatalf("DELETE u_reused_pk2: %v", res.err)
+	}
+	if res := c1.SimpleQuery(`INSERT INTO users (id, email, tenant, code) VALUES ('u_after_del', 'dup@example.com', 't3', 'c1')`); res.err != nil {
+		t.Fatalf("INSERT u_after_del after DELETE freed email: %v", res.err)
+	}
+
+	_ = c1.Close()
+	_ = pgSrv1.Close()
+	_ = ln1.Close()
+	_ = db1.Close()
+
+	// 7. Restart with brand-new DistributedSQLConnector over same coordinator:
+	//    unique index enforcement AND async conflict-policy guardrails survive intact!
+	conn2, err := gateway.NewDistributedSQLConnector(coord)
+	if err != nil {
+		t.Fatalf("NewDistributedSQLConnector(2): %v", err)
+	}
+	conn2.SetMetadataStore(store)
+	db2 := stdsql.OpenDB(conn2)
+	pgSrv2 := pgwire.New(nil, pgwire.Config{DB: db2})
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen2: %v", err)
+	}
+	defer func() {
+		_ = pgSrv2.Close()
+		_ = ln2.Close()
+		_ = db2.Close()
+	}()
+	go func() { _ = pgSrv2.Serve(ln2) }()
+
+	c2 := dialPGTest(t, ln2.Addr().String())
+	defer func() { _ = c2.Close() }()
+
+	assertPGWireSQLState(t, c2.SimpleQuery(`INSERT INTO users (id, email, tenant, code) VALUES ('u_restart_dup', 'dup@example.com', 't9', 'c9')`),
+		pgwire.SQLStateUniqueViolation, "restart INSERT duplicate email")
+	assertPGWireSQLState(t, c2.SimpleQuery(`UPDATE users SET email = 'u1_v2@example.com' WHERE id = 'u_null2'`),
+		pgwire.SQLStateUniqueViolation, "restart UPDATE duplicate email")
+	assertPGWireSQLState(t, c2.SimpleQuery(`ALTER TABLE users SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`),
+		pgwire.SQLStateInvalidParameter, "restart guardrail enforcement on users")
+	_, grErr := db2.ExecContext(ctx, `ALTER TABLE users SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW)`)
+	assertDriverSQLState(t, grErr, pgwire.SQLStateInvalidParameter, "restart guardrail direct error")
+	if !errors.Is(grErr, gateway.ErrConflictPolicyGuardrail) {
+		t.Fatalf("expected ErrConflictPolicyGuardrail after restart, got %v", grErr)
+	}
+}

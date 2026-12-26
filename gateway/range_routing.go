@@ -660,6 +660,7 @@ type rangeSQLConnector struct {
 	local         driver.Connector
 	branchMgr     *controlplane.PITRBranchManager
 	metadataStore controlplane.MetadataStore
+	collections   *collections.CollectionManager
 	schemaTracker *schemaConstraintTracker
 }
 
@@ -673,6 +674,7 @@ func (c *rangeSQLConnector) Connect(ctx context.Context) (driver.Conn, error) {
 		local:         localConn,
 		branchMgr:     c.branchMgr,
 		metadataStore: c.metadataStore,
+		collections:   c.collections,
 		schemaTracker: c.schemaTracker,
 	}, nil
 }
@@ -684,6 +686,7 @@ type rangeSQLConn struct {
 	local         driver.Conn
 	branchMgr     *controlplane.PITRBranchManager
 	metadataStore controlplane.MetadataStore
+	collections   *collections.CollectionManager
 	schemaTracker *schemaConstraintTracker
 	inReadOnlyTx  bool
 }
@@ -771,6 +774,25 @@ func (c *rangeSQLConn) execCloneDatabaseDDL(ctx context.Context, query string, a
 	return err
 }
 
+func (c *rangeSQLConn) resolveDurableSchema(ctx context.Context, target string) (*TableSchemaConstraints, bool, error) {
+	if c.collections == nil {
+		return nil, false, nil
+	}
+	if c.rr != nil {
+		var (
+			schema *TableSchemaConstraints
+			found  bool
+		)
+		err := c.rr.WithSQLReadBarrier(ctx, []byte(target), func() error {
+			var lerr error
+			schema, found, lerr = resolveCollectionManagerSchema(c.collections, target)
+			return lerr
+		})
+		return schema, found, err
+	}
+	return resolveCollectionManagerSchema(c.collections, target)
+}
+
 func (c *rangeSQLConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	if IsCloneDatabaseDDL(query) {
 		if err := c.execCloneDatabaseDDL(ctx, query, args); err != nil {
@@ -778,7 +800,7 @@ func (c *rangeSQLConn) ExecContext(ctx context.Context, query string, args []dri
 		}
 		return rangeSQLResult{rowsAffected: 0}, nil
 	}
-	if handled, err := tryExecClusterPolicyDDL(ctx, c.metadataStore, c.schemaTracker, c.inReadOnlyTx, false, query, args); handled {
+	if handled, err := tryExecClusterPolicyDDL(ctx, c.metadataStore, c.schemaTracker, c.resolveDurableSchema, c.inReadOnlyTx, false, query, args); handled {
 		if err != nil {
 			return nil, err
 		}
@@ -821,7 +843,7 @@ func (c *rangeSQLConn) QueryContext(ctx context.Context, query string, args []dr
 		}
 		return &rangeSQLRows{}, nil
 	}
-	if handled, err := tryExecClusterPolicyDDL(ctx, c.metadataStore, c.schemaTracker, c.inReadOnlyTx, false, query, args); handled {
+	if handled, err := tryExecClusterPolicyDDL(ctx, c.metadataStore, c.schemaTracker, c.resolveDurableSchema, c.inReadOnlyTx, false, query, args); handled {
 		if err != nil {
 			return nil, err
 		}
@@ -1076,6 +1098,7 @@ func StartRangeProtocolServers(ctx context.Context, rr *RangeRouter, cfg Protoco
 			local:         localConn,
 			branchMgr:     cfg.BranchManager,
 			metadataStore: cfg.MetadataStore,
+			collections:   mgr,
 			schemaTracker: newSchemaConstraintTracker(),
 		})
 		srv := pgwire.New(nil, pgwire.Config{

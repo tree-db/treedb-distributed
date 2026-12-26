@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"treedb.dev/collections"
 	"treedb.dev/protocol/pgwire"
 	tdbsql "treedb.dev/sql"
 
@@ -200,26 +201,42 @@ func ExtractTableConstraintsFromCreateSQL(createDDL string) TableSchemaConstrain
 // ExtractUniqueIndexFromCreateIndexSQL parses standalone unique secondary index
 // DDL of the form:
 //
-//	CREATE UNIQUE INDEX [CONCURRENTLY] [IF NOT EXISTS] <idx> ON [ONLY] [schema.]<table> [USING <method>] (...)
+//	CREATE UNIQUE INDEX [CONCURRENTLY] [IF NOT EXISTS] <idx> ON [ONLY] [schema.]<table> [USING <method>] (<col1>, ...)
 //
 // returning the normalized lowercase table name, normalized lowercase index
 // name, and ok=true when matched.
 func ExtractUniqueIndexFromCreateIndexSQL(query string) (tableName, indexName string, ok bool) {
+	parsed, err := parseCreateUniqueIndexSQL(query)
+	if err != nil {
+		return "", "", false
+	}
+	return parsed.TableName, parsed.IndexName, true
+}
+
+type parsedCreateUniqueIndex struct {
+	TableName   string
+	IndexName   string
+	IfNotExists bool
+	Columns     []string
+}
+
+func parseCreateUniqueIndexSQL(query string) (parsedCreateUniqueIndex, error) {
+	var out parsedCreateUniqueIndex
 	s := stripLeadingLocalityCommentsAndSpace(query)
 	if len(s) < 7 || !strings.EqualFold(s[:6], "CREATE") || isSQLIdentPart(s[6]) {
-		return "", "", false
+		return out, sqlSyntaxErr("expected CREATE UNIQUE INDEX statement")
 	}
 	sanitized := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(stripSQLCommentsAndLiterals(s)), ";"))
 	rawTokens, err := tokenizeLocalityDDL(sanitized)
 	if err != nil {
-		return "", "", false
+		return out, err
 	}
 	tokens := splitParenTokens(rawTokens)
 	if len(tokens) < 6 ||
 		!strings.EqualFold(tokens[0], "CREATE") ||
 		!strings.EqualFold(tokens[1], "UNIQUE") ||
 		!strings.EqualFold(tokens[2], "INDEX") {
-		return "", "", false
+		return out, sqlSyntaxErr("expected CREATE UNIQUE INDEX statement")
 	}
 	idx := 3
 	if idx < len(tokens) && strings.EqualFold(tokens[idx], "CONCURRENTLY") {
@@ -229,62 +246,128 @@ func ExtractUniqueIndexFromCreateIndexSQL(query string) (tableName, indexName st
 		strings.EqualFold(tokens[idx], "IF") &&
 		strings.EqualFold(tokens[idx+1], "NOT") &&
 		strings.EqualFold(tokens[idx+2], "EXISTS") {
+		out.IfNotExists = true
 		idx += 3
 	}
 	if idx >= len(tokens) {
-		return "", "", false
+		return out, sqlSyntaxErr("malformed CREATE UNIQUE INDEX: missing index name or ON clause")
 	}
-	// Optional unnamed index form: CREATE UNIQUE INDEX ON <table> (...)
 	unnamed := strings.EqualFold(tokens[idx], "ON")
 	if !unnamed {
-		indexName = strings.ToLower(unquoteDDLIdent(tokens[idx]))
-		if indexName == "" {
-			return "", "", false
+		out.IndexName = strings.ToLower(unquoteDDLIdent(tokens[idx]))
+		if out.IndexName == "" {
+			return out, sqlSyntaxErr("CREATE UNIQUE INDEX requires a non-empty index name")
 		}
 		idx++
 	}
 	if idx >= len(tokens) || !strings.EqualFold(tokens[idx], "ON") {
-		return "", "", false
+		return out, sqlSyntaxErr("CREATE UNIQUE INDEX missing ON clause")
 	}
 	idx++
 	if idx < len(tokens) && strings.EqualFold(tokens[idx], "ONLY") {
 		idx++
 	}
 	if idx >= len(tokens) {
-		return "", "", false
+		return out, sqlSyntaxErr("CREATE UNIQUE INDEX missing table name")
 	}
-	tableName = strings.ToLower(unquoteDDLIdent(tokens[idx]))
-	if tableName == "" {
-		return "", "", false
+	out.TableName = strings.ToLower(unquoteDDLIdent(tokens[idx]))
+	if out.TableName == "" {
+		return out, sqlSyntaxErr("CREATE UNIQUE INDEX requires a non-empty table name")
 	}
 	idx++
 	if idx+1 < len(tokens) && strings.EqualFold(tokens[idx], "USING") {
 		idx += 2
 	}
-	// Verify a balanced column/expression parenthesized list exists.
 	if idx >= len(tokens) || tokens[idx] != "(" {
-		return "", "", false
+		return out, sqlSyntaxErr("CREATE UNIQUE INDEX missing column list")
+	}
+	// Extract balanced parenthesized column list from sanitized SQL after the table/USING header.
+	openPos := strings.IndexByte(sanitized, '(')
+	if openPos < 0 {
+		return out, sqlSyntaxErr("CREATE UNIQUE INDEX missing '('")
 	}
 	depth := 0
-	closed := false
-	for i := idx; i < len(tokens); i++ {
-		if tokens[i] == "(" {
+	closePos := -1
+	inQuote := false
+	for i := openPos; i < len(sanitized); i++ {
+		c := sanitized[i]
+		if c == '"' {
+			if inQuote && i+1 < len(sanitized) && sanitized[i+1] == '"' {
+				i++
+				continue
+			}
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote {
+			continue
+		}
+		if c == '(' {
 			depth++
-		} else if tokens[i] == ")" {
+		} else if c == ')' {
 			depth--
 			if depth == 0 {
-				closed = true
+				closePos = i
 				break
 			}
 		}
 	}
-	if !closed {
-		return "", "", false
+	if closePos <= openPos {
+		return out, sqlSyntaxErr("unclosed '(' in CREATE UNIQUE INDEX column list")
+	}
+	// Reject unsupported partial index predicates (WHERE ...) fail-closed if present later.
+	trailing := strings.TrimSpace(sanitized[closePos+1:])
+	if trailing != "" {
+		return out, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("CREATE UNIQUE INDEX trailing clause %q is not supported", trailing),
+		}
+	}
+	for _, part := range splitTopLevelCommas(sanitized[openPos+1 : closePos]) {
+		clean := strings.TrimSpace(part)
+		if clean == "" {
+			return out, sqlSyntaxErr("empty column specification in CREATE UNIQUE INDEX")
+		}
+		// Reject expression indexes like (lower(email)) fail-closed.
+		if strings.ContainsAny(clean, "()") {
+			return out, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateFeatureNotSupported,
+				Message: fmt.Sprintf("expression unique index %q is not supported", clean),
+			}
+		}
+		colTokens, terr := tokenizeLocalityDDL(clean)
+		if terr != nil || len(colTokens) == 0 {
+			return out, sqlSyntaxErr("malformed column in CREATE UNIQUE INDEX")
+		}
+		colName := strings.ToLower(unquoteDDLIdent(colTokens[0]))
+		if colName == "" {
+			return out, sqlSyntaxErr("empty column name in CREATE UNIQUE INDEX")
+		}
+		// Allow optional ASC/DESC and NULLS FIRST/LAST modifiers only.
+		for j := 1; j < len(colTokens); j++ {
+			switch strings.ToUpper(colTokens[j]) {
+			case "ASC", "DESC":
+			case "NULLS":
+				if j+1 >= len(colTokens) || (!strings.EqualFold(colTokens[j+1], "FIRST") && !strings.EqualFold(colTokens[j+1], "LAST")) {
+					return out, sqlSyntaxErr("expected NULLS FIRST or NULLS LAST in CREATE UNIQUE INDEX")
+				}
+				j++
+			default:
+				return out, &tdbsql.SQLStateError{
+					Code:    pgwire.SQLStateFeatureNotSupported,
+					Message: fmt.Sprintf("unsupported CREATE UNIQUE INDEX column modifier %q", colTokens[j]),
+				}
+			}
+		}
+		out.Columns = append(out.Columns, colName)
+	}
+	if len(out.Columns) == 0 {
+		return out, sqlSyntaxErr("CREATE UNIQUE INDEX requires at least one column")
 	}
 	if unnamed {
-		indexName = tableName + "_unique_idx"
+		out.IndexName = out.TableName + "_" + strings.Join(out.Columns, "_") + "_key"
 	}
-	return tableName, indexName, true
+	return out, nil
 }
 
 // schemaConstraintTracker maintains per-connector table relational invariants
@@ -364,23 +447,23 @@ func (t *schemaConstraintTracker) RecordUniqueIndex(tableName, indexName string)
 	entry.UniqueSecondaryIndexes = appendUniqueStrings(entry.UniqueSecondaryIndexes, idx)
 }
 
-// Snapshot returns a non-nil deep copy of tracked constraints for tableName.
-// Even when no constraints are recorded (or t == nil), it returns an initialized
-// non-nil *TableSchemaConstraints so ValidateAsyncConflictPolicyGuardrails is
-// never skipped via a nil pointer.
-func (t *schemaConstraintTracker) Snapshot(tableName string) *TableSchemaConstraints {
+// Lookup returns a non-nil deep copy of tracked constraints for tableName along
+// with found=true if the table was explicitly recorded in this tracker.
+func (t *schemaConstraintTracker) Lookup(tableName string) (*TableSchemaConstraints, bool) {
 	norm := strings.ToLower(unquoteDDLIdent(tableName))
 	out := &TableSchemaConstraints{TableName: norm}
 	if t == nil || norm == "" {
-		return out
+		return out, false
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	found := false
 	mergeEntry := func(key string) {
 		entry := t.tables[key]
 		if entry == nil {
 			return
 		}
+		found = true
 		out.ForeignKeys = appendUniqueStrings(out.ForeignKeys, entry.ForeignKeys...)
 		out.UniqueSecondaryIndexes = appendUniqueStrings(out.UniqueSecondaryIndexes, entry.UniqueSecondaryIndexes...)
 		out.StrictCheckConstraints = appendUniqueStrings(out.StrictCheckConstraints, entry.StrictCheckConstraints...)
@@ -391,7 +474,16 @@ func (t *schemaConstraintTracker) Snapshot(tableName string) *TableSchemaConstra
 	} else if short, ok := strings.CutPrefix(norm, "public."); ok {
 		mergeEntry(short)
 	}
-	return out
+	return out, found
+}
+
+// Snapshot returns a non-nil deep copy of tracked constraints for tableName.
+// Even when no constraints are recorded (or t == nil), it returns an initialized
+// non-nil *TableSchemaConstraints so ValidateAsyncConflictPolicyGuardrails is
+// never skipped via a nil pointer.
+func (t *schemaConstraintTracker) Snapshot(tableName string) *TableSchemaConstraints {
+	snap, _ := t.Lookup(tableName)
+	return snap
 }
 
 func appendUniqueStrings(dst []string, items ...string) []string {
@@ -404,14 +496,89 @@ func appendUniqueStrings(dst []string, items ...string) []string {
 	return dst
 }
 
+// extractTableConstraintsFromCollectionMeta derives authoritative relational
+// invariants (FOREIGN KEY, secondary UNIQUE indexes/constraints, and CHECK
+// constraints) directly from durable collections.CollectionMeta so guardrail
+// enforcement survives server restarts and cross-connector DDL.
+func extractTableConstraintsFromCollectionMeta(target string, meta collections.CollectionMeta) *TableSchemaConstraints {
+	name := strings.ToLower(unquoteDDLIdent(target))
+	if name == "" {
+		name = strings.ToLower(unquoteDDLIdent(meta.Name))
+	}
+	out := &TableSchemaConstraints{TableName: name}
+	for _, idx := range meta.Indexes {
+		if !idx.Unique {
+			continue
+		}
+		label := strings.TrimSpace(idx.Name)
+		if label == "" {
+			label = strings.TrimSpace(idx.Field)
+		}
+		if label == "" {
+			label = "unique_index"
+		}
+		out.UniqueSecondaryIndexes = appendUniqueStrings(out.UniqueSecondaryIndexes, label)
+	}
+	if rs := meta.Options.RowSchema; rs != nil {
+		for _, fk := range rs.ForeignKeys {
+			label := strings.TrimSpace(fk.Name)
+			if label == "" {
+				label = fmt.Sprintf("FOREIGN KEY (%s) REFERENCES %s(%s)",
+					strings.Join(fk.Columns, ", "), fk.RefTable, strings.Join(fk.RefColumns, ", "))
+			}
+			out.ForeignKeys = appendUniqueStrings(out.ForeignKeys, label)
+		}
+		for _, chk := range rs.CheckConstraints {
+			label := strings.TrimSpace(chk.Name)
+			if label == "" {
+				label = fmt.Sprintf("CHECK (%s)", strings.TrimSpace(chk.Expr))
+			}
+			out.StrictCheckConstraints = appendUniqueStrings(out.StrictCheckConstraints, label)
+		}
+	}
+	return out
+}
+
+func resolveCollectionManagerSchema(mgr *collections.CollectionManager, target string) (*TableSchemaConstraints, bool, error) {
+	if mgr == nil {
+		return nil, false, nil
+	}
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		return nil, false, err
+	}
+	norm := strings.ToLower(unquoteDDLIdent(target))
+	alt := ""
+	if !strings.Contains(norm, ".") {
+		alt = "public." + norm
+	} else if short, ok := strings.CutPrefix(norm, "public."); ok {
+		alt = short
+	}
+	for _, meta := range metas {
+		mNorm := strings.ToLower(unquoteDDLIdent(meta.Name))
+		if mNorm == norm || (alt != "" && mNorm == alt) {
+			return extractTableConstraintsFromCollectionMeta(norm, meta), true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+type durableSchemaResolver func(ctx context.Context, target string) (*TableSchemaConstraints, bool, error)
+
 // tryExecClusterPolicyDDL intercepts declarative SQL async conflict-policy DDL
 // and locality/survival DDL across all pgwire SQL connectors.
 // It always tests IsAsyncConflictPolicyDDL before IsLocalityDDL so ordinary
 // ALTER TABLE statements pass through untouched (handled=false).
+//
+// For async conflict-policy DDL, schema constraints are loaded from resolver
+// (authoritative durable schema) rather than trusting empty in-memory tracking
+// history after restarts or cross-connector DDL; unknown/missing tables fail
+// closed with ErrConflictPolicyGuardrail (SQLSTATE 22023) unless FORCE is set.
 func tryExecClusterPolicyDDL(
 	ctx context.Context,
 	store controlplane.MetadataStore,
 	tracker *schemaConstraintTracker,
+	resolver durableSchemaResolver,
 	inReadOnlyTx bool,
 	inActiveTx bool,
 	query string,
@@ -448,7 +615,31 @@ func tryExecClusterPolicyDDL(
 		if perr != nil {
 			return true, mapLocalityDDLError(perr)
 		}
-		schema := tracker.Snapshot(pol.Target)
+		var (
+			schema *TableSchemaConstraints
+			found  bool
+		)
+		if resolver != nil {
+			var rerr error
+			schema, found, rerr = resolver(ctx, pol.Target)
+			if rerr != nil {
+				return true, mapLocalityDDLError(rerr)
+			}
+		} else if tracker != nil {
+			schema, found = tracker.Lookup(pol.Target)
+		}
+		if !found {
+			if !pol.Forced {
+				msg := fmt.Sprintf("%v: table %q schema constraints are unknown (table not found in durable catalog; create the table first or pass FORCE to explicitly override)",
+					ErrConflictPolicyGuardrail, pol.Target)
+				return true, wrapSQLState(pgwire.SQLStateInvalidParameter, msg, ErrConflictPolicyGuardrail)
+			}
+			schema = &TableSchemaConstraints{TableName: pol.Target}
+		} else if schema == nil {
+			schema = &TableSchemaConstraints{TableName: pol.Target}
+		} else {
+			schema.TableName = pol.Target
+		}
 		_, aerr := ApplyAsyncConflictPolicyDDL(ctx, store, schema, query)
 		return true, mapLocalityDDLError(aerr)
 	}
