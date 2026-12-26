@@ -807,6 +807,25 @@ func handshakeWithWorld(w *dst.World, ctx context.Context, tc *tls.Conn) error {
 	return err
 }
 
+// idleDeadlineReader wraps a net.Conn so each blocking Read refreshes the
+// connection read deadline to world.Now().Add(idleTimeout). When wrapped by a
+// *bufio.Reader, refreshes occur only on underlying socket reads so paced
+// transfers making steady byte progress never trip a single-shot frame timeout
+// while genuinely stalled connections still fail after idleTimeout with zero
+// bytes received.
+type idleDeadlineReader struct {
+	world       *dst.World
+	conn        net.Conn
+	idleTimeout time.Duration
+}
+
+func (r *idleDeadlineReader) Read(p []byte) (int, error) {
+	if r.idleTimeout > 0 {
+		_ = r.conn.SetReadDeadline(r.world.Now().Add(r.idleTimeout))
+	}
+	return r.conn.Read(p)
+}
+
 func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 	defer t.wg.Done()
 	defer func() {
@@ -831,22 +850,13 @@ func (t *TCPTransport) handleInboundConn(conn net.Conn) {
 		tuneInboundLaneSocket(conn, t.wanBulkBufBytes)
 	}
 
-	br := bufio.NewReaderSize(conn, 64*1024)
-	var (
-		readState      frameReadState
-		lastDeadlineAt time.Time
-	)
+	br := bufio.NewReaderSize(&idleDeadlineReader{
+		world:       t.world,
+		conn:        conn,
+		idleTimeout: t.readTimeout,
+	}, 64*1024)
+	var readState frameReadState
 	for {
-		if t.readTimeout > 0 {
-			if br.Buffered() == 0 {
-				now := t.world.Now()
-				_ = conn.SetReadDeadline(now.Add(t.readTimeout))
-				lastDeadlineAt = now
-			} else if now := t.world.Now(); lastDeadlineAt.IsZero() || now.Sub(lastDeadlineAt) >= t.readTimeout/4 {
-				_ = conn.SetReadDeadline(now.Add(t.readTimeout))
-				lastDeadlineAt = now
-			}
-		}
 		groupKey, msg, err := readFrameWithState(br, t.maxFrameBytes, &readState)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || t.isClosed() {

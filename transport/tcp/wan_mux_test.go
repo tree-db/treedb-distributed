@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"treedb.dev/replication"
 
 	"github.com/tree-db/treedb-distributed/transport/tcp"
+	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
 // wanLinkProxy models a shared bottleneck WAN link over real loopback TCP
@@ -2063,6 +2065,411 @@ func BenchmarkWANMux_ContentionBeforeAfter(b *testing.B) {
 			if deltaPct >= 10.0 {
 				b.Fatalf("expected <10%% OLTP p99 delta, got %.2f%% (idle=%v contended=%v)", deltaPct, idle.oltpP99, res.oltpP99)
 			}
+		}
+	})
+}
+
+type syntheticStreamProvider struct {
+	payloads       map[string][]byte
+	bounds         map[string]replication.RangeBounds
+	onExportStart  func(partID string)
+	exportCanceled atomic.Bool
+}
+
+func (p *syntheticStreamProvider) RangeSnapshotMeta(partitionID string) (tcp.RangeSnapshotMeta, error) {
+	b, ok := p.bounds[partitionID]
+	if !ok {
+		return tcp.RangeSnapshotMeta{}, tcp.ErrRangeNotFound
+	}
+	return tcp.RangeSnapshotMeta{
+		PartitionID: partitionID,
+		Bounds:      b,
+		RangeEpoch:  1,
+		Watermark:   replication.Watermark{PartitionID: partitionID, Epoch: 1, Index: 10},
+	}, nil
+}
+
+func (p *syntheticStreamProvider) ExportRangeSnapshot(ctx context.Context, partitionID string, w io.Writer) (replication.RangeSnapshotStats, error) {
+	data, ok := p.payloads[partitionID]
+	if !ok {
+		return replication.RangeSnapshotStats{}, tcp.ErrRangeNotFound
+	}
+	if p.onExportStart != nil {
+		p.onExportStart(partitionID)
+	}
+	const step = 4096
+	for off := 0; off < len(data); off += step {
+		if err := ctx.Err(); err != nil {
+			p.exportCanceled.Store(true)
+			return replication.RangeSnapshotStats{}, err
+		}
+		end := off + step
+		if end > len(data) {
+			end = len(data)
+		}
+		if _, err := w.Write(data[off:end]); err != nil {
+			if ctx.Err() != nil {
+				p.exportCanceled.Store(true)
+			}
+			return replication.RangeSnapshotStats{}, err
+		}
+	}
+	return replication.RangeSnapshotStats{
+		Bounds:    p.bounds[partitionID],
+		Watermark: replication.Watermark{PartitionID: partitionID, Epoch: 1, Index: 10},
+	}, nil
+}
+
+// TestWANMux_RangeStreamLowBulkCapExceedsReadTimeout verifies that at a low
+// BulkPacer cap (1 KiB/s, where a single 64 KiB chunk would otherwise stall for
+// 64s and trip the receiver's 30s per-frame read deadline), P2PRangeStreamServer
+// keeps paced frames flowing within the receiver's idle read budget while still
+// failing genuinely stalled streams cleanly.
+func TestWANMux_RangeStreamLowBulkCapExceedsReadTimeout(t *testing.T) {
+	payload := bytes.Repeat([]byte("S"), 192<<10) // 192 KiB (> 128 KiB burst + > 64s paced at 1 KiB/s)
+	bounds := replication.RangeBounds{StartKey: []byte("k00"), EndKey: []byte("k10")}
+	provider := &syntheticStreamProvider{
+		payloads: map[string][]byte{"range-slow": payload},
+		bounds:   map[string]replication.RangeBounds{"range-slow": bounds},
+	}
+
+	dsttest.Run(t, dsttest.Options{Seeds: 1, ExactTime: true, FaultPhase: 240 * time.Second, RecoveryPhase: 10 * time.Second}, func(h *dsttest.Harness) {
+		markDone := h.Sometimes("range_stream_low_bulk_cap_completed")
+		var srvReady atomic.Bool
+		const srvAddr = "sender:19401"
+
+		h.Host("sender", func(w *dst.World) {
+			tr, err := tcp.NewTCPTransport(tcp.TCPConfig{
+				ListenAddr:         "sender:19400",
+				EnableWANLanes:     true,
+				MaxBulkBytesPerSec: 1 << 10, // 1 KiB/s
+				World:              w,
+			})
+			if err != nil {
+				h.Failf("NewTCPTransport: %v", err)
+				return
+			}
+			defer func() { _ = tr.Close() }()
+
+			srv, err := tcp.NewP2PRangeStreamServer(tcp.P2PRangeStreamServerConfig{
+				ListenAddr: srvAddr,
+				Provider:   provider,
+				BulkPacer:  tr.BulkPacer(),
+				World:      w,
+			})
+			if err != nil {
+				h.Failf("NewP2PRangeStreamServer: %v", err)
+				return
+			}
+			defer func() { _ = srv.Close() }()
+			srvReady.Store(true)
+
+			// Wait for stream completion in virtual time (up to 300s virtual).
+			deadline := w.Now().Add(300 * time.Second)
+			for srv.StreamsServed() == 0 && w.Now().Before(deadline) {
+				w.Sleep(250 * time.Millisecond)
+			}
+			if srv.StreamsServed() != 1 {
+				h.Failf("expected StreamsServed == 1, got %d", srv.StreamsServed())
+			}
+		})
+
+		h.Host("receiver", func(w *dst.World) {
+			for !srvReady.Load() {
+				w.Sleep(10 * time.Millisecond)
+			}
+			cli := tcp.NewP2PRangeStreamClient(tcp.P2PRangeStreamClientConfig{
+				PeerAddrs: []string{srvAddr},
+				// Production default 30s ReadTimeout — must NOT expire despite >60s transfer.
+				ReadTimeout: 30 * time.Second,
+				World:       w,
+			})
+			start := w.Now()
+			var received []byte
+			err := cli.StreamRangeSnapshot(dst.WithWorld(context.Background(), w), virtuallog.RangeSnapshotRequest{
+				PartitionID: "range-slow",
+				Bounds:      bounds,
+				RangeEpoch:  1,
+			}, func(r io.Reader) error {
+				b, rerr := io.ReadAll(r)
+				if rerr != nil {
+					return rerr
+				}
+				received = b
+				return nil
+			})
+			elapsed := w.Now().Sub(start)
+			if err != nil {
+				h.Failf("StreamRangeSnapshot at 1 KiB/s failed after %v: %v", elapsed, err)
+				return
+			}
+			if !bytes.Equal(received, payload) {
+				h.Failf("received payload mismatch: got %d bytes, want %d", len(received), len(payload))
+				return
+			}
+			if elapsed < 60*time.Second {
+				h.Failf("expected virtual transfer duration >= 60s (> 30s ReadTimeout) at 1 KiB/s, got %v", elapsed)
+				return
+			}
+			markDone()
+		})
+	})
+}
+
+// TestWANMux_RangeStreamPeerDisconnectCancelsPacingAndFreesSlot verifies that
+// when a receiver disconnects while the server is blocked inside BulkPacer.Wait,
+// the server promptly cancels pacing/export and frees its MaxConcurrentStreams
+// slot for subsequent healthy receivers.
+func TestWANMux_RangeStreamPeerDisconnectCancelsPacingAndFreesSlot(t *testing.T) {
+	largePayload := bytes.Repeat([]byte("L"), 256<<10)
+	tinyPayload := []byte("tiny-ok")
+	bLarge := replication.RangeBounds{StartKey: []byte("a"), EndKey: []byte("m")}
+	bTiny := replication.RangeBounds{StartKey: []byte("m"), EndKey: []byte("z")}
+
+	provider := &syntheticStreamProvider{
+		payloads: map[string][]byte{
+			"range-large": largePayload,
+			"range-tiny":  tinyPayload,
+		},
+		bounds: map[string]replication.RangeBounds{
+			"range-large": bLarge,
+			"range-tiny":  bTiny,
+		},
+	}
+
+	// Low bulk cap (128 B/s, 128 B burst) with 1 concurrent stream slot: without
+	// peer-disconnect cancellation, the abandoned 256 KiB stream would hold the
+	// sole stream slot for ~2000 seconds.
+	pacer := tcp.NewBulkPacer(tcp.BulkPacerConfig{
+		MaxBytesPerSec: 128,
+		BurstBytes:     128,
+		ChunkBytes:     4096,
+	})
+	srv, err := tcp.NewP2PRangeStreamServer(tcp.P2PRangeStreamServerConfig{
+		ListenAddr:           "127.0.0.1:0",
+		Provider:             provider,
+		BulkPacer:            pacer,
+		MaxConcurrentStreams: 1,
+		WriteTimeout:         30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewP2PRangeStreamServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	cli := tcp.NewP2PRangeStreamClient(tcp.P2PRangeStreamClientConfig{
+		PeerAddrs:   []string{srv.Addr()},
+		ReadTimeout: 5 * time.Second,
+	})
+
+	// Client 1 starts streaming range-large, waits until the server has entered
+	// BulkPacer.Wait (WaitCount > 0 after spending the 128 B burst), and then
+	// cancels/disconnects mid-wait.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1 := cli.StreamRangeSnapshot(ctx1, virtuallog.RangeSnapshotRequest{
+		PartitionID: "range-large",
+		Bounds:      bLarge,
+		RangeEpoch:  1,
+	}, func(r io.Reader) error {
+		var first [16]byte
+		if _, err := io.ReadFull(r, first[:]); err != nil {
+			return err
+		}
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for pacer.Stats().WaitCount == 0 && time.Now().Before(waitDeadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if pacer.Stats().WaitCount == 0 {
+			return errors.New("server did not enter BulkPacer.Wait")
+		}
+		cancel1()
+		_, err := io.ReadAll(r)
+		return err
+	})
+	if err1 == nil {
+		t.Fatalf("expected canceled Client 1 stream to return error")
+	}
+
+	// Client 2 must promptly acquire the single stream slot and complete range-tiny.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	start2 := time.Now()
+	var gotTiny []byte
+	err2 := cli.StreamRangeSnapshot(ctx2, virtuallog.RangeSnapshotRequest{
+		PartitionID: "range-tiny",
+		Bounds:      bTiny,
+		RangeEpoch:  1,
+	}, func(r io.Reader) error {
+		b, rerr := io.ReadAll(r)
+		if rerr != nil {
+			return rerr
+		}
+		gotTiny = b
+		return nil
+	})
+	if err2 != nil {
+		t.Fatalf("Client 2 failed to acquire freed stream slot after Client 1 disconnect (elapsed=%v): %v", time.Since(start2), err2)
+	}
+	if !bytes.Equal(gotTiny, tinyPayload) {
+		t.Fatalf("Client 2 payload = %q, want %q", string(gotTiny), string(tinyPayload))
+	}
+	if !provider.exportCanceled.Load() {
+		t.Fatalf("expected server ExportRangeSnapshot context to be canceled on peer disconnect")
+	}
+}
+
+// TestWANMux_RaftBulkFrameExceedsReadTimeoutWithSteadyProgress verifies that a
+// large paced Raft MsgApp (512 KiB at 4 KiB/s -> >96s transfer) completes over
+// a receiver with the default 60s idle ReadTimeout without timing out or
+// reconnecting, while a genuinely stalled peer still times out at ReadTimeout.
+func TestWANMux_RaftBulkFrameExceedsReadTimeoutWithSteadyProgress(t *testing.T) {
+	t.Run("paced_512KiB_at_4KiBps_exceeds_60s_read_timeout", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("B"), 512<<10) // 512 KiB > 64 KiB -> ClassBulk
+
+		dsttest.Run(t, dsttest.Options{Seeds: 1, ExactTime: true, FaultPhase: 240 * time.Second, RecoveryPhase: 10 * time.Second}, func(h *dsttest.Harness) {
+			markDelivered := h.Sometimes("raft_bulk_512k_4kibps_delivered")
+			var recvReady atomic.Bool
+			var gotLen atomic.Int64
+			var gotAtNs atomic.Int64
+			const recvAddr = "receiver:19502"
+
+			h.Host("receiver", func(w *dst.World) {
+				recvTr, err := tcp.NewTCPTransport(tcp.TCPConfig{
+					ListenAddr:     recvAddr,
+					EnableWANLanes: true,
+					// Default 60s ReadTimeout — shorter than the ~96s paced transfer.
+					ReadTimeout: 60 * time.Second,
+					World:       w,
+				})
+				if err != nil {
+					h.Failf("NewTCPTransport(receiver): %v", err)
+					return
+				}
+				defer func() { _ = recvTr.Close() }()
+
+				recvTr.Register(2, func(_ context.Context, msg *raftpb.Message) error {
+					if msg.GetType() == raftpb.MsgApp && len(msg.GetEntries()) == 1 {
+						if !bytes.Equal(msg.GetEntries()[0].GetData(), payload) {
+							h.Failf("corrupted 512 KiB MsgApp payload")
+							return nil
+						}
+						gotLen.Store(int64(len(msg.GetEntries()[0].GetData())))
+						gotAtNs.Store(w.Now().UnixNano())
+					}
+					return nil
+				})
+				recvReady.Store(true)
+
+				deadline := w.Now().Add(200 * time.Second)
+				for gotLen.Load() == 0 && w.Now().Before(deadline) {
+					w.Sleep(250 * time.Millisecond)
+				}
+				if gotLen.Load() != int64(len(payload)) {
+					h.Failf("receiver did not receive 512 KiB MsgApp (got=%d, stats=%+v)", gotLen.Load(), recvTr.Stats())
+					return
+				}
+				if st := recvTr.Stats(); st.DecodeErrors != 0 {
+					h.Failf("receiver DecodeErrors = %d, want 0", st.DecodeErrors)
+				}
+			})
+
+			h.Host("sender", func(w *dst.World) {
+				for !recvReady.Load() {
+					w.Sleep(10 * time.Millisecond)
+				}
+				sendTr, err := tcp.NewTCPTransport(tcp.TCPConfig{
+					ListenAddr:         "sender:19501",
+					Peers:              map[uint64]string{2: recvAddr},
+					EnableWANLanes:     true,
+					MaxBulkBytesPerSec: 4 << 10, // 4 KiB/s
+					World:              w,
+				})
+				if err != nil {
+					h.Failf("NewTCPTransport(sender): %v", err)
+					return
+				}
+				defer func() { _ = sendTr.Close() }()
+
+				start := w.Now()
+				msg := &raftpb.Message{
+					Type: raftpb.MsgApp.Enum(),
+					From: proto.Uint64(1),
+					To:   proto.Uint64(2),
+					Term: proto.Uint64(1),
+					Entries: []*raftpb.Entry{
+						{Term: proto.Uint64(1), Index: proto.Uint64(1), Data: payload},
+					},
+				}
+				if err := sendTr.Send(dst.WithWorld(context.Background(), w), msg); err != nil {
+					h.Failf("Send 512 KiB MsgApp: %v", err)
+					return
+				}
+
+				deadline := w.Now().Add(200 * time.Second)
+				for gotLen.Load() == 0 && w.Now().Before(deadline) {
+					w.Sleep(250 * time.Millisecond)
+				}
+				if gotLen.Load() != int64(len(payload)) {
+					h.Failf("timed out waiting for 512 KiB MsgApp delivery (sender stats=%+v)", sendTr.Stats())
+					return
+				}
+				elapsed := time.Unix(0, gotAtNs.Load()).Sub(start)
+				if elapsed < 90*time.Second {
+					h.Failf("expected virtual transfer >= 90s (> 60s ReadTimeout) at 4 KiB/s, got %v", elapsed)
+					return
+				}
+				if st := sendTr.Stats(); st.BulkReconnects != 0 {
+					h.Failf("expected 0 BulkReconnects during paced transfer, got %d (stats=%+v)", st.BulkReconnects, st)
+					return
+				}
+				markDelivered()
+			})
+		})
+	})
+
+	t.Run("stalled_partial_frame_still_times_out", func(t *testing.T) {
+		recvTr, err := tcp.NewTCPTransport(tcp.TCPConfig{
+			ListenAddr:     "127.0.0.1:0",
+			EnableWANLanes: true,
+			ReadTimeout:    150 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewTCPTransport: %v", err)
+		}
+		defer func() { _ = recvTr.Close() }()
+
+		conn, err := net.DialTimeout("tcp", recvTr.Addr(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("net.DialTimeout: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		// Send a valid 11-byte frame header ("TSKT") claiming 4096 payload bytes
+		// plus 8 partial payload bytes, then stall forever.
+		var hdr [11]byte
+		copy(hdr[0:4], "TSKT")
+		hdr[4] = 1
+		binary.BigEndian.PutUint16(hdr[5:7], 0)
+		binary.BigEndian.PutUint32(hdr[7:11], 4096)
+		if _, err := conn.Write(append(hdr[:], []byte("partial!")...)); err != nil {
+			t.Fatalf("write partial frame: %v", err)
+		}
+
+		// Server must close the stalled connection promptly after ReadTimeout (~150ms)
+		// with zero DecodeErrors (timeout rather than magic rejection).
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		start := time.Now()
+		var buf [1]byte
+		_, rerr := conn.Read(buf[:])
+		elapsed := time.Since(start)
+		if rerr == nil {
+			t.Fatalf("expected server to close stalled connection")
+		}
+		if elapsed < 100*time.Millisecond || elapsed > 1500*time.Millisecond {
+			t.Fatalf("stalled connection closed in %v, want within [100ms, 1500ms]", elapsed)
+		}
+		if st := recvTr.Stats(); st.DecodeErrors != 0 {
+			t.Fatalf("expected 0 DecodeErrors on stalled partial frame, got %d", st.DecodeErrors)
 		}
 	})
 }

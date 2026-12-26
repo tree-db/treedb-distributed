@@ -461,7 +461,44 @@ func (s *P2PRangeStreamServer) handleConn(conn net.Conn) {
 		return
 	}
 
-	cw := &rangeChunkFrameWriter{
+	streamCtx, cancelStream := dst.WithCancel(s.world, s.ctx)
+	defer cancelStream()
+
+	// Watch the inbound half of conn for peer EOF/FIN/RST while streaming so an
+	// abandoned receiver immediately cancels BulkPacer.Wait and
+	// ExportRangeSnapshot instead of holding a stream slot and consuming shared
+	// pacing budget. Clear any request read deadline first so a slow receiver
+	// does not cause a false timeout cancel.
+	_ = conn.SetReadDeadline(time.Time{})
+	watchDone := dst.MakeChan[struct{}](s.world, 0)
+	var streamFinished atomic.Bool
+	s.world.Go(func() {
+		defer watchDone.Close()
+		var probe [1]byte
+		for {
+			_, rerr := br.Read(probe[:])
+			if rerr != nil {
+				if !streamFinished.Load() {
+					cancelStream()
+				}
+				return
+			}
+			if streamFinished.Load() {
+				return
+			}
+		}
+	})
+	defer func() {
+		streamFinished.Store(true)
+		cancelStream()
+		_ = conn.SetReadDeadline(s.world.Now().Add(-time.Second))
+		_ = conn.Close()
+		_, _ = watchDone.Recv()
+	}()
+
+	targetInterval := pacingTargetInterval(s.writeTimeout)
+	var cw *rangeChunkFrameWriter
+	cw = &rangeChunkFrameWriter{
 		chunkBytes: s.chunkBytes,
 		buf:        make([]byte, 0, s.chunkBytes),
 		crc:        crc32.New(castagnoliTable),
@@ -469,17 +506,39 @@ func (s *P2PRangeStreamServer) handleConn(conn net.Conn) {
 		partID:     req.PartitionID,
 		provider:   s.provider,
 		writeData: func(chunk []byte) error {
-			if s.bulkPacer != nil {
-				if err := s.bulkPacer.Wait(s.ctx, len(chunk)); err != nil {
+			if s.bulkPacer == nil || s.bulkPacer.EffectiveBytesPerSec() <= 0 {
+				if s.bulkPacer != nil {
+					if err := s.bulkPacer.Wait(streamCtx, len(chunk)); err != nil {
+						return err
+					}
+				}
+				return writeFrame(RangeFrameData, chunk)
+			}
+			for len(chunk) > 0 {
+				if err := cw.checkEpoch(); err != nil {
 					return err
 				}
+				take := s.bulkPacer.PacedSliceSize(targetInterval)
+				if take > len(chunk) {
+					take = len(chunk)
+				}
+				if err := s.bulkPacer.Wait(streamCtx, take); err != nil {
+					return err
+				}
+				if err := writeFrame(RangeFrameData, chunk[:take]); err != nil {
+					return err
+				}
+				chunk = chunk[take:]
 			}
-			return writeFrame(RangeFrameData, chunk)
+			return nil
 		},
 	}
 
-	exportStats, exportErr := s.provider.ExportRangeSnapshot(s.ctx, req.PartitionID, cw)
+	exportStats, exportErr := s.provider.ExportRangeSnapshot(streamCtx, req.PartitionID, cw)
 	if exportErr != nil {
+		if streamCtx.Err() != nil {
+			return
+		}
 		if errors.Is(exportErr, ErrRangeEpochMismatch) {
 			curEpoch := meta.RangeEpoch
 			if curMeta, merr := s.provider.RangeSnapshotMeta(req.PartitionID); merr == nil {
@@ -492,6 +551,9 @@ func (s *P2PRangeStreamServer) handleConn(conn net.Conn) {
 		return
 	}
 	if err := cw.Flush(); err != nil {
+		if streamCtx.Err() != nil {
+			return
+		}
 		if errors.Is(err, ErrRangeEpochMismatch) {
 			curEpoch := meta.RangeEpoch
 			if curMeta, merr := s.provider.RangeSnapshotMeta(req.PartitionID); merr == nil {
@@ -906,10 +968,11 @@ func (c *P2PRangeStreamClient) streamFromPeer(
 		return fmt.Errorf("%w: flush request: %v", ErrRangeStreamAborted, err)
 	}
 
-	br := bufio.NewReaderSize(conn, 64<<10)
-	if c.readTimeout > 0 {
-		_ = conn.SetReadDeadline(c.world.Now().Add(c.readTimeout))
-	}
+	br := bufio.NewReaderSize(&idleDeadlineReader{
+		world:       c.world,
+		conn:        conn,
+		idleTimeout: c.readTimeout,
+	}, 64<<10)
 	fType, payload, err := readRangeFrame(br, c.maxFrameBytes)
 	if err != nil {
 		return fmt.Errorf("%w: read header frame: %v", ErrRangeStreamAborted, err)
@@ -951,10 +1014,7 @@ func (c *P2PRangeStreamClient) streamFromPeer(
 		expectedEpoch = hdr.RangeEpoch
 	}
 	reader := &rangeStreamReader{
-		world:           c.world,
-		conn:            conn,
 		br:              br,
-		readTimeout:     c.readTimeout,
 		maxFrameBytes:   c.maxFrameBytes,
 		expectedEpoch:   expectedEpoch,
 		checkLocalEpoch: checkLocalEpoch,
@@ -971,10 +1031,7 @@ func (c *P2PRangeStreamClient) streamFromPeer(
 }
 
 type rangeStreamReader struct {
-	world           *dst.World
-	conn            net.Conn
 	br              *bufio.Reader
-	readTimeout     time.Duration
 	maxFrameBytes   int
 	expectedEpoch   uint64
 	checkLocalEpoch func() uint64
@@ -999,9 +1056,6 @@ func (r *rangeStreamReader) Read(p []byte) (int, error) {
 	}
 
 	for {
-		if r.readTimeout > 0 {
-			_ = r.conn.SetReadDeadline(r.world.Now().Add(r.readTimeout))
-		}
 		fType, payload, err := readRangeFrame(r.br, r.maxFrameBytes)
 		if err != nil {
 			wrapped := fmt.Errorf("%w: %w", ErrRangeStreamAborted, err)

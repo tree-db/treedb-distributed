@@ -49,8 +49,8 @@ func run(args []string) error {
 	if effectiveAZ == "" {
 		effectiveAZ = n.Locality().Zone()
 	}
-	log.Printf("treedb-node listening mode=%s role=%s node_id=%s az=%s locality=%s clock_source=%s partition=%s epoch=%d http=%s native=%s pg=%s mongo=%s raft=%s p2p=%s",
-		cfg.Mode, cfg.Role, n.ControlPlaneNodeID(), effectiveAZ, n.Locality().String(), n.ClockSourceName(), cfg.PartitionID, cfg.Epoch, n.HTTPAddr(), n.NativeAddr(), n.PGAddr(), n.MongoAddr(), n.RaftAddr(), n.P2PSnapshotURL())
+	log.Printf("treedb-node listening mode=%s role=%s node_id=%s az=%s locality=%s clock_source=%s wan_lanes=%v partition=%s epoch=%d http=%s native=%s pg=%s mongo=%s raft=%s p2p=%s",
+		cfg.Mode, cfg.Role, n.ControlPlaneNodeID(), effectiveAZ, n.Locality().String(), n.ClockSourceName(), n.WANLanesEnabled(), cfg.PartitionID, cfg.Epoch, n.HTTPAddr(), n.NativeAddr(), n.PGAddr(), n.MongoAddr(), n.RaftAddr(), n.P2PSnapshotURL())
 
 	<-sigCtx.Done()
 	log.Printf("treedb-node shutting down mode=%s node_id=%s partition=%s", cfg.Mode, n.ControlPlaneNodeID(), cfg.PartitionID)
@@ -122,6 +122,8 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 		asyncCRDTPolicy     = fs.String("async-crdt-policy", "", "conflict policy for opt-in async active-active CRDT replication: LWW_ROW, LWW_FIELD, or CRDT")
 		asyncCRDTPeers      = fs.String("async-crdt-peers", "", "comma-separated peer region URLs (region=http(s)://host:port,...) for async active-active CRDT replication")
 		asyncCRDTRepairInt  = fs.Duration("async-crdt-repair-interval", 30*time.Second, "periodic Range Merkle anti-entropy repair interval for async CRDT replication (0 disables periodic timer)")
+		wanLanesFlag        = fs.Bool("wan-lanes", false, "enable dual-lane WAN priority Raft TCP transport (selfhosted mode)")
+		wanMaxBulkBPSFlag   = fs.Int64("wan-max-bulk-bps", 0, "optional ClassBulk bytes/sec cap when -wan-lanes is enabled (0 = uncapped)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return node.NodeConfig{}, err
@@ -182,8 +184,8 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 			return node.NodeConfig{}, err
 		}
 		cfg.Mode = m
-	} else if cfg.Mode == "" {
-		if cfg.ControlPlaneURL != "" {
+	} else if strings.TrimSpace(string(cfg.Mode)) == "" {
+		if strings.TrimSpace(cfg.ControlPlaneURL) != "" {
 			cfg.Mode = node.ModeCloudHot
 		} else {
 			m, err := node.ParseMode(*modeFlag)
@@ -192,6 +194,12 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 			}
 			cfg.Mode = m
 		}
+	} else {
+		m, err := node.ParseMode(string(cfg.Mode))
+		if err != nil {
+			return node.NodeConfig{}, err
+		}
+		cfg.Mode = m
 	}
 	if setFlags["node-id"] {
 		rawID := strings.TrimSpace(*nodeIDFlag)
@@ -211,13 +219,15 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 	if setFlags["epoch"] || cfg.Epoch == 0 {
 		cfg.Epoch = *epoch
 	}
-	if setFlags["role"] || cfg.Role == "" {
-		r, err := node.ParseRole(*roleFlag)
-		if err != nil {
-			return node.NodeConfig{}, err
-		}
-		cfg.Role = r
+	roleRaw := string(cfg.Role)
+	if setFlags["role"] || strings.TrimSpace(roleRaw) == "" {
+		roleRaw = *roleFlag
 	}
+	r, err := node.ParseRole(roleRaw)
+	if err != nil {
+		return node.NodeConfig{}, err
+	}
+	cfg.Role = r
 	if setFlags["query-database"] {
 		cfg.QueryDatabase = *queryDatabase
 	}
@@ -386,6 +396,22 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 			len(cfg.AsyncCRDT.Peers) > 0 ||
 			cfg.AsyncCRDT.RepairInterval != nil) {
 		return node.NodeConfig{}, fmt.Errorf("%w: -async-crdt-region is required when other -async-crdt-* flags are set", virtuallog.ErrInvalidConfig)
+	}
+	if setFlags["wan-lanes"] {
+		cfg.WANLanes = *wanLanesFlag
+	}
+	if setFlags["wan-max-bulk-bps"] {
+		cfg.WANMaxBulkBytesPerSec = *wanMaxBulkBPSFlag
+	}
+	if cfg.WANMaxBulkBytesPerSec < 0 {
+		return node.NodeConfig{}, fmt.Errorf("%w: -wan-max-bulk-bps (%d) must be >= 0", virtuallog.ErrInvalidConfig, cfg.WANMaxBulkBytesPerSec)
+	}
+	if cfg.WANMaxBulkBytesPerSec > 0 && !cfg.WANLanes {
+		return node.NodeConfig{}, fmt.Errorf("%w: -wan-max-bulk-bps (%d) requires -wan-lanes=true", virtuallog.ErrInvalidConfig, cfg.WANMaxBulkBytesPerSec)
+	}
+	dynamicCP := strings.TrimSpace(cfg.ControlPlaneURL) != "" && strings.TrimSpace(cfg.PartitionID) == ""
+	if cfg.WANLanes && (cfg.Mode != node.ModeSelfHosted || cfg.Role == node.RoleQueryOnly || dynamicCP) {
+		return node.NodeConfig{}, fmt.Errorf("%w: -wan-lanes requires static -mode=%s with an embedded Raft TCP transport (got mode=%s role=%s dynamic_controlplane=%v)", virtuallog.ErrInvalidConfig, node.ModeSelfHosted, cfg.Mode, cfg.Role, dynamicCP)
 	}
 	if strings.TrimSpace(cfg.QueryDatabase) != "" && cfg.QueryPerRangePrefix {
 		return node.NodeConfig{}, fmt.Errorf("%w: -query-database cannot be combined with -query-per-range-prefix", virtuallog.ErrInvalidConfig)

@@ -32,26 +32,28 @@ import (
 // (SharedDB) + ONE safekeeper.Engine + ONE safekeeper.GroupWALStore + ONE
 // multiplexed TCPTransport + ONE P2PRangeStreamServer with zero S3 dependency.
 type RangeManagerConfig struct {
-	NodeID           uint64
-	OwnerID          string
-	DataDir          string
-	SharedDB         *treedb.DB // optional caller-owned SharedDB; if nil, opens <DataDir>/db
-	RaftAddr         string
-	P2PStreamAddr    string
-	Peers            map[uint64]string
-	PeerStreamAddrs  map[uint64]string
-	DBOptions        *treedb.Options
-	DefaultDBProfile treedb.Profile
-	WALOptions       safekeeper.DiskWALOptions
-	EngineWorkers    int
-	TickInterval     time.Duration
-	ElectionTick     int
-	HeartbeatTick    int
-	PollInterval     time.Duration
-	ApplyFuncFactory func(db *treedb.DB) replication.ApplyFunc
-	CanBatchApply    func(env replication.CommandEnvelope) bool
-	TLS              TLSConfig
-	World            *dst.World
+	NodeID             uint64
+	OwnerID            string
+	DataDir            string
+	SharedDB           *treedb.DB // optional caller-owned SharedDB; if nil, opens <DataDir>/db
+	RaftAddr           string
+	P2PStreamAddr      string
+	Peers              map[uint64]string
+	PeerStreamAddrs    map[uint64]string
+	DBOptions          *treedb.Options
+	DefaultDBProfile   treedb.Profile
+	WALOptions         safekeeper.DiskWALOptions
+	EngineWorkers      int
+	TickInterval       time.Duration
+	ElectionTick       int
+	HeartbeatTick      int
+	PollInterval       time.Duration
+	ApplyFuncFactory   func(db *treedb.DB) replication.ApplyFunc
+	CanBatchApply      func(env replication.CommandEnvelope) bool
+	TLS                TLSConfig
+	World              *dst.World
+	EnableWANLanes     bool
+	MaxBulkBytesPerSec int64
 }
 
 // MountRangeConfig configures mounting a single [StartKey, EndKey) range onto a
@@ -235,6 +237,12 @@ func NewRangeManager(ctx context.Context, cfg RangeManagerConfig) (*RangeManager
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return nil, fmt.Errorf("%w: RangeManagerConfig.DataDir is empty", virtuallog.ErrInvalidConfig)
 	}
+	if cfg.MaxBulkBytesPerSec < 0 {
+		return nil, fmt.Errorf("%w: RangeManagerConfig.MaxBulkBytesPerSec (%d) must be >= 0", virtuallog.ErrInvalidConfig, cfg.MaxBulkBytesPerSec)
+	}
+	if cfg.MaxBulkBytesPerSec > 0 && !cfg.EnableWANLanes {
+		return nil, fmt.Errorf("%w: RangeManagerConfig.MaxBulkBytesPerSec (%d) requires EnableWANLanes=true", virtuallog.ErrInvalidConfig, cfg.MaxBulkBytesPerSec)
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("range manager: create data dir %q: %w", cfg.DataDir, err)
 	}
@@ -337,6 +345,8 @@ func NewRangeManager(ctx context.Context, cfg RangeManagerConfig) (*RangeManager
 		GetClientTLSConfig: tlsState.raftClientTLSFactory(),
 		PeerAuthorizer:     tlsState.raftAuthorizer(),
 		World:              cfg.World,
+		EnableWANLanes:     cfg.EnableWANLanes,
+		MaxBulkBytesPerSec: cfg.MaxBulkBytesPerSec,
 	})
 	if err != nil {
 		_ = walStore.Close()
@@ -412,6 +422,7 @@ func NewRangeManager(ctx context.Context, cfg RangeManagerConfig) (*RangeManager
 		TLSConfig:          tlsState.p2pServerTLS(),
 		AllowedClientRoles: tlsState.p2pAllowedRoles(),
 		World:              cfg.World,
+		BulkPacer:          raftTransport.BulkPacer(),
 	})
 	if err != nil {
 		_ = engine.Close()
@@ -438,6 +449,22 @@ func (rm *RangeManager) WALStore() *safekeeper.GroupWALStore { return rm.walStor
 
 // RaftAddr returns the bound host:port address of the multiplexed Raft transport.
 func (rm *RangeManager) RaftAddr() string { return rm.raftTransport.Addr() }
+
+// RaftTransport returns the shared multiplexed TCP Raft transport.
+func (rm *RangeManager) RaftTransport() *tcp.TCPTransport {
+	if rm == nil {
+		return nil
+	}
+	return rm.raftTransport
+}
+
+// TransportStats returns a snapshot of the shared Raft TCP transport counters.
+func (rm *RangeManager) TransportStats() tcp.TCPTransportStats {
+	if rm == nil || rm.raftTransport == nil {
+		return tcp.TCPTransportStats{}
+	}
+	return rm.raftTransport.Stats()
+}
 
 // StreamAddr returns the bound host:port address of the P2PRangeStreamServer.
 func (rm *RangeManager) StreamAddr() string { return rm.p2pStreamSrv.Addr() }
