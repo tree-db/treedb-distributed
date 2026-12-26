@@ -1405,6 +1405,7 @@ func TestSafekeeper_ConfChange_LaggingRestartPreservesAuthoritativeRoutesAndTomb
 			15,
 			&raftpb.ConfState{Voters: []uint64{1, 2, 3, 4, 5}},
 			map[uint64]string{4: addrA, 5: "127.0.0.1:65405"},
+			nil,
 			u2,
 			true,
 		)
@@ -1658,6 +1659,7 @@ func TestSafekeeper_ConfChange_DistinctUnscopedEngineUpdatersConvergeOnStaleRest
 			20,
 			&raftpb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 6}},
 			newerAddrs,
+			nil,
 			trB,
 			false,
 		)
@@ -1672,6 +1674,7 @@ func TestSafekeeper_ConfChange_DistinctUnscopedEngineUpdatersConvergeOnStaleRest
 			10,
 			&raftpb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}},
 			staleAddrs,
+			nil,
 			trA,
 			false,
 		)
@@ -1698,6 +1701,7 @@ func TestSafekeeper_ConfChange_DistinctUnscopedEngineUpdatersConvergeOnStaleRest
 			10,
 			&raftpb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{4, 5}},
 			staleAddrs,
+			nil,
 			trA,
 			false,
 		)
@@ -1734,5 +1738,402 @@ func TestSafekeeper_ConfChange_DistinctUnscopedEngineUpdatersConvergeOnStaleRest
 
 	if _, err := sk.WaitLeader(ctx); err != nil {
 		t.Fatalf("WaitLeader: %v", err)
+	}
+}
+
+func TestSafekeeper_ConfChange_RecoveredRemovalTombstoneBlocksLaggingReplicaResurrection(t *testing.T) {
+	const (
+		partID = "cc-recover-removal-tombstone"
+		epoch  = uint64(1)
+		addr4  = "127.0.0.1:67104"
+	)
+
+	bootCC, err := proto.Marshal(&raftpb.ConfChange{
+		Type:   raftpb.ConfChangeAddNode.Enum(),
+		NodeId: proto.Uint64(1),
+	})
+	if err != nil {
+		t.Fatalf("marshal bootCC 1: %v", err)
+	}
+	bootCC2, err := proto.Marshal(&raftpb.ConfChange{
+		Type:   raftpb.ConfChangeAddNode.Enum(),
+		NodeId: proto.Uint64(2),
+	})
+	if err != nil {
+		t.Fatalf("marshal bootCC 2: %v", err)
+	}
+	bootCC3, err := proto.Marshal(&raftpb.ConfChange{
+		Type:   raftpb.ConfChangeAddNode.Enum(),
+		NodeId: proto.Uint64(3),
+	})
+	if err != nil {
+		t.Fatalf("marshal bootCC 3: %v", err)
+	}
+
+	add4 := mustMarshalCCV2Entry(t, 4, raftpb.ConfChangeAddLearnerNode, 4, confChangeContext{
+		OpID:        401,
+		NodeID:      4,
+		Addr:        addr4,
+		PartitionID: partID,
+		Epoch:       epoch,
+	})
+	rem4 := mustMarshalCCV2Entry(t, 5, raftpb.ConfChangeRemoveNode, 4, confChangeContext{
+		OpID:        402,
+		NodeID:      4,
+		PartitionID: partID,
+		Epoch:       epoch,
+	})
+
+	seedWALEntries := func(t *testing.T, dir string, entries []*raftpb.Entry, snap *raftpb.Snapshot, commitIdx uint64) WALStore {
+		t.Helper()
+		w, err := OpenDiskWALStore(dir, DiskWALOptions{DisableSync: true})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(%s): %v", dir, err)
+		}
+		hs := &raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(commitIdx)}
+		if err := w.Save(hs, snap, entries); err != nil {
+			_ = w.Close()
+			t.Fatalf("wal.Save(%s): %v", dir, err)
+		}
+		return w
+	}
+
+	t.Run("first_replica_wal_replay_removal_blocks_lagging_replica", func(t *testing.T) {
+		pu := newMockPeerUpdater()
+		baseDir := t.TempDir()
+		bootEntries := []*raftpb.Entry{
+			{Term: proto.Uint64(1), Index: proto.Uint64(1), Type: raftpb.EntryConfChange.Enum(), Data: bootCC},
+			{Term: proto.Uint64(1), Index: proto.Uint64(2), Type: raftpb.EntryConfChange.Enum(), Data: bootCC2},
+			{Term: proto.Uint64(1), Index: proto.Uint64(3), Type: raftpb.EntryConfChange.Enum(), Data: bootCC3},
+		}
+		// Replica 1 & 3 WALs include Add(4)@4 and Remove(4)@5; lagging Replica 2 WAL
+		// stops at Add(4)@4. Node 1 starts first (l.committedRoutes has no entry for 4
+		// yet!), then lagging Node 2 starts with stale addr4@4.
+		wals := map[uint64]WALStore{
+			1: seedWALEntries(t, filepath.Join(baseDir, "n1"), append(slices.Clone(bootEntries), add4, rem4), nil, 5),
+			2: seedWALEntries(t, filepath.Join(baseDir, "n2"), append(slices.Clone(bootEntries), add4), nil, 4),
+			3: seedWALEntries(t, filepath.Join(baseDir, "n3"), append(slices.Clone(bootEntries), add4, rem4), nil, 5),
+		}
+
+		sk, err := NewClusterLoglet(Config{
+			PartitionID:   partID,
+			Epoch:         epoch,
+			NodeIDs:       []uint64{1, 2, 3},
+			PeerUpdater:   pu,
+			Transport:     NewMemoryTransport(911),
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			WALFactory:    func(id uint64) WALStore { return wals[id] },
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet: %v", err)
+		}
+		defer func() { _ = sk.Close() }()
+
+		sk.peerRouteMu.Lock()
+		_, hasRoute := sk.committedRoutes[4]
+		tombIdx := sk.committedRouteIndex[4]
+		sk.peerRouteMu.Unlock()
+		if hasRoute {
+			t.Fatalf("lagging replica resurrected committedRoutes[4] despite replica 1 WAL removal@5")
+		}
+		if tombIdx != 5 {
+			t.Fatalf("committedRouteIndex[4] = %d, want 5", tombIdx)
+		}
+		if got, ok := pu.get(4); ok {
+			t.Fatalf("lagging replica resurrected peer 4 on PeerUpdater: %q", got)
+		}
+	})
+
+	t.Run("first_replica_compacted_snapshot_removal_blocks_lagging_replica", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		// Produce a real compacted snapshot after Add(4) + Remove(4) via CompactBefore,
+		// verify RemovedMembers[4] is persisted in snapMeta, and verify a lagging
+		// replica starting afterward with stale addr4 cannot resurrect peer 4.
+		srcDir := filepath.Join(t.TempDir(), "src")
+		srcWAL, err := OpenDiskWALStore(srcDir, DiskWALOptions{DisableSync: true})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(src): %v", err)
+		}
+		skSrc, err := NewClusterLoglet(Config{
+			PartitionID:   partID,
+			Epoch:         epoch,
+			NodeIDs:       []uint64{1},
+			LocalNodeID:   1,
+			Transport:     NewMemoryTransport(912),
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			WALFactory:    func(uint64) WALStore { return srcWAL },
+		})
+		if err != nil {
+			_ = srcWAL.Close()
+			t.Fatalf("NewClusterLoglet(src): %v", err)
+		}
+		if _, err := skSrc.WaitLeader(ctx); err != nil {
+			_ = skSrc.Close()
+			t.Fatalf("WaitLeader(src): %v", err)
+		}
+		if err := skSrc.AddLearner(ctx, 4, addr4); err != nil {
+			_ = skSrc.Close()
+			t.Fatalf("AddLearner(4): %v", err)
+		}
+		if err := skSrc.RemoveNode(ctx, 4); err != nil {
+			_ = skSrc.Close()
+			t.Fatalf("RemoveNode(4): %v", err)
+		}
+		skSrc.peerRouteMu.Lock()
+		remIdx := skSrc.committedRouteIndex[4]
+		skSrc.peerRouteMu.Unlock()
+		if remIdx == 0 {
+			_ = skSrc.Close()
+			t.Fatalf("expected non-zero committedRouteIndex[4] after RemoveNode")
+		}
+		if err := skSrc.CompactBefore(ctx, remIdx); err != nil {
+			_ = skSrc.Close()
+			t.Fatalf("CompactBefore(%d): %v", remIdx, err)
+		}
+		if err := skSrc.Close(); err != nil {
+			t.Fatalf("Close(src): %v", err)
+		}
+
+		// Load the compacted snapshot persisted by skSrc and verify RemovedMembers[4] == remIdx.
+		wInspect, err := OpenDiskWALStore(srcDir, DiskWALOptions{DisableSync: true})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(inspect): %v", err)
+		}
+		st, err := wInspect.Load()
+		_ = wInspect.Close()
+		if err != nil {
+			t.Fatalf("Load(inspect): %v", err)
+		}
+		meta, err := decodeSnapshotMeta(st.Snapshot.GetData())
+		if err != nil {
+			t.Fatalf("decodeSnapshotMeta: %v", err)
+		}
+		if got := meta.RemovedMembers[4]; got != remIdx {
+			t.Fatalf("compacted snapshot RemovedMembers[4] = %d, want %d", got, remIdx)
+		}
+
+		// Now open a 2-node cluster where Node 1 recovers from that compacted snapshot
+		// (having RemovedMembers[4] = remIdx) and lagging Node 2 starts afterward from
+		// an older snapshot at index remIdx-1 carrying stale MemberAddrs[4] = addr4.
+		pu := newMockPeerUpdater()
+		snap1 := proto.Clone(st.Snapshot).(*raftpb.Snapshot)
+		snap1.Metadata.ConfState = &raftpb.ConfState{Voters: []uint64{1, 2}}
+
+		staleSnapBytes, err := encodeSnapshotMeta(safekeeperSnapshotMeta{
+			Version:        safekeeperSnapshotMetaVersion,
+			PartitionID:    partID,
+			Epoch:          epoch,
+			CompactedIndex: remIdx - 1,
+			MemberAddrs:    map[uint64]string{4: addr4},
+		})
+		if err != nil {
+			t.Fatalf("encodeSnapshotMeta(stale): %v", err)
+		}
+		snap2 := &raftpb.Snapshot{
+			Data: staleSnapBytes,
+			Metadata: &raftpb.SnapshotMetadata{
+				Index:     proto.Uint64(remIdx - 1),
+				Term:      proto.Uint64(st.Snapshot.GetMetadata().GetTerm()),
+				ConfState: &raftpb.ConfState{Voters: []uint64{1, 2}, Learners: []uint64{4}},
+			},
+		}
+
+		reopenDir := t.TempDir()
+		w1 := seedWALEntries(t, filepath.Join(reopenDir, "n1"), nil, snap1, remIdx)
+		w2 := seedWALEntries(t, filepath.Join(reopenDir, "n2"), nil, snap2, remIdx-1)
+		sk2, err := NewClusterLoglet(Config{
+			PartitionID:   partID,
+			Epoch:         epoch,
+			NodeIDs:       []uint64{1, 2},
+			PeerUpdater:   pu,
+			Transport:     NewMemoryTransport(913),
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			WALFactory: func(id uint64) WALStore {
+				if id == 1 {
+					return w1
+				}
+				return w2
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet(reopen): %v", err)
+		}
+		defer func() { _ = sk2.Close() }()
+
+		sk2.peerRouteMu.Lock()
+		_, hasRoute := sk2.committedRoutes[4]
+		gotIdx := sk2.committedRouteIndex[4]
+		sk2.peerRouteMu.Unlock()
+		if hasRoute {
+			t.Fatalf("lagging replica resurrected committedRoutes[4] despite compacted snapshot RemovedMembers[4]=%d", remIdx)
+		}
+		if gotIdx != remIdx {
+			t.Fatalf("committedRouteIndex[4] = %d, want %d", gotIdx, remIdx)
+		}
+		if got, ok := pu.get(4); ok {
+			t.Fatalf("lagging replica resurrected peer 4 on PeerUpdater: %q", got)
+		}
+	})
+}
+
+func TestSafekeeper_ConfChange_RecoverySchedulesSiblingRouteReconciliation(t *testing.T) {
+	u1 := newMockPeerUpdater()
+	u2 := newMockPeerUpdater()
+	const (
+		peerID = uint64(4)
+		addrA  = "127.0.0.1:67204"
+		addrB  = "127.0.0.1:67304"
+	)
+
+	l := &Loglet{
+		committedRoutes:      make(map[uint64]string),
+		committedRouteIndex:  make(map[uint64]uint64),
+		appliedRoutesByNode:  make(map[uint64]map[uint64]string),
+		scopedUpdaters:       make(map[uint64]PeerUpdater),
+		scopedInstalledPeers: make(map[uint64]map[uint64]struct{}),
+		cleanedRouteNodes:    make(map[uint64]struct{}),
+		provisionalRoutes:    make(map[uint64]provisionalPeerRoute),
+	}
+
+	// Live sibling Replica 2 starts first with older route addrA@10 on distinct updater u2.
+	l.syncRecoveredPeerRoutes(
+		2,
+		10,
+		&raftpb.ConfState{Voters: []uint64{1, 2}, Learners: []uint64{peerID}},
+		map[uint64]string{peerID: addrA},
+		nil,
+		u2,
+		false,
+	)
+	if l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=false when only replica 2 is converged")
+	}
+	if got, ok := u2.get(peerID); !ok || got != addrA {
+		t.Fatalf("expected u2 to hold %q, got (%q, %v)", addrA, got, ok)
+	}
+
+	// Now Replica 1 recovers newer authoritative route addrB@20 on its own updater u1
+	// (u1.AddPeer succeeds!). Because live sibling Replica 2 still holds addrA in
+	// appliedRoutesByNode[2], peerRouteRetryPending MUST be armed true!
+	l.syncRecoveredPeerRoutes(
+		1,
+		20,
+		&raftpb.ConfState{Voters: []uint64{1, 2}, Learners: []uint64{peerID}},
+		map[uint64]string{peerID: addrB},
+		nil,
+		u1,
+		false,
+	)
+	if !l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=true after replica 1 advanced authoritative route while sibling replica 2 lagged")
+	}
+
+	// Sibling Replica 2's tick reconciliation converges u2 to addrB and clears peerRouteRetryPending.
+	l.reconcileCommittedPeerRoutes(2, u2, false)
+	if got, ok := u2.get(peerID); !ok || got != addrB {
+		t.Fatalf("sibling u2 did not converge to %q via reconcileCommittedPeerRoutes: got (%q, %v)", addrB, got, ok)
+	}
+	if l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=false after both u1 and u2 converged")
+	}
+}
+
+func TestSafekeeper_ConfChange_RestartReappliesTombstoneAfterFailedUnscopedRemove(t *testing.T) {
+	u1 := newMockPeerUpdater()
+	u2 := newMockPeerUpdater()
+	const (
+		peerID = uint64(4)
+		addr4  = "127.0.0.1:67404"
+	)
+
+	l := &Loglet{
+		committedRoutes:      make(map[uint64]string),
+		committedRouteIndex:  make(map[uint64]uint64),
+		appliedRoutesByNode:  make(map[uint64]map[uint64]string),
+		scopedUpdaters:       make(map[uint64]PeerUpdater),
+		scopedInstalledPeers: make(map[uint64]map[uint64]struct{}),
+		cleanedRouteNodes:    make(map[uint64]struct{}),
+		provisionalRoutes:    make(map[uint64]provisionalPeerRoute),
+	}
+
+	// Both replicas install peer 4 at index 11 on their distinct unscoped updaters.
+	l.commitPeerRouteAddAt(1, peerID, addr4, 11, u1, false)
+	l.commitPeerRouteAddAt(2, peerID, addr4, 11, u2, false)
+
+	// Remove(4)@12 succeeds on u1, but FAILS on u2.
+	u2.mu.Lock()
+	u2.failNextRem[peerID] = 1
+	u2.mu.Unlock()
+	l.commitPeerRouteRemoveAt(1, peerID, 12, u1, false)
+	l.commitPeerRouteRemoveAt(2, peerID, 12, u2, false)
+	if _, ok := u2.get(peerID); !ok {
+		t.Fatalf("expected peer %d to remain on u2 after injected RemovePeer failure", peerID)
+	}
+
+	// KillNode(2) runs cleanupNodePeerRoutes(2): clears appliedRoutesByNode[2],
+	// leaves caller-owned unscoped u2 untouched (so peer 4 is still installed on u2!),
+	// and clears peerRouteRetryPending because replica 1 is converged.
+	l.cleanupNodePeerRoutes(2)
+	if l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=false after cleanup of node 2 while node 1 is converged")
+	}
+	if _, ok := u2.get(peerID); !ok {
+		t.Fatalf("expected unscoped u2 to still retain stale peer %d across KillNode", peerID)
+	}
+
+	// Restart Node 2 whose WAL already removed peer 4 (peer 4 absent from memberAddrs,
+	// seedPeerAddrs, and committedRoutes). First fail RemovePeer once more to verify
+	// retry arming, then reconcile!
+	u2.mu.Lock()
+	u2.failNextRem[peerID] = 1
+	u2.mu.Unlock()
+	l.syncRecoveredPeerRoutes(
+		2,
+		12,
+		&raftpb.ConfState{Voters: []uint64{1, 2}},
+		map[uint64]string{},
+		nil,
+		u2,
+		false,
+	)
+	if !l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=true when tombstone reapply failed on restart")
+	}
+	l.reconcileCommittedPeerRoutes(2, u2, false)
+	if got, ok := u2.get(peerID); ok {
+		t.Fatalf("expected peer %d removed from u2 after restart tombstone reconciliation, got %q", peerID, got)
+	}
+	if l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=false after u2 cleared tombstoned peer %d", peerID)
+	}
+
+	// Also verify clean restart succeeds immediately on the first try without retry.
+	_ = u2.AddPeer(peerID, addr4)
+	l.peerRouteMu.Lock()
+	l.unscopedUpdaterState = nil // simulate u2 never having converged to tombstone 12
+	l.peerRouteMu.Unlock()
+	l.cleanupNodePeerRoutes(2)
+	l.syncRecoveredPeerRoutes(
+		2,
+		12,
+		&raftpb.ConfState{Voters: []uint64{1, 2}},
+		map[uint64]string{},
+		nil,
+		u2,
+		false,
+	)
+	if got, ok := u2.get(peerID); ok {
+		t.Fatalf("expected restart syncRecoveredPeerRoutes to immediately remove tombstoned peer %d from u2, got %q", peerID, got)
+	}
+	if l.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=false after immediate tombstone removal on restart")
 	}
 }

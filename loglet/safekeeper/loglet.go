@@ -330,6 +330,7 @@ type safekeeperSnapshotMeta struct {
 	SeenProps                  []uint64                 `json:"seen_props,omitempty"`
 	SeenOutcomes               []snapshotPropOutcome    `json:"seen_outcomes,omitempty"`
 	MemberAddrs                map[uint64]string        `json:"member_addrs,omitempty"`
+	RemovedMembers             map[uint64]uint64        `json:"removed_members,omitempty"`
 	SeenConfOps                []uint64                 `json:"seen_conf_ops,omitempty"`
 	SeenConfOpEntries          []snapshotConfOp         `json:"seen_conf_op_entries,omitempty"`
 }
@@ -556,6 +557,14 @@ func encodeSnapshotMeta(meta safekeeperSnapshotMeta) ([]byte, error) {
 			meta.MemberAddrs = clean
 		}
 	}
+	if len(meta.RemovedMembers) > 0 {
+		clean := cloneRemovedMembers(meta.RemovedMembers)
+		if len(clean) == 0 {
+			meta.RemovedMembers = nil
+		} else {
+			meta.RemovedMembers = clean
+		}
+	}
 	if len(meta.SeenConfOps) > 0 {
 		dedup := append([]uint64(nil), meta.SeenConfOps...)
 		slices.Sort(dedup)
@@ -625,6 +634,7 @@ type skGroup struct {
 	lastMemberAddTransferFloor uint64
 	snapshotRetainedRecords    []snapshotRetainedRecord
 	memberAddrs                map[uint64]string
+	removedMembers             map[uint64]uint64
 	seenConfOps                map[uint64]uint64
 	compactedSeenConfOps       map[uint64]uint64
 	peerUpdater                PeerUpdater
@@ -2797,10 +2807,13 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 	}
 	retainedSnapRecs := filterRetainedRecords(snapMeta.RetainedRecords, effectiveCompactedIndex, snapIndex)
 	var initialAddrs map[uint64]string
+	var initialRemoved map[uint64]uint64
 	if snapIndex > 0 {
 		initialAddrs = cloneMemberAddrs(snapMeta.MemberAddrs)
+		initialRemoved = cloneRemovedMembers(snapMeta.RemovedMembers)
 	} else {
 		initialAddrs = make(map[uint64]string)
+		initialRemoved = make(map[uint64]uint64)
 	}
 	g := &skGroup{
 		key:                        l.groupKey,
@@ -2816,6 +2829,7 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 		lastMemberAddTransferFloor: snapMeta.LastMemberAddTransferFloor,
 		snapshotRetainedRecords:    retainedSnapRecs,
 		memberAddrs:                initialAddrs,
+		removedMembers:             initialRemoved,
 		seenConfOps:                cloneConfOpIndexMap(compactedConfOps),
 		compactedSeenConfOps:       compactedConfOps,
 		peerUpdater:                nodePeerUpdater,
@@ -2932,7 +2946,7 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 	// Sync known remote peer addresses (consensus addresses taking precedence
 	// over local seed fallback addresses) into PeerUpdater on startup / restart.
 	if !g.evicted {
-		l.syncRecoveredPeerRoutes(nodeID, g.appliedIndex, g.confState, g.memberAddrs, nodePeerUpdater, nodePeerUpdaterScoped)
+		l.syncRecoveredPeerRoutes(nodeID, g.appliedIndex, g.confState, g.memberAddrs, g.removedMembers, nodePeerUpdater, nodePeerUpdaterScoped)
 	}
 
 	binding := &skNodeBinding{
@@ -4176,6 +4190,7 @@ func (l *Loglet) projectTransferSnapshotPayload(
 	seenProps := clonePropOutcomeMap(g.seenProps)
 	seenConfOps := cloneConfOpIndexMap(g.seenConfOps)
 	memberAddrs := cloneMemberAddrs(g.memberAddrs)
+	removedMembers := cloneRemovedMembers(g.removedMembers)
 	voters := make(map[uint64]struct{})
 	learners := make(map[uint64]struct{})
 	if g.confState != nil {
@@ -4211,7 +4226,7 @@ func (l *Loglet) projectTransferSnapshotPayload(
 		case raftpb.EntryConfChange:
 			c := &raftpb.ConfChange{}
 			if proto.Unmarshal(e.GetData(), c) == nil {
-				if addedNew, tf := applyConfChangeToSnapshotState(c.AsV2(), l.partitionID, l.epoch, sealed, sealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps); addedNew {
+				if addedNew, tf := applyConfChangeToSnapshotStateWithRemoved(c.AsV2(), l.partitionID, l.epoch, sealed, sealBarrierIndex, idx, voters, learners, memberAddrs, removedMembers, seenConfOps); addedNew {
 					if idx > lastMemberAddIndex {
 						lastMemberAddIndex = idx
 					}
@@ -4224,7 +4239,7 @@ func (l *Loglet) projectTransferSnapshotPayload(
 		case raftpb.EntryConfChangeV2:
 			c := &raftpb.ConfChangeV2{}
 			if proto.Unmarshal(e.GetData(), c) == nil {
-				if addedNew, tf := applyConfChangeToSnapshotState(c, l.partitionID, l.epoch, sealed, sealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps); addedNew {
+				if addedNew, tf := applyConfChangeToSnapshotStateWithRemoved(c, l.partitionID, l.epoch, sealed, sealBarrierIndex, idx, voters, learners, memberAddrs, removedMembers, seenConfOps); addedNew {
 					if idx > lastMemberAddIndex {
 						lastMemberAddIndex = idx
 					}
@@ -4326,7 +4341,7 @@ func (l *Loglet) projectTransferSnapshotPayload(
 
 	if extraCC != nil {
 		projectedCCIdx := nextIdx
-		if addedNew, tf := applyConfChangeToSnapshotState(extraCC, l.partitionID, l.epoch, sealed, sealBarrierIndex, projectedCCIdx, voters, learners, memberAddrs, seenConfOps); addedNew {
+		if addedNew, tf := applyConfChangeToSnapshotStateWithRemoved(extraCC, l.partitionID, l.epoch, sealed, sealBarrierIndex, projectedCCIdx, voters, learners, memberAddrs, removedMembers, seenConfOps); addedNew {
 			if projectedCCIdx > lastMemberAddIndex {
 				lastMemberAddIndex = projectedCCIdx
 			}
@@ -4364,6 +4379,7 @@ func (l *Loglet) projectTransferSnapshotPayload(
 		SeenProps:                  seenLegacy,
 		SeenOutcomes:               seenOutcomes,
 		MemberAddrs:                memberAddrs,
+		RemovedMembers:             removedMembers,
 		SeenConfOps:                seenConfLegacy,
 		SeenConfOpEntries:          seenConfEntries,
 	}
@@ -4614,6 +4630,7 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 			SeenProps:                  seenProps,
 			SeenOutcomes:               seenOutcomes,
 			MemberAddrs:                cloneMemberAddrs(g.memberAddrs),
+			RemovedMembers:             cloneRemovedMembers(g.removedMembers),
 			SeenConfOps:                seenConfLegacy,
 			SeenConfOpEntries:          seenConfEntries,
 		}, csCopy, nil
@@ -4630,6 +4647,7 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 	voters := make(map[uint64]struct{})
 	learners := make(map[uint64]struct{})
 	var memberAddrs map[uint64]string
+	var removedMembers map[uint64]uint64
 	if g.compactedIndex > 0 {
 		if baseCS := g.compactedConfState; baseCS != nil {
 			for _, id := range baseCS.GetVoters() {
@@ -4640,8 +4658,10 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 			}
 		}
 		memberAddrs = cloneMemberAddrs(g.snapMeta.MemberAddrs)
+		removedMembers = cloneRemovedMembers(g.snapMeta.RemovedMembers)
 	} else {
 		memberAddrs = make(map[uint64]string)
+		removedMembers = make(map[uint64]uint64)
 	}
 
 	firstIdx, err := g.storage.FirstIndex()
@@ -4651,6 +4671,7 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 	if upToIndex < firstIdx {
 		meta.SeenProps, meta.SeenOutcomes = sortedPropOutcomes(seenProps, pinnedProps)
 		meta.MemberAddrs = cloneMemberAddrs(memberAddrs)
+		meta.RemovedMembers = cloneRemovedMembers(removedMembers)
 		meta.SeenConfOps, meta.SeenConfOpEntries = encodeConfOpEntries(seenConfOps)
 		cs := confStateFromSets(voters, learners)
 		if len(cs.Voters) == 0 && g.confState != nil {
@@ -4672,7 +4693,7 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 			case raftpb.EntryConfChange:
 				cc := &raftpb.ConfChange{}
 				if proto.Unmarshal(e.GetData(), cc) == nil {
-					if addedNew, tf := applyConfChangeToSnapshotState(cc.AsV2(), l.partitionID, l.epoch, meta.Sealed, meta.SealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps); addedNew {
+					if addedNew, tf := applyConfChangeToSnapshotStateWithRemoved(cc.AsV2(), l.partitionID, l.epoch, meta.Sealed, meta.SealBarrierIndex, idx, voters, learners, memberAddrs, removedMembers, seenConfOps); addedNew {
 						if idx > meta.LastMemberAddIndex {
 							meta.LastMemberAddIndex = idx
 						}
@@ -4685,7 +4706,7 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 			case raftpb.EntryConfChangeV2:
 				cc := &raftpb.ConfChangeV2{}
 				if proto.Unmarshal(e.GetData(), cc) == nil {
-					if addedNew, tf := applyConfChangeToSnapshotState(cc, l.partitionID, l.epoch, meta.Sealed, meta.SealBarrierIndex, idx, voters, learners, memberAddrs, seenConfOps); addedNew {
+					if addedNew, tf := applyConfChangeToSnapshotStateWithRemoved(cc, l.partitionID, l.epoch, meta.Sealed, meta.SealBarrierIndex, idx, voters, learners, memberAddrs, removedMembers, seenConfOps); addedNew {
 						if idx > meta.LastMemberAddIndex {
 							meta.LastMemberAddIndex = idx
 						}
@@ -4743,6 +4764,7 @@ func (l *Loglet) snapshotMetaAtIndex(g *skGroup, upToIndex uint64) (safekeeperSn
 	}
 	meta.SeenProps, meta.SeenOutcomes = sortedPropOutcomes(seenProps, pinnedProps)
 	meta.MemberAddrs = cloneMemberAddrs(memberAddrs)
+	meta.RemovedMembers = cloneRemovedMembers(removedMembers)
 	meta.SeenConfOps, meta.SeenConfOpEntries = encodeConfOpEntries(seenConfOps)
 	cs := confStateFromSets(voters, learners)
 	if len(cs.Voters) == 0 && g.confState != nil {
@@ -4917,7 +4939,9 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 					}
 					// Remove obsolete peer routes for any remote member present prior to
 					// snapshot install that is absent from the newly installed ConfState.
+					depSet := make(map[uint64]struct{})
 					for _, depID := range departedRemoteMembers(g.nodeID, prevConfState, g.confState, prevMemberAddrs) {
+						depSet[depID] = struct{}{}
 						snapPeerUpdates = append(snapPeerUpdates, peerUpdate{
 							nodeID: depID,
 							remove: true,
@@ -4937,9 +4961,24 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 							}
 						}
 						g.memberAddrs = cloneMemberAddrs(snapMeta.MemberAddrs)
+						g.removedMembers = cloneRemovedMembers(snapMeta.RemovedMembers)
 						g.compactedSeenConfOps = confOpIndexMap(snapMeta)
 						// Adopt the exact deterministic seenConfOps state from the snapshot.
 						g.seenConfOps = cloneConfOpIndexMap(g.compactedSeenConfOps)
+						for _, id := range slices.Sorted(maps.Keys(g.removedMembers)) {
+							remIdx := g.removedMembers[id]
+							if id == g.nodeID || remIdx == 0 || isMemberInConfState(g.confState, id) {
+								continue
+							}
+							if _, already := depSet[id]; already {
+								continue
+							}
+							snapPeerUpdates = append(snapPeerUpdates, peerUpdate{
+								nodeID: id,
+								remove: true,
+								index:  remIdx,
+							})
+						}
 						for _, id := range slices.Sorted(maps.Keys(g.memberAddrs)) {
 							addr := g.memberAddrs[id]
 							if id != g.nodeID && addr != "" && isMemberInConfState(g.confState, id) {
