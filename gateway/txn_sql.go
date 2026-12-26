@@ -191,7 +191,16 @@ func normalizeSchemaLookupNames(name string) []string {
 
 func (c *DistributedSQLConnector) loadTableDefInTx(ctx context.Context, tx *txn.CoordinatorTx, name string) (*sqlTableDef, bool, error) {
 	for _, key := range normalizeSchemaLookupNames(name) {
-		raw, found, err := tx.Get(ctx, sqlSchemaKey(key))
+		var (
+			raw   []byte
+			found bool
+			err   error
+		)
+		if tx.ReadOnly() {
+			raw, found, err = tx.Get(ctx, sqlSchemaKey(key))
+		} else {
+			raw, found, err = tx.GetFenced(ctx, sqlSchemaKey(key))
+		}
 		if err != nil {
 			return nil, false, err
 		}

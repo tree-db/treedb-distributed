@@ -894,12 +894,13 @@ func (s *IntentStore) commitSingleRangeWithCache(
 		return hlc.Timestamp{}, err
 	}
 
-	// Build latch set covering write keys (and local point read keys if SSI refresh may run).
-	// When SSI has localReadSpans, acquire an exclusive span latch covering the
+	// Build latch set covering write keys (and local point read keys if refresh may run).
+	// When tracked reads include localReadSpans, acquire an exclusive span latch covering the
 	// union of all read spans, read keys, and write keys so MaxReadExcluding ->
 	// checkRefreshLocked -> cache.RecordSpan -> mvcc.CommitAt is atomic against
 	// concurrent writers and scanners (preventing single-range G2 write skew / phantoms).
-	useSpanLatch := txn.Isolation == IsolationSerializable && len(localReadSpans) > 0
+	hasTrackedReads := txn.Isolation == IsolationSerializable || len(localReadKeys) > 0 || len(localReadSpans) > 0 || hasRemoteReads
+	useSpanLatch := hasTrackedReads && len(localReadSpans) > 0
 	var (
 		latchKeys            [][]byte
 		unionStart, unionEnd []byte
@@ -911,7 +912,7 @@ func (s *IntentStore) commitSingleRangeWithCache(
 		for i := range norm {
 			latchKeys = append(latchKeys, EncodeIntentKey(norm[i].Key))
 		}
-		if txn.Isolation == IsolationSerializable {
+		if hasTrackedReads {
 			for _, rk := range localReadKeys {
 				latchKeys = append(latchKeys, EncodeIntentKey(rk))
 			}
@@ -1003,14 +1004,15 @@ func (s *IntentStore) commitSingleRangeWithCache(
 			}
 		}
 
-		// 3. If SSI and CommitTS was bumped above already-refreshed ReadTS:
+		// 3. If tracked reads exist (SSI or fenced SI catalog reads) and CommitTS
+		//    was bumped above already-refreshed ReadTS:
 		//    - If remote read spans exist, ask coordinator to refresh them first!
 		//    - Otherwise refresh local read keys/spans right here under latch!
 		refreshedTS := readTS
 		if !txn.LastHeartbeat.IsZero() && refreshedTS.Less(txn.LastHeartbeat) {
 			refreshedTS = txn.LastHeartbeat
 		}
-		if txn.Isolation == IsolationSerializable && refreshedTS.Less(effCommitTS) {
+		if hasTrackedReads && refreshedTS.Less(effCommitTS) {
 			if hasRemoteReads {
 				release()
 				return hlc.Timestamp{}, &CommitTSBumpedError{MinCommitTS: effCommitTS}

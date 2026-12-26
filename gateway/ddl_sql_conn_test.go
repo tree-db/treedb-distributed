@@ -1136,3 +1136,152 @@ func TestPGWire_DistributedSQLConnector_UniqueIndexEnforcementAndRestart(t *test
 		t.Fatalf("expected ErrConflictPolicyGuardrail after restart, got %v", grErr)
 	}
 }
+
+func TestPGWire_DistributedSQLConnector_RepeatableReadFencedAgainstConcurrentUniqueIndex(t *testing.T) {
+	ctx := t.Context()
+
+	runScenario := func(t *testing.T, boundaries [][]byte) {
+		t.Helper()
+		coord, _ := buildGatewayMultiShardCoordinator(t, boundaries)
+		conn, err := gateway.NewDistributedSQLConnector(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedSQLConnector: %v", err)
+		}
+		db := stdsql.OpenDB(conn)
+		db.SetMaxOpenConns(4)
+		pgSrv := pgwire.New(nil, pgwire.Config{DB: db})
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() {
+			_ = pgSrv.Close()
+			_ = ln.Close()
+			_ = db.Close()
+		}()
+		go func() { _ = pgSrv.Serve(ln) }()
+
+		// 1. Seed users with ('1', 'x').
+		if _, err := db.ExecContext(ctx, `CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE users: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO users (id, email) VALUES ('1', 'x')`); err != nil {
+			t.Fatalf("INSERT seed row: %v", err)
+		}
+
+		// 2. Buffer a duplicate INSERT ('2', 'x') inside REPEATABLE READ (IsolationSnapshot).
+		tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+		if err != nil {
+			t.Fatalf("BeginTx REPEATABLE READ: %v", err)
+		}
+		if _, err := tx1.ExecContext(ctx, `INSERT INTO users (id, email) VALUES ('2', 'x')`); err != nil {
+			_ = tx1.Rollback()
+			t.Fatalf("tx1 buffered INSERT: %v", err)
+		}
+
+		// 3. Concurrently create unique index on email on another connection (succeeds since only '1' is committed).
+		if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_users_email ON users (email)`); err != nil {
+			_ = tx1.Rollback()
+			t.Fatalf("concurrent CREATE UNIQUE INDEX: %v", err)
+		}
+
+		// 4. Committing tx1 MUST abort with SQLSTATE 40001 (serialization failure), never leaving duplicates!
+		commitErr := tx1.Commit()
+		assertDriverSQLState(t, commitErr, pgwire.SQLStateSerializationFailure, "REPEATABLE READ commit fenced against concurrent CREATE UNIQUE INDEX")
+
+		// 5. Verify users contains ONLY ('1', 'x') and unique index enforces 23505 on subsequent writes.
+		rows, err := db.QueryContext(ctx, `SELECT id, email FROM users`)
+		if err != nil {
+			t.Fatalf("SELECT users: %v", err)
+		}
+		var got [][2]string
+		for rows.Next() {
+			var id, email string
+			if err := rows.Scan(&id, &email); err != nil {
+				_ = rows.Close()
+				t.Fatalf("Scan: %v", err)
+			}
+			got = append(got, [2]string{id, email})
+		}
+		_ = rows.Close()
+		if len(got) != 1 || got[0] != [2]string{"1", "x"} {
+			t.Fatalf("users after aborted REPEATABLE READ = %v, want [[1 x]]", got)
+		}
+
+		_, dupErr := db.ExecContext(ctx, `INSERT INTO users (id, email) VALUES ('3', 'x')`)
+		assertDriverSQLState(t, dupErr, pgwire.SQLStateUniqueViolation, "post-index duplicate INSERT")
+		if _, err := db.ExecContext(ctx, `INSERT INTO users (id, email) VALUES ('3', 'y')`); err != nil {
+			t.Fatalf("post-index distinct INSERT: %v", err)
+		}
+		_, dupYErr := db.ExecContext(ctx, `INSERT INTO users (id, email) VALUES ('4', 'y')`)
+		assertDriverSQLState(t, dupYErr, pgwire.SQLStateUniqueViolation, "post-index duplicate 'y' INSERT")
+
+		// 6. Real TCP pgwire test: REPEATABLE READ buffered UPDATE fenced against concurrent CREATE UNIQUE INDEX.
+		c1 := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c1.Close() }()
+		c2 := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c2.Close() }()
+
+		if res := c1.SimpleQuery(`CREATE TABLE profiles (id TEXT PRIMARY KEY, handle TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE profiles: %v", res.err)
+		}
+		if res := c1.SimpleQuery(`INSERT INTO profiles (id, handle) VALUES ('p1', 'alice')`); res.err != nil {
+			t.Fatalf("INSERT p1: %v", res.err)
+		}
+		if res := c1.SimpleQuery(`INSERT INTO profiles (id, handle) VALUES ('p2', 'bob')`); res.err != nil {
+			t.Fatalf("INSERT p2: %v", res.err)
+		}
+		if res := c1.SimpleQuery(`BEGIN ISOLATION LEVEL REPEATABLE READ`); res.err != nil {
+			t.Fatalf("c1 BEGIN REPEATABLE READ: %v", res.err)
+		}
+		if res := c1.SimpleQuery(`UPDATE profiles SET handle = 'alice' WHERE id = 'p2'`); res.err != nil {
+			t.Fatalf("c1 buffered UPDATE: %v", res.err)
+		}
+		if res := c2.SimpleQuery(`CREATE UNIQUE INDEX idx_profiles_handle ON profiles (handle)`); res.err != nil {
+			t.Fatalf("c2 CREATE UNIQUE INDEX: %v", res.err)
+		}
+		assertPGWireSQLState(t, c1.SimpleQuery(`COMMIT`), pgwire.SQLStateSerializationFailure,
+			"pgwire REPEATABLE READ UPDATE fenced against concurrent CREATE UNIQUE INDEX")
+		_ = c1.SimpleQuery(`ROLLBACK`)
+
+		// 7. REPEATABLE READ transaction that already read user data before concurrent CREATE UNIQUE INDEX
+		//    must abort with 40001 rather than silently advancing its snapshot on fenced catalog read.
+		if res := c1.SimpleQuery(`CREATE TABLE items_rr (id TEXT PRIMARY KEY, sku TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE items_rr: %v", res.err)
+		}
+		if res := c1.SimpleQuery(`INSERT INTO items_rr (id, sku) VALUES ('i1', 's1')`); res.err != nil {
+			t.Fatalf("INSERT i1: %v", res.err)
+		}
+		if res := c1.SimpleQuery(`BEGIN ISOLATION LEVEL REPEATABLE READ`); res.err != nil {
+			t.Fatalf("c1 BEGIN REPEATABLE READ (2): %v", res.err)
+		}
+		if res := c1.SimpleQuery(`SELECT id, sku FROM items_rr WHERE id = 'i1'`); res.err != nil || len(res.rows) != 1 {
+			t.Fatalf("c1 SELECT i1: %+v", res)
+		}
+		if res := c2.SimpleQuery(`CREATE UNIQUE INDEX idx_items_rr_sku ON items_rr (sku)`); res.err != nil {
+			t.Fatalf("c2 CREATE UNIQUE INDEX items_rr: %v", res.err)
+		}
+		insRes := c1.SimpleQuery(`INSERT INTO items_rr (id, sku) VALUES ('i2', 's1')`)
+		if insRes.err != nil {
+			assertPGWireSQLState(t, insRes, pgwire.SQLStateSerializationFailure,
+				"REPEATABLE READ INSERT after prior read + concurrent CREATE UNIQUE INDEX")
+			_ = c1.SimpleQuery(`ROLLBACK`)
+		} else {
+			assertPGWireSQLState(t, c1.SimpleQuery(`COMMIT`), pgwire.SQLStateSerializationFailure,
+				"REPEATABLE READ COMMIT after prior read + concurrent CREATE UNIQUE INDEX")
+			_ = c1.SimpleQuery(`ROLLBACK`)
+		}
+	}
+
+	t.Run("SingleShard", func(t *testing.T) {
+		runScenario(t, nil)
+	})
+	t.Run("MultiShard_RemoteSchemaShard", func(t *testing.T) {
+		// Places sql/users/* on shard-0, sql_uidx/* on shard-1, and sys/sql/schema/* on shard-2
+		// so hasRemoteReads + CommitTSBumpedError + refreshAllReadSpans are all exercised!
+		runScenario(t, [][]byte{
+			[]byte("sql_uidx/"),
+			[]byte("sys/"),
+		})
+	})
+}

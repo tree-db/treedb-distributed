@@ -417,19 +417,28 @@ func (tx *CoordinatorTx) ReadTS() hlc.Timestamp     { return tx.readTS }
 func (tx *CoordinatorTx) CommitTS() hlc.Timestamp   { return tx.commitTS }
 func (tx *CoordinatorTx) ReadOnly() bool            { return tx.readOnly }
 
+func (tx *CoordinatorTx) hasTrackedReads() bool {
+	return tx.isolation == IsolationSerializable || len(tx.readKeys) > 0 || len(tx.readSpans) > 0
+}
+
+func (tx *CoordinatorTx) recordFencedPointRead(key []byte) {
+	tx.hasReadValue = true
+	if tx.readKeys == nil {
+		tx.readKeys = make(map[string][]byte, 4)
+	}
+	k := string(key)
+	if _, exists := tx.readKeys[k]; !exists {
+		tx.readKeys[k] = bytes.Clone(key)
+	}
+}
+
 func (tx *CoordinatorTx) recordPointRead(key []byte) {
 	tx.hasReadValue = true
 	if tx.isolation != IsolationSerializable {
 		// SI: zero ReadSet allocation!
 		return
 	}
-	if tx.readKeys == nil {
-		tx.readKeys = make(map[string][]byte, 8)
-	}
-	k := string(key)
-	if _, exists := tx.readKeys[k]; !exists {
-		tx.readKeys[k] = bytes.Clone(key)
-	}
+	tx.recordFencedPointRead(key)
 }
 
 func (tx *CoordinatorTx) recordSpanRead(start, end []byte) {
@@ -474,6 +483,68 @@ func (tx *CoordinatorTx) Get(ctx context.Context, key []byte) ([]byte, bool, err
 		}
 		var uncErr *UncertaintyBumpError
 		if errors.As(err, &uncErr) {
+			if berr := tx.handleUncertaintyBump(ctx, uncErr.ObservedTS); berr != nil {
+				tx.coord.serializationAborts.Add(1)
+				return nil, false, berr
+			}
+			continue
+		}
+		if IsRetryableConflict(err) {
+			tx.coord.serializationAborts.Add(1)
+		}
+		return nil, false, err
+	}
+	tx.coord.serializationAborts.Add(1)
+	return nil, false, newSerializationError("exceeded HLC uncertainty refresh attempts", ErrReadRestart)
+}
+
+// GetFenced reads key with SSI-grade ReadTSCache point recording, HLC
+// uncertainty checks, and commit-time refresh validation even inside an
+// IsolationSnapshot (REPEATABLE READ) read-write transaction. Intended for
+// fencing schema/catalog reads against concurrent DDL (such as CREATE UNIQUE
+// INDEX) without adding read-set overhead to ordinary SI row reads.
+func (tx *CoordinatorTx) GetFenced(ctx context.Context, key []byte) ([]byte, bool, error) {
+	if tx.readOnly {
+		return tx.Get(ctx, key)
+	}
+	if tx.closed {
+		return nil, false, ErrTxnAborted
+	}
+	if len(key) == 0 {
+		return nil, false, fmt.Errorf("%w: empty key", ErrInvalidRecord)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Read-Your-Own-Writes from local write buffer.
+	if bw, ok := tx.writes[string(key)]; ok {
+		if bw.op == IntentDelete {
+			return nil, false, nil
+		}
+		return bytes.Clone(bw.value), true, nil
+	}
+
+	for bump := 0; bump < tx.coord.maxCommitBumps; bump++ {
+		sid, err := tx.coord.rpc.RouteKey(key)
+		if err != nil {
+			return nil, false, err
+		}
+		rec := tx.readRecord()
+		rec.Isolation = IsolationSerializable
+		if rec.LastHeartbeat.IsZero() {
+			rec.LastHeartbeat = tx.readTS.AddWall(tx.coord.maxClockOffset)
+		}
+		val, found, _, err := tx.coord.rpc.ReadKey(ctx, sid, &rec, key)
+		if err == nil {
+			tx.recordFencedPointRead(key)
+			return val, found, nil
+		}
+		var uncErr *UncertaintyBumpError
+		if errors.As(err, &uncErr) {
+			if tx.isolation == IsolationSnapshot && tx.hasReadValue {
+				tx.coord.serializationAborts.Add(1)
+				return nil, false, newSerializationError("concurrent fenced metadata update under snapshot isolation", ErrReadRestart)
+			}
 			if berr := tx.handleUncertaintyBump(ctx, uncErr.ObservedTS); berr != nil {
 				tx.coord.serializationAborts.Add(1)
 				return nil, false, berr
@@ -698,9 +769,9 @@ func (tx *CoordinatorTx) Commit(ctx context.Context) error {
 	}
 	tx.closed = true
 
-	// Read-only / empty write-set transaction: refresh if SSI commitTS bumped, then done.
+	// Read-only / empty write-set transaction: refresh if tracked reads had commitTS bumped, then done.
 	if len(tx.writes) == 0 {
-		if tx.isolation == IsolationSerializable && tx.refreshedTS.Less(tx.commitTS) {
+		if tx.hasTrackedReads() && tx.refreshedTS.Less(tx.commitTS) {
 			if err := tx.refreshAllReadSpans(ctx, tx.refreshedTS, tx.commitTS); err != nil {
 				tx.coord.serializationAborts.Add(1)
 				return err
@@ -761,7 +832,8 @@ func (tx *CoordinatorTx) Commit(ctx context.Context) error {
 
 func (tx *CoordinatorTx) commitSingleRange(ctx context.Context, shardID string, writes []WriteIntent) error {
 	for bump := 0; bump < tx.coord.maxCommitBumps; bump++ {
-		if tx.isolation == IsolationSerializable && tx.refreshedTS.Less(tx.commitTS) {
+		hasTracked := tx.hasTrackedReads()
+		if hasTracked && tx.refreshedTS.Less(tx.commitTS) {
 			if err := tx.refreshAllReadSpans(ctx, tx.refreshedTS, tx.commitTS); err != nil {
 				tx.coord.serializationAborts.Add(1)
 				return err
@@ -769,13 +841,14 @@ func (tx *CoordinatorTx) commitSingleRange(ctx context.Context, shardID string, 
 			tx.refreshedTS = tx.commitTS
 		}
 
-		// Partition SSI read set into local-to-shard vs remote shards.
+		// Partition tracked read set (SSI reads and/or fenced SI catalog reads)
+		// into local-to-shard vs remote shards.
 		var (
 			localReadKeys  [][]byte
 			localReadSpans []KeySpan
 			hasRemoteReads bool
 		)
-		if tx.isolation == IsolationSerializable {
+		if hasTracked {
 			for _, rk := range tx.readKeys {
 				rsid, err := tx.coord.rpc.RouteKey(rk)
 				if err != nil {
@@ -853,8 +926,9 @@ func (tx *CoordinatorTx) commitMultiRangeParallel(
 	tx.stagedKeys = allKeys
 
 	for bump := 0; bump < tx.coord.maxCommitBumps; bump++ {
-		// If SSI and CommitTS > refreshedTS, validate all read spans before staging.
-		if tx.isolation == IsolationSerializable && tx.refreshedTS.Less(tx.commitTS) {
+		// If tracked reads exist (SSI or fenced SI catalog reads) and CommitTS > refreshedTS,
+		// validate all read spans before staging.
+		if tx.hasTrackedReads() && tx.refreshedTS.Less(tx.commitTS) {
 			if err := tx.refreshAllReadSpans(ctx, tx.refreshedTS, tx.commitTS); err != nil {
 				tx.cleanupAbortedStaging(ctx, anchorKey, allKeys)
 				tx.coord.serializationAborts.Add(1)
