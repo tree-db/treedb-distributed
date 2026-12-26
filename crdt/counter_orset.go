@@ -235,6 +235,9 @@ func decodePNCounter(s *MergeScratch, bank *[]PNCounterSlot, raw []byte) (PNCoun
 		slots[i] = PNCounterSlot{RegionID: r.strWith(s), NodeID: r.uint64(), Pos: r.uvarint(), Neg: r.uvarint()}
 	}
 	if err := r.done(); err != nil {
+		if bank != nil {
+			clear(slots)
+		}
 		return PNCounter{}, err
 	}
 	if bank != nil && cap(slots) <= mergeScratchMaxRetainElems {
@@ -729,6 +732,9 @@ func decodeORSet(s *MergeScratch, bank *orSetScratchBank, raw []byte) (ORSet, er
 		}
 	}
 	if err := r.done(); err != nil {
+		clear(rem)
+		clear(entries)
+		clear(tagBuf)
 		return ORSet{}, err
 	}
 	// Re-bind sub-slices to the final backing arrays when growth occurred.
@@ -753,16 +759,22 @@ func decodeORSet(s *MergeScratch, bank *orSetScratchBank, raw []byte) (ORSet, er
 		clear(rem[len(rem):cap(rem)])
 		bank.removed = rem
 	}
-	if cap(entries) <= mergeScratchMaxRetainElems {
-		clear(entries[len(entries):cap(entries)])
-		bank.entries = entries
-	}
-	if cap(elemBuf) <= mergeScratchMaxRetainBytes {
+	elemOversized := cap(elemBuf) > mergeScratchMaxRetainBytes
+	tagOversized := cap(tagBuf) > mergeScratchMaxRetainElems
+	if !elemOversized {
 		bank.elemBuf = elemBuf
 	}
-	if cap(tagBuf) <= mergeScratchMaxRetainElems {
+	if !tagOversized {
 		clear(tagBuf[len(tagBuf):cap(tagBuf)])
 		bank.tags = tagBuf
+	}
+	if elemOversized || tagOversized {
+		// Detach bank.entries without mutating returned entries so bank
+		// does not pin an oversized elemBuf or tagBuf slab.
+		bank.entries = nil
+	} else if cap(entries) <= mergeScratchMaxRetainElems {
+		clear(entries[len(entries):cap(entries)])
+		bank.entries = entries
 	}
 	return ensureCanonicalORSet(ORSet{Entries: nilIfEmpty(entries), Removed: nilIfEmpty(rem)}), nil
 }

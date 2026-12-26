@@ -123,3 +123,75 @@ func TestMergeScratchDecode_BitIdenticalAndZeroAlloc(t *testing.T) {
 		t.Fatalf("expected 0 allocs/op for warm scratch ORSet decode+merge, got %.1f", allocs)
 	}
 }
+
+func TestMergeScratchDecode_OversizedDetachesBankAndErrorClears(t *testing.T) {
+	st := OriginStamp{Timestamp: hlc.Timestamp{WallTime: 5_000_000, Logical: 1}, RegionID: "us-east", NodeID: 1}
+	var sc MergeScratch
+
+	// Warm bank 0 with a 1-field payload and bank 1 with a 2-field payload so
+	// both bank slices have non-nil backing arrays for the reuse checks below.
+	smallF := EncodeFieldLWW(NewFieldLWW(map[string][]byte{"a": []byte("small")}, st))
+	twoFields := EncodeFieldLWW(NewFieldLWW(map[string][]byte{"a": []byte("first"), "b": []byte("second")}, st))
+	if _, err := sc.DecodeFieldLWW(smallF); err != nil {
+		t.Fatalf("warm DecodeFieldLWW: %v", err)
+	}
+	if _, err := sc.DecodeFieldLWW(twoFields); err != nil {
+		t.Fatalf("warm DecodeFieldLWW 2: %v", err)
+	}
+
+	bigVal := bytes.Repeat([]byte("X"), mergeScratchMaxRetainBytes+1024)
+	bigF := EncodeFieldLWW(NewFieldLWW(map[string][]byte{"big": bigVal}, st))
+	gotF, err := sc.DecodeFieldLWW(bigF)
+	if err != nil {
+		t.Fatalf("oversized DecodeFieldLWW: %v", err)
+	}
+	if len(gotF.Fields) != 1 || !bytes.Equal(gotF.Fields[0].Value, bigVal) {
+		t.Fatalf("oversized FieldLWW value corrupted")
+	}
+	if sc.decodeFieldBank[0].fields != nil {
+		t.Fatalf("expected bank 0 fields detached after oversized arena, got len=%d cap=%d", len(sc.decodeFieldBank[0].fields), cap(sc.decodeFieldBank[0].fields))
+	}
+	if cap(sc.decodeFieldBank[0].valBuf) > mergeScratchMaxRetainBytes {
+		t.Fatalf("expected bank 0 valBuf capped, got cap=%d", cap(sc.decodeFieldBank[0].valBuf))
+	}
+
+	// Partial error after decoding a valid first field into reused bank 1 must
+	// clear bank 1 fields so caller raw slices are not retained.
+	truncated := twoFields[:len(twoFields)-3]
+	if _, err := sc.DecodeFieldLWW(truncated); err == nil {
+		t.Fatalf("expected error on truncated two-field FieldLWW")
+	}
+	for i, f := range sc.decodeFieldBank[1].fields {
+		if f.Value != nil || f.Name != "" {
+			t.Fatalf("expected bank 1 field[%d] cleared after error, got %+v", i, f)
+		}
+	}
+
+	// Warm ORSet bank 0, then decode an oversized element.
+	var smallO ORSet
+	smallO.Add([]byte("tiny"), st)
+	rawSmallO := EncodeORSet(smallO)
+	if _, err := sc.DecodeORSet(rawSmallO); err != nil {
+		t.Fatalf("warm DecodeORSet: %v", err)
+	}
+	if _, err := sc.DecodeORSet(rawSmallO); err != nil {
+		t.Fatalf("warm DecodeORSet 2: %v", err)
+	}
+
+	var bigO ORSet
+	bigO.Add(bigVal, st)
+	rawBigO := EncodeORSet(bigO)
+	gotO, err := sc.DecodeORSet(rawBigO)
+	if err != nil {
+		t.Fatalf("oversized DecodeORSet: %v", err)
+	}
+	if len(gotO.Entries) != 1 || !bytes.Equal(gotO.Entries[0].Element, bigVal) {
+		t.Fatalf("oversized ORSet element corrupted")
+	}
+	if sc.decodeORBank[0].entries != nil {
+		t.Fatalf("expected ORSet bank 0 entries detached after oversized elemBuf")
+	}
+	if cap(sc.decodeORBank[0].elemBuf) > mergeScratchMaxRetainBytes {
+		t.Fatalf("expected ORSet bank 0 elemBuf capped, got cap=%d", cap(sc.decodeORBank[0].elemBuf))
+	}
+}

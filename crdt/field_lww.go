@@ -466,16 +466,23 @@ func decodeFieldLWW(s *MergeScratch, bank *fieldScratchBank, raw []byte) (FieldL
 		}
 	}
 	if err := r.done(); err != nil {
+		if bank != nil {
+			clear(fields)
+		}
 		return FieldLWWEnvelope{}, err
 	}
 	arena := copyFieldValuesInto(fields, total, valBase)
 	if bank != nil {
-		if cap(fields) <= mergeScratchMaxRetainElems {
-			clear(fields[len(fields):cap(fields)])
-			bank.fields = fields
-		}
-		if cap(arena) <= mergeScratchMaxRetainBytes {
+		if cap(arena) > mergeScratchMaxRetainBytes {
+			// Detach bank.fields without mutating returned fields so bank
+			// does not pin the oversized arena via Value sub-slices.
+			bank.fields = nil
+		} else {
 			bank.valBuf = arena
+			if cap(fields) <= mergeScratchMaxRetainElems {
+				clear(fields[len(fields):cap(fields)])
+				bank.fields = fields
+			}
 		}
 	}
 	return ensureCanonicalFieldLWW(FieldLWWEnvelope{RowAliveStamp: rowAlive, RowDeleteStamp: rowDel, Fields: nilIfEmpty(fields)}), nil
