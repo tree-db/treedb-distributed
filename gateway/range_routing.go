@@ -688,14 +688,79 @@ var sqlCreateIndexRe = regexp.MustCompile(`(?i)^\s*create\s+(?:unique\s+)?index\
 var sqlTableNameRe = regexp.MustCompile(`(?i)\b(?:into|from|update|table)\s+(?:if\s+(?:not\s+)?exists\s+)?["` + "`" + `]?([a-zA-Z0-9_.-]+)["` + "`" + `]?`)
 var sqlFirstLitRe = regexp.MustCompile(`'([^']{1,128})'`)
 
+// stripSQLCommentsAndStringLiterals replaces SQL line/block comments and the
+// interior of single-quoted string literals with spaces so table-name regexes
+// never match fake clauses embedded in comments or string literals.
+func stripSQLCommentsAndStringLiterals(query string) string {
+	b := []byte(query)
+	n := len(b)
+	for i := 0; i < n; {
+		switch {
+		case b[i] == '-' && i+1 < n && b[i+1] == '-':
+			b[i], b[i+1] = ' ', ' '
+			i += 2
+			for i < n && b[i] != '\n' {
+				b[i] = ' '
+				i++
+			}
+		case b[i] == '/' && i+1 < n && b[i+1] == '*':
+			b[i], b[i+1] = ' ', ' '
+			i += 2
+			for i < n {
+				if b[i] == '*' && i+1 < n && b[i+1] == '/' {
+					b[i], b[i+1] = ' ', ' '
+					i += 2
+					break
+				}
+				if b[i] != '\n' {
+					b[i] = ' '
+				}
+				i++
+			}
+		case b[i] == '\'':
+			i++
+			for i < n {
+				if b[i] == '\'' {
+					if i+1 < n && b[i+1] == '\'' {
+						b[i], b[i+1] = ' ', ' '
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				b[i] = ' '
+				i++
+			}
+		case b[i] == '"':
+			i++
+			for i < n {
+				if b[i] == '"' {
+					if i+1 < n && b[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return string(b)
+}
+
 func extractSQLRoutingKeyFromQuery(query string) ([]byte, bool) {
-	if tbl, _, ok := ExtractUniqueIndexFromCreateIndexSQL(query); ok && tbl != "" {
+	stripped := stripSQLCommentsAndStringLiterals(query)
+	if tbl, _, ok := ExtractUniqueIndexFromCreateIndexSQL(stripped); ok && tbl != "" {
 		return []byte(canonicalPolicyTarget(tbl)), true
 	}
-	if m := sqlCreateIndexRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
+	if m := sqlCreateIndexRe.FindStringSubmatch(stripped); len(m) == 2 && m[1] != "" {
 		return []byte(canonicalPolicyTarget(m[1])), true
 	}
-	if m := sqlTableNameRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
+	if m := sqlTableNameRe.FindStringSubmatch(stripped); len(m) == 2 && m[1] != "" {
 		return []byte(canonicalPolicyTarget(m[1])), true
 	}
 	if m := sqlFirstLitRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {

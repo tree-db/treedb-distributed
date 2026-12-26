@@ -1121,6 +1121,28 @@ func TestExtractPayloadRoutingKey_SQLTableLevelOrdering(t *testing.T) {
 	if rk, ok := gateway.ExtractPayloadRoutingKey(litPayload); !ok || string(rk) != "a" {
 		t.Fatalf("literal fallback = (%q, %v), want (\"a\", true)", string(rk), ok)
 	}
+
+	// Fake table clauses inside SQL comments or single-quoted string literals MUST be ignored.
+	commentAndLitQueries := []string{
+		`SELECT /* FROM alpha */ * FROM zeta`,
+		"SELECT -- FROM alpha\n* FROM zeta",
+		`SELECT 'FROM alpha' FROM zeta`,
+		`SELECT 'it''s FROM alpha' FROM zeta`,
+		`SELECT * FROM "zeta" WHERE note = 'FROM alpha'`,
+	}
+	for _, q := range commentAndLitQueries {
+		body, err := json.Marshal(struct {
+			Query string `json:"query"`
+		}{Query: q})
+		if err != nil {
+			t.Fatalf("marshal %q: %v", q, err)
+		}
+		payload := append([]byte{'G', 2}, body...)
+		rk, ok := gateway.ExtractPayloadRoutingKey(payload)
+		if !ok || string(rk) != "zeta" {
+			t.Fatalf("ExtractPayloadRoutingKey(%q) = (%q, %v), want (\"zeta\", true)", q, string(rk), ok)
+		}
+	}
 }
 
 type capturingNativeSubmitter struct {

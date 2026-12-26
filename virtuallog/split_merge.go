@@ -236,12 +236,28 @@ func (h *PartitionHost) loadRangeState() *rangeBarrierState {
 	return &rangeBarrierState{bounds: h.rangeBounds.Clone()}
 }
 
-// updateRangeStateLocked atomically clones and updates h.rangeState under opMu.
+// updateRangeStateAtomic atomically clones and swaps h.rangeState via CAS so
+// apply paths holding dbMu can publish ownership state before releasing dbMu
+// without inverting the opMu -> dbMu lock order.
+func (h *PartitionHost) updateRangeStateAtomic(fn func(next *rangeBarrierState)) {
+	for {
+		cur := h.rangeState.Load()
+		base := cur
+		if base == nil {
+			base = &rangeBarrierState{bounds: h.rangeBounds.Clone()}
+		}
+		next := base.clone()
+		fn(&next)
+		if h.rangeState.CompareAndSwap(cur, &next) {
+			return
+		}
+	}
+}
+
+// updateRangeStateLocked atomically clones and updates h.rangeState.
 // Caller MUST hold h.opMu.
 func (h *PartitionHost) updateRangeStateLocked(fn func(next *rangeBarrierState)) {
-	next := h.loadRangeState().clone()
-	fn(&next)
-	h.rangeState.Store(&next)
+	h.updateRangeStateAtomic(fn)
 }
 
 // IsBarrierPayload reports whether raw is an encoded SplitBarrierPayload or
@@ -1010,16 +1026,18 @@ func (h *PartitionHost) FreezeForMergeWithExpectation(
 		return replication.Watermark{}, err
 	}
 	_ = batch.Close()
-	h.dbMu.Unlock()
-
-	h.opMu.Lock()
-	h.updateRangeStateLocked(func(next *rangeBarrierState) {
+	// Publish retired/frozen state BEFORE releasing dbMu so readers observing
+	// the barrier watermark never see stale unretired ownership.
+	fmCopy := frozen
+	h.updateRangeStateAtomic(func(next *rangeBarrierState) {
 		next.retired = true
-		fmCopy := frozen
 		next.frozenMerge = &fmCopy
 		// Do NOT set hint.merged before MergeBarrier commits on R_left!
 		next.hint = nil
 	})
+	h.dbMu.Unlock()
+
+	h.opMu.Lock()
 	h.abortReadyAppliesLocked(ErrRangeRetired)
 	h.opMu.Unlock()
 
@@ -1352,7 +1370,6 @@ func (h *PartitionHost) applySplitBarrierUnderApplyMu(
 	h.applier = newApplier
 	h.applierOpts = newApplierOpts
 	h.rangeBounds = leftBounds.Clone()
-	h.dbMu.Unlock()
 
 	leftDesc := RangeBoundsDescriptor{
 		PartitionID: h.partitionID,
@@ -1367,10 +1384,11 @@ func (h *PartitionHost) applySplitBarrierUnderApplyMu(
 		RangeEpoch:  p.NextRangeEpoch,
 	}
 
-	// Single atomic publication of {bounds, epoch, hint, pending} — never torn!
-	h.opMu.Lock()
+	// Single atomic publication of {bounds, epoch, hint, pending} BEFORE
+	// releasing dbMu so readers observing the split barrier watermark also
+	// observe the narrowed ownership state together.
 	rdCopy := rightDesc.clone()
-	h.updateRangeStateLocked(func(next *rangeBarrierState) {
+	h.updateRangeStateAtomic(func(next *rangeBarrierState) {
 		next.bounds = leftBounds.Clone()
 		next.epoch = p.NextRangeEpoch
 		next.hint = &rangeTransitionHint{
@@ -1379,6 +1397,9 @@ func (h *PartitionHost) applySplitBarrierUnderApplyMu(
 		}
 		next.pending = &pendingBarrierState{split: splitCopy}
 	})
+	h.dbMu.Unlock()
+
+	h.opMu.Lock()
 	hook := h.onSplitApplied
 	h.opMu.Unlock()
 
@@ -1592,10 +1613,10 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 	h.applier = newApplier
 	h.applierOpts = newApplierOpts
 	h.rangeBounds = mergedBounds.Clone()
-	h.dbMu.Unlock()
-
-	h.opMu.Lock()
-	h.updateRangeStateLocked(func(next *rangeBarrierState) {
+	// Publish expanded bounds, new epoch, hint, and pending state BEFORE
+	// releasing dbMu so readers observing the merge barrier watermark also
+	// observe the updated ownership state together.
+	h.updateRangeStateAtomic(func(next *rangeBarrierState) {
 		next.bounds = mergedBounds.Clone()
 		next.epoch = p.NextRangeEpoch
 		next.hint = &rangeTransitionHint{
@@ -1604,6 +1625,9 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 		}
 		next.pending = &pendingBarrierState{merge: mergeCopy}
 	})
+	h.dbMu.Unlock()
+
+	h.opMu.Lock()
 	hook := h.onMergeApplied
 	h.opMu.Unlock()
 
