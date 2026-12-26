@@ -2291,24 +2291,41 @@ func TestWANMux_RangeStreamPeerDisconnectCancelsPacingAndFreesSlot(t *testing.T)
 	}
 
 	// Client 2 must promptly acquire the single stream slot and complete range-tiny.
+	// Client 1's local Close() returns before the loopback FIN propagates through
+	// the server's peer-disconnect watcher and releases the sole semaphore slot, so
+	// acceptLoop may momentarily reject an immediate dial with a closed connection.
+	// Retry within the 3s budget (vs ~2000s without peer-disconnect cancellation).
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel2()
 	start2 := time.Now()
 	var gotTiny []byte
-	err2 := cli.StreamRangeSnapshot(ctx2, virtuallog.RangeSnapshotRequest{
-		PartitionID: "range-tiny",
-		Bounds:      bTiny,
-		RangeEpoch:  1,
-	}, func(r io.Reader) error {
-		b, rerr := io.ReadAll(r)
-		if rerr != nil {
-			return rerr
+	var err2 error
+	attempts := 0
+	for {
+		attempts++
+		gotTiny = nil
+		err2 = cli.StreamRangeSnapshot(ctx2, virtuallog.RangeSnapshotRequest{
+			PartitionID: "range-tiny",
+			Bounds:      bTiny,
+			RangeEpoch:  1,
+		}, func(r io.Reader) error {
+			b, rerr := io.ReadAll(r)
+			if rerr != nil {
+				return rerr
+			}
+			gotTiny = b
+			return nil
+		})
+		if err2 == nil || ctx2.Err() != nil {
+			break
 		}
-		gotTiny = b
-		return nil
-	})
+		select {
+		case <-ctx2.Done():
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 	if err2 != nil {
-		t.Fatalf("Client 2 failed to acquire freed stream slot after Client 1 disconnect (elapsed=%v): %v", time.Since(start2), err2)
+		t.Fatalf("Client 2 failed to acquire freed stream slot after Client 1 disconnect (elapsed=%v, attempts=%d): %v", time.Since(start2), attempts, err2)
 	}
 	if !bytes.Equal(gotTiny, tinyPayload) {
 		t.Fatalf("Client 2 payload = %q, want %q", string(gotTiny), string(tinyPayload))
