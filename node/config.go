@@ -369,49 +369,51 @@ func (cfg SafekeeperServerConfig) withDefaultsAndValidate() (SafekeeperServerCon
 // NodeConfig configures a unified TreeDB cluster node daemon (cmd/treedb-node)
 // supporting ModeSelfHosted, ModeCloudHot, and ModeCloudCold.
 type NodeConfig struct {
-	Mode                Mode              `json:"mode"`
-	NodeID              uint64            `json:"node_id,omitempty"`
-	ControlPlaneURL     string            `json:"controlplane_url,omitempty"`
-	ControlPlaneNodeID  string            `json:"controlplane_node_id,omitempty"`
-	AZ                  string            `json:"az,omitempty"`
-	Locality            string            `json:"locality,omitempty"`
-	ClockSource         string            `json:"clock_source,omitempty"`
-	ClockMaxOffset      time.Duration     `json:"clock_max_offset,omitempty"`
-	AdvertiseHTTPAddr   string            `json:"advertise_http_addr,omitempty"`
-	HeartbeatInterval   time.Duration     `json:"heartbeat_interval,omitempty"`
-	CapacityPartitions  int               `json:"capacity_partitions,omitempty"`
-	OwnerID             string            `json:"owner_id,omitempty"`
-	PartitionID         string            `json:"partition_id"`
-	Epoch               uint64            `json:"epoch"`
-	Role                virtuallog.Role   `json:"role,omitempty"`
-	QueryDatabase       string            `json:"query_database,omitempty"`
-	QueryMaxStaleness   time.Duration     `json:"query_max_staleness,omitempty"`
-	QueryPerRangePrefix bool              `json:"query_per_range_prefix,omitempty"`
-	DataDir             string            `json:"data_dir"`
-	HTTPAddr            string            `json:"http_addr,omitempty"`
-	NativeAddr          string            `json:"native_addr,omitempty"`
-	PGAddr              string            `json:"pg_addr,omitempty"`
-	MongoAddr           string            `json:"mongo_addr,omitempty"`
-	RaftAddr            string            `json:"raft_addr,omitempty"`
-	P2PAddr             string            `json:"p2p_addr,omitempty"`
-	Peers               map[uint64]string `json:"peers,omitempty"`
-	PeerHTTPAddrs       map[uint64]string `json:"peer_http_addrs,omitempty"`
-	NodeIDs             []uint64          `json:"node_ids,omitempty"`
-	SafekeeperAddrs     []string          `json:"safekeeper_addrs,omitempty"`
-	SnapshotDir         string            `json:"snapshot_dir,omitempty"`
-	DisableP2PSnapshot  bool              `json:"disable_p2p_snapshot,omitempty"`
-	P2PSnapshotURL      string            `json:"p2p_snapshot_url,omitempty"`
-	S3                  S3Config          `json:"s3,omitempty"`
-	PollInterval        time.Duration     `json:"poll_interval,omitempty"`
-	TickInterval        time.Duration     `json:"tick_interval,omitempty"`
-	ElectionTick        int               `json:"election_tick,omitempty"`
-	HeartbeatTick       int               `json:"heartbeat_tick,omitempty"`
-	DisableWALSync      bool              `json:"disable_wal_sync,omitempty"`
-	DBProfile           string            `json:"db_profile,omitempty"`
-	ReadHeaderTimeout   time.Duration     `json:"read_header_timeout,omitempty"`
-	MaxBodyBytes        int64             `json:"max_body_bytes,omitempty"`
-	TLS                 TLSConfig         `json:"tls,omitempty"`
-	AsyncCRDT           AsyncCRDTConfig   `json:"async_crdt,omitempty"`
+	Mode                  Mode              `json:"mode"`
+	NodeID                uint64            `json:"node_id,omitempty"`
+	ControlPlaneURL       string            `json:"controlplane_url,omitempty"`
+	ControlPlaneNodeID    string            `json:"controlplane_node_id,omitempty"`
+	AZ                    string            `json:"az,omitempty"`
+	Locality              string            `json:"locality,omitempty"`
+	ClockSource           string            `json:"clock_source,omitempty"`
+	ClockMaxOffset        time.Duration     `json:"clock_max_offset,omitempty"`
+	AdvertiseHTTPAddr     string            `json:"advertise_http_addr,omitempty"`
+	HeartbeatInterval     time.Duration     `json:"heartbeat_interval,omitempty"`
+	CapacityPartitions    int               `json:"capacity_partitions,omitempty"`
+	OwnerID               string            `json:"owner_id,omitempty"`
+	PartitionID           string            `json:"partition_id"`
+	Epoch                 uint64            `json:"epoch"`
+	Role                  virtuallog.Role   `json:"role,omitempty"`
+	QueryDatabase         string            `json:"query_database,omitempty"`
+	QueryMaxStaleness     time.Duration     `json:"query_max_staleness,omitempty"`
+	QueryPerRangePrefix   bool              `json:"query_per_range_prefix,omitempty"`
+	DataDir               string            `json:"data_dir"`
+	HTTPAddr              string            `json:"http_addr,omitempty"`
+	NativeAddr            string            `json:"native_addr,omitempty"`
+	PGAddr                string            `json:"pg_addr,omitempty"`
+	MongoAddr             string            `json:"mongo_addr,omitempty"`
+	RaftAddr              string            `json:"raft_addr,omitempty"`
+	P2PAddr               string            `json:"p2p_addr,omitempty"`
+	Peers                 map[uint64]string `json:"peers,omitempty"`
+	PeerHTTPAddrs         map[uint64]string `json:"peer_http_addrs,omitempty"`
+	NodeIDs               []uint64          `json:"node_ids,omitempty"`
+	SafekeeperAddrs       []string          `json:"safekeeper_addrs,omitempty"`
+	SnapshotDir           string            `json:"snapshot_dir,omitempty"`
+	DisableP2PSnapshot    bool              `json:"disable_p2p_snapshot,omitempty"`
+	P2PSnapshotURL        string            `json:"p2p_snapshot_url,omitempty"`
+	S3                    S3Config          `json:"s3,omitempty"`
+	PollInterval          time.Duration     `json:"poll_interval,omitempty"`
+	TickInterval          time.Duration     `json:"tick_interval,omitempty"`
+	ElectionTick          int               `json:"election_tick,omitempty"`
+	HeartbeatTick         int               `json:"heartbeat_tick,omitempty"`
+	DisableWALSync        bool              `json:"disable_wal_sync,omitempty"`
+	DBProfile             string            `json:"db_profile,omitempty"`
+	ReadHeaderTimeout     time.Duration     `json:"read_header_timeout,omitempty"`
+	MaxBodyBytes          int64             `json:"max_body_bytes,omitempty"`
+	TLS                   TLSConfig         `json:"tls,omitempty"`
+	AsyncCRDT             AsyncCRDTConfig   `json:"async_crdt,omitempty"`
+	WANLanes              bool              `json:"wan_lanes,omitempty"`
+	WANMaxBulkBytesPerSec int64             `json:"wan_max_bulk_bytes_per_sec,omitempty"`
 }
 
 func (cfg NodeConfig) isDynamicControlPlane() bool {
@@ -591,6 +593,15 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 	out.AsyncCRDT = normAsyncCRDT
 	if out.Role == RoleQueryOnly && out.AsyncCRDT.Region != "" {
 		return NodeConfig{}, fmt.Errorf("%w: async_crdt cannot be enabled on -role=query-only nodes", virtuallog.ErrInvalidConfig)
+	}
+	if out.WANMaxBulkBytesPerSec < 0 {
+		return NodeConfig{}, fmt.Errorf("%w: wan_max_bulk_bytes_per_sec (%d) must be >= 0", virtuallog.ErrInvalidConfig, out.WANMaxBulkBytesPerSec)
+	}
+	if out.WANMaxBulkBytesPerSec > 0 && !out.WANLanes {
+		return NodeConfig{}, fmt.Errorf("%w: wan_max_bulk_bytes_per_sec (%d) requires wan_lanes=true", virtuallog.ErrInvalidConfig, out.WANMaxBulkBytesPerSec)
+	}
+	if out.WANLanes && (out.Mode != ModeSelfHosted || out.Role == RoleQueryOnly) {
+		return NodeConfig{}, fmt.Errorf("%w: wan_lanes requires mode=%s and non-query-only role (got mode=%s role=%s)", virtuallog.ErrInvalidConfig, ModeSelfHosted, out.Mode, out.Role)
 	}
 
 	if out.Role == RoleQueryOnly {

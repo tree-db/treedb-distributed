@@ -103,6 +103,7 @@ type NodeStatus struct {
 	RaftAddr       string                 `json:"raft_addr,omitempty"`
 	P2PSnapshotURL string                 `json:"p2p_snapshot_url,omitempty"`
 	P2PRestoredWM  *replication.Watermark `json:"p2p_restored_watermark,omitempty"`
+	WANLanes       bool                   `json:"wan_lanes,omitempty"`
 }
 
 // CheckpointResponse is returned by POST /admin/checkpoint.
@@ -366,6 +367,8 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 				TLSConfig:          n.tls.raftServerTLS(),
 				GetClientTLSConfig: n.tls.raftClientTLSFactory(),
 				PeerAuthorizer:     n.tls.raftAuthorizer(),
+				EnableWANLanes:     normCfg.WANLanes,
+				MaxBulkBytesPerSec: normCfg.WANMaxBulkBytesPerSec,
 			})
 			if err != nil {
 				return nil, fmt.Errorf("node: start tcp raft transport: %w", err)
@@ -1163,6 +1166,24 @@ func (n *Node) RaftAddr() string {
 	return n.raftTransport.Addr()
 }
 
+// WANLanesEnabled reports whether dual-lane WAN priority Raft transport is
+// enabled on this node.
+func (n *Node) WANLanesEnabled() bool {
+	if n == nil {
+		return false
+	}
+	return n.cfg.WANLanes
+}
+
+// TransportStats returns a snapshot of the embedded Raft TCP transport
+// counters, or a zero value when no TCP Raft transport is active.
+func (n *Node) TransportStats() tcp.TCPTransportStats {
+	if n == nil || n.raftTransport == nil {
+		return tcp.TCPTransportStats{}
+	}
+	return n.raftTransport.Stats()
+}
+
 // P2PSnapshotURL returns the base URL of the local P2PSnapshotServer, or "".
 func (n *Node) P2PSnapshotURL() string {
 	if n.p2pSrv == nil {
@@ -1209,6 +1230,7 @@ func (n *Node) Status() (NodeStatus, error) {
 			MongoAddr:      n.MongoAddr(),
 			RaftAddr:       n.RaftAddr(),
 			P2PSnapshotURL: n.P2PSnapshotURL(),
+			WANLanes:       n.cfg.WANLanes,
 		}, nil
 	}
 	wm, err := n.host.Watermark()
@@ -1233,6 +1255,7 @@ func (n *Node) Status() (NodeStatus, error) {
 		MongoAddr:      n.MongoAddr(),
 		RaftAddr:       n.RaftAddr(),
 		P2PSnapshotURL: n.P2PSnapshotURL(),
+		WANLanes:       n.cfg.WANLanes,
 	}
 	if n.p2pRestoredWM != nil {
 		cp := *n.p2pRestoredWM
