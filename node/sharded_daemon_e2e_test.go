@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	treedb "treedb.dev"
 	"treedb.dev/protocol/mongo_gateway/wire"
 	"treedb.dev/replication"
 
@@ -2258,6 +2259,125 @@ func TestShardedDaemon_OfflineReplicaBeforeFirstSplitRecoversRightKeys(t *testin
 	t.Run("missing_local_meta_with_post_split_writes", func(t *testing.T) {
 		runCase(t, true, true)
 	})
+}
+
+func TestRangeManager_MountRangeInitialMetaBeforeOpenAndRollbackOnError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var (
+		mu              sync.Mutex
+		sawMetaInOpen   bool
+		seenMetaEpoch   uint64
+		seenMetaPartID  string
+		shouldCheckPart = rangedir.RangeID(1).PartitionID()
+	)
+	rm, err := NewRangeManager(ctx, RangeManagerConfig{
+		NodeID:        1,
+		OwnerID:       "n1",
+		DataDir:       t.TempDir(),
+		RaftAddr:      "127.0.0.1:0",
+		P2PStreamAddr: "127.0.0.1:0",
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		PollInterval:  15 * time.Millisecond,
+		ApplyFuncFactory: func(db *treedb.DB) replication.ApplyFunc {
+			// ApplyFuncFactory runs inside OpenReplicaHost/OpenPartitionHost
+			// BEFORE cold-mount replay and BEFORE background tailing starts!
+			if meta, found, rerr := virtuallog.ReadLocalRangeMeta(db, shouldCheckPart); rerr == nil && found {
+				mu.Lock()
+				sawMetaInOpen = true
+				seenMetaEpoch = meta.RangeEpoch
+				seenMetaPartID = meta.PartitionID
+				mu.Unlock()
+			}
+			return func(_ treedb.Batch, _ replication.CommandEnvelope) ([]byte, error) {
+				return nil, nil
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRangeManager: %v", err)
+	}
+	defer func() { _ = rm.Close() }()
+
+	// 1. Mount as RoleFollower with AutoStartTailing=true and verify LocalRangeMeta
+	// was ALREADY persisted before OpenReplicaHost invoked ApplyFuncFactory / tailing!
+	desc1 := rangedir.RangeDescriptor{
+		RangeID:           1,
+		StartKey:          nil,
+		EndKey:            []byte("kv/m"),
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1},
+		LeaseholderNodeID: 1,
+		Tier:              virtuallog.TierHotSafekeeper,
+	}
+	if _, err := rm.MountRange(ctx, MountRangeConfig{
+		Descriptor:       desc1,
+		Role:             virtuallog.RoleFollower,
+		AutoStartTailing: true,
+	}); err != nil {
+		t.Fatalf("MountRange(1): %v", err)
+	}
+	mu.Lock()
+	gotSaw := sawMetaInOpen
+	gotEpoch := seenMetaEpoch
+	gotPart := seenMetaPartID
+	mu.Unlock()
+	if !gotSaw || gotEpoch != 1 || gotPart != desc1.PartitionID() {
+		t.Fatalf("expected LocalRangeMeta persisted before OpenReplicaHost tailing: saw=%v epoch=%d part=%q", gotSaw, gotEpoch, gotPart)
+	}
+
+	// 2. Verify rollback when OpenReplicaHost fails (unreachable 2-voter quorum with
+	// short timeout causes cold replay WaitLeader to fail inside OpenReplicaHost):
+	// newly written initial LocalRangeMeta for range 2 MUST be cleaned up!
+	desc2 := rangedir.RangeDescriptor{
+		RangeID:           2,
+		StartKey:          []byte("kv/m"),
+		EndKey:            nil,
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1, 2, 3},
+		LeaseholderNodeID: 2,
+		Tier:              virtuallog.TierHotSafekeeper,
+	}
+	failCtx, failCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer failCancel()
+	if _, err := rm.MountRange(failCtx, MountRangeConfig{
+		Descriptor:       desc2,
+		Role:             virtuallog.RoleFollower,
+		AutoStartTailing: true,
+	}); err == nil {
+		t.Fatalf("expected MountRange(2) on unreachable 3-voter quorum to fail, got nil")
+	}
+	if _, found, err := virtuallog.ReadLocalRangeMeta(rm.DB(), desc2.PartitionID()); err != nil || found {
+		t.Fatalf("expected failed MountRange(2) to roll back initial LocalRangeMeta, got found=%v err=%v", found, err)
+	}
+
+	// 3. Verify pre-existing LocalRangeMeta is NOT deleted if a subsequent MountRange fails!
+	preMeta := virtuallog.LocalRangeMeta{
+		PartitionID: desc2.PartitionID(),
+		Bounds:      replication.RangeBounds{StartKey: []byte("kv/m"), EndKey: nil},
+		RangeEpoch:  2,
+	}
+	rawPre, _ := json.Marshal(preMeta)
+	if err := rm.DB().Set([]byte(replication.SystemRangePrefix+desc2.PartitionID()+"/\x00meta"), rawPre); err != nil {
+		t.Fatalf("seed pre-existing LocalRangeMeta: %v", err)
+	}
+	failCtx2, failCancel2 := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer failCancel2()
+	if _, err := rm.MountRange(failCtx2, MountRangeConfig{
+		Descriptor:       desc2,
+		Role:             virtuallog.RoleFollower,
+		AutoStartTailing: true,
+	}); err == nil {
+		t.Fatalf("expected second MountRange(2) to fail, got nil")
+	}
+	if gotMeta, found, err := virtuallog.ReadLocalRangeMeta(rm.DB(), desc2.PartitionID()); err != nil || !found || gotMeta.RangeEpoch != 2 {
+		t.Fatalf("expected pre-existing LocalRangeMeta preserved after failed MountRange(2), got found=%v epoch=%d err=%v", found, gotMeta.RangeEpoch, err)
+	}
 }
 
 // --- Minimal pgwire & mongo wire helpers for sharded daemon E2E tests ---

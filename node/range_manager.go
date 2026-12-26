@@ -775,6 +775,39 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 		World: rm.world,
 	}
 
+	// Persist initial LocalRangeMeta BEFORE opening PartitionHost / starting
+	// background tailing so an in-flight SplitBarrier/MergeBarrier replay can
+	// never race with and be overwritten by this initial write.
+	var (
+		wroteInitMeta bool
+		initMetaKey   []byte
+		initMetaRaw   []byte
+	)
+	if rm.db != nil {
+		if _, found, rerr := virtuallog.ReadLocalRangeMeta(rm.db, partID); rerr == nil && !found {
+			initMeta := virtuallog.LocalRangeMeta{
+				PartitionID: partID,
+				Bounds:      bounds.Clone(),
+				RangeEpoch:  desc.RangeEpoch,
+			}
+			if rawMeta, jerr := json.Marshal(initMeta); jerr == nil {
+				initMetaKey = []byte(replication.SystemRangePrefix + partID + "/\x00meta")
+				initMetaRaw = rawMeta
+				if serr := rm.db.Set(initMetaKey, initMetaRaw); serr == nil {
+					wroteInitMeta = true
+				}
+			}
+		}
+	}
+	rollbackInitMeta := func() {
+		if !wroteInitMeta || rm.db == nil {
+			return
+		}
+		if curRaw, gerr := rm.db.Get(initMetaKey); gerr == nil && bytes.Equal(curRaw, initMetaRaw) {
+			_ = rm.db.Delete(initMetaKey)
+		}
+	}
+
 	var host *virtuallog.PartitionHost
 	if role == virtuallog.RoleFollower {
 		host, err = virtuallog.OpenReplicaHost(ctx, hostCfg, virtuallog.ReplicaOptions{
@@ -787,33 +820,10 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 	}
 	if err != nil {
 		_ = skLoglet.Close()
+		rollbackInitMeta()
 		return nil, fmt.Errorf("range manager: open partition host %s: %w", partID, err)
 	}
 	hostPtr.Store(host)
-
-	// Persist initial LocalRangeMeta if none exists yet on SharedDB so that a
-	// replica shutting down before its first SplitBarrier/MergeBarrier still
-	// durably records its initial (Bounds, RangeEpoch) for restart recovery.
-	if rm.db != nil {
-		if _, found, rerr := virtuallog.ReadLocalRangeMeta(rm.db, partID); rerr == nil && !found {
-			curBounds, hasBounds := host.RangeBounds()
-			if !hasBounds {
-				curBounds = bounds.Clone()
-			}
-			curEpoch := host.RangeEpoch()
-			if curEpoch == 0 {
-				curEpoch = desc.RangeEpoch
-			}
-			initMeta := virtuallog.LocalRangeMeta{
-				PartitionID: partID,
-				Bounds:      curBounds.Clone(),
-				RangeEpoch:  curEpoch,
-			}
-			if rawMeta, jerr := json.Marshal(initMeta); jerr == nil {
-				_ = rm.db.Set([]byte(replication.SystemRangePrefix+partID+"/\x00meta"), rawMeta)
-			}
-		}
-	}
 
 	mr := &managedRange{
 		rangeID:      desc.RangeID,
@@ -830,6 +840,7 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 	if rm.closed {
 		rm.mu.Unlock()
 		_ = host.Close()
+		rollbackInitMeta()
 		return nil, virtuallog.ErrClosed
 	}
 	delete(rm.mountingSpans, desc.RangeID)
