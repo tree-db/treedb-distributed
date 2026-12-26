@@ -605,18 +605,22 @@ func (rr *RangeRouter) CatalogVersion(ctx context.Context) (uint64, error) {
 	return rr.base.CatalogVersion(ctx)
 }
 
-var sqlTableNameRe = regexp.MustCompile(`(?i)\b(?:into|from|update|table)\s+(?:if\s+not\s+exists\s+)?["` + "`" + `]?([a-zA-Z0-9_.-]+)["` + "`" + `]?`)
+var sqlCreateIndexRe = regexp.MustCompile(`(?i)^\s*create\s+(?:unique\s+)?index\s+(?:if\s+not\s+exists\s+)?(?:["` + "`" + `]?[a-zA-Z0-9_.-]+["` + "`" + `]?\s+)?on\s+["` + "`" + `]?([a-zA-Z0-9_.-]+)["` + "`" + `]?`)
+var sqlTableNameRe = regexp.MustCompile(`(?i)\b(?:into|from|update|table)\s+(?:if\s+(?:not\s+)?exists\s+)?["` + "`" + `]?([a-zA-Z0-9_.-]+)["` + "`" + `]?`)
 var sqlFirstLitRe = regexp.MustCompile(`'([^']{1,128})'`)
 
 func extractSQLRoutingKeyFromQuery(query string) ([]byte, bool) {
 	if tbl, _, ok := ExtractUniqueIndexFromCreateIndexSQL(query); ok && tbl != "" {
 		return []byte(canonicalPolicyTarget(tbl)), true
 	}
-	if m := sqlFirstLitRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
-		return []byte(m[1]), true
+	if m := sqlCreateIndexRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
+		return []byte(canonicalPolicyTarget(m[1])), true
 	}
 	if m := sqlTableNameRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
 		return []byte(canonicalPolicyTarget(m[1])), true
+	}
+	if m := sqlFirstLitRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
+		return []byte(m[1]), true
 	}
 	return nil, false
 }

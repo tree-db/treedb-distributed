@@ -1052,3 +1052,72 @@ func TestRangeRouter_ReadKey_RevalidatesOwnershipAfterBarrier(t *testing.T) {
 		t.Fatalf("callback invoked %d times, want 1 (stale pre-split callback must be skipped)", calls)
 	}
 }
+
+func TestExtractPayloadRoutingKey_SQLTableLevelOrdering(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	dir, err := rangedir.NewDirectory(controlplane.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	initDesc, _, err := dir.BootstrapInitialRange(ctx, rangedir.RangeDescriptor{
+		RangeID:           1,
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1},
+		LeaseholderNodeID: 1,
+		Tier:              virtuallog.TierHotSafekeeper,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+	// Split at "m": literal 'a' would land on range 1 while table "orders" lands on range 2.
+	if _, _, _, err := dir.CommitSplitDescriptors(ctx, initDesc.RangeID, initDesc.RangeEpoch, []byte("m"), 2); err != nil {
+		t.Fatalf("CommitSplitDescriptors: %v", err)
+	}
+	cache := rangedir.NewRangeCache(dir)
+	if err := cache.Refresh(ctx); err != nil {
+		t.Fatalf("cache.Refresh: %v", err)
+	}
+
+	queries := []string{
+		`CREATE TABLE orders (id TEXT PRIMARY KEY, v TEXT)`,
+		`CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, v TEXT)`,
+		`INSERT INTO orders (id, v) VALUES ('a', 'val')`,
+		`INSERT INTO orders (id, v) VALUES ('a', 'val') ON CONFLICT (id) DO UPDATE SET v = 'b'`,
+		`UPDATE orders SET v = 'b' WHERE id = 'a'`,
+		`DELETE FROM orders WHERE id = 'a'`,
+		`SELECT id, v FROM orders WHERE id = 'a'`,
+		`CREATE INDEX idx_orders_v ON orders(v)`,
+		`CREATE INDEX IF NOT EXISTS idx_orders_v ON orders (v)`,
+		`CREATE UNIQUE INDEX uq_orders_v ON orders (v)`,
+		`DROP TABLE IF EXISTS orders`,
+	}
+	for _, q := range queries {
+		body, err := json.Marshal(struct {
+			Query string `json:"query"`
+		}{Query: q})
+		if err != nil {
+			t.Fatalf("marshal %q: %v", q, err)
+		}
+		payload := append([]byte{'G', 2}, body...)
+		rk, ok := gateway.ExtractPayloadRoutingKey(payload)
+		if !ok || string(rk) != "orders" {
+			t.Fatalf("ExtractPayloadRoutingKey(%q) = (%q, %v), want (\"orders\", true)", q, string(rk), ok)
+		}
+		desc, err := cache.Resolve(ctx, rk)
+		if err != nil {
+			t.Fatalf("cache.Resolve(%q): %v", string(rk), err)
+		}
+		if desc.RangeID != 2 {
+			t.Fatalf("query %q resolved to range %d, want range 2 (common orders WAL)", q, desc.RangeID)
+		}
+	}
+
+	// Non-table statement still falls back to literal routing key.
+	litPayload := append([]byte{'G', 2}, []byte(`{"query":"SELECT 'a'"}`)...)
+	if rk, ok := gateway.ExtractPayloadRoutingKey(litPayload); !ok || string(rk) != "a" {
+		t.Fatalf("literal fallback = (%q, %v), want (\"a\", true)", string(rk), ok)
+	}
+}
