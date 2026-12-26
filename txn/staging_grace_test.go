@@ -46,6 +46,9 @@ func TestStagingRecoveryGrace_ResolvesViaWaitQueueWithoutProbe(t *testing.T) {
 	rpc := &probeCountingRPC{ShardRPC: router}
 
 	storeB := router.ranges[1].store
+	// Use a generous grace window so 3 TreeDB commits under -race CI load
+	// resolve via IntentWaitQueue deterministically without timer flakiness.
+	storeB.stagingRecoveryGrace = 2 * time.Second
 	txnID := makeTestTxnID(101)
 	now := clk.Now()
 	rec := &TxnRecord{

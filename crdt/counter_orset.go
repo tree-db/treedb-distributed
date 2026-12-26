@@ -202,16 +202,49 @@ func EncodePNCounter(c PNCounter) []byte {
 
 // DecodePNCounter decodes a PNCounter encoded by EncodePNCounter.
 func DecodePNCounter(raw []byte) (PNCounter, error) {
+	return decodePNCounter(nil, nil, raw)
+}
+
+// DecodePNCounter decodes a PNCounter reusing s's double-buffered decode
+// scratch bank and bounded string intern table for zero steady-state heap
+// allocations. Returned slices remain valid until the second subsequent
+// DecodePNCounter call on s.
+func (s *MergeScratch) DecodePNCounter(raw []byte) (PNCounter, error) {
+	if s == nil {
+		return decodePNCounter(nil, nil, raw)
+	}
+	idx := s.decodeSlotIdx & 1
+	c, err := decodePNCounter(s, &s.decodeSlotBank[idx], raw)
+	if err == nil {
+		s.decodeSlotIdx = idx ^ 1
+	}
+	return c, err
+}
+
+func decodePNCounter(s *MergeScratch, bank *[]PNCounterSlot, raw []byte) (PNCounter, error) {
 	r := newBinReader(raw, codecMagicPNCounter)
-	count := r.count()
-	slots := nilIfEmpty(make([]PNCounterSlot, count))
+	// Minimum encoded PNCounterSlot: 1B region len + 8B nodeID + 1B pos + 1B neg = 11B.
+	count := r.countMinBytes(11)
+	var slots []PNCounterSlot
+	if bank != nil {
+		slots = allocBuf(*bank, count)[:count]
+	} else {
+		slots = nilIfEmpty(make([]PNCounterSlot, count))
+	}
 	for i := 0; i < count && r.err == nil; i++ {
-		slots[i] = PNCounterSlot{RegionID: r.str(), NodeID: r.uint64(), Pos: r.uvarint(), Neg: r.uvarint()}
+		slots[i] = PNCounterSlot{RegionID: r.strWith(s), NodeID: r.uint64(), Pos: r.uvarint(), Neg: r.uvarint()}
 	}
 	if err := r.done(); err != nil {
+		if bank != nil {
+			clear(slots)
+		}
 		return PNCounter{}, err
 	}
-	return ensureCanonicalPNCounter(PNCounter{Slots: slots}), nil
+	if bank != nil && cap(slots) <= mergeScratchMaxRetainElems {
+		clear(slots[len(slots):cap(slots)])
+		*bank = slots
+	}
+	return ensureCanonicalPNCounter(PNCounter{Slots: nilIfEmpty(slots)}), nil
 }
 
 // ORSetTombstone pairs a removed add-tag with the HLC timestamp at which the
@@ -620,21 +653,128 @@ func EncodeORSet(s ORSet) []byte {
 
 // DecodeORSet decodes an ORSet encoded by EncodeORSet.
 func DecodeORSet(raw []byte) (ORSet, error) {
-	r := newBinReader(raw, codecMagicORSet)
-	rem := nilIfEmpty(make([]ORSetTombstone, r.count()))
-	for i := 0; i < len(rem) && r.err == nil; i++ {
-		rem[i] = ORSetTombstone{Tag: r.stamp(), RemovedAt: r.hlcTS()}
+	return decodeORSet(nil, nil, raw)
+}
+
+// DecodeORSet decodes an ORSet reusing s's double-buffered decode scratch bank
+// and bounded string intern table for zero steady-state heap allocations.
+// Returned slices remain valid until the second subsequent DecodeORSet call on s.
+func (s *MergeScratch) DecodeORSet(raw []byte) (ORSet, error) {
+	if s == nil {
+		return decodeORSet(nil, nil, raw)
 	}
-	entries := nilIfEmpty(make([]ORSetEntry, r.count()))
-	for i := 0; i < len(entries) && r.err == nil; i++ {
-		elem, tags := cloneBytes(r.bytesSlice()), nilIfEmpty(make([]OriginStamp, r.count()))
-		for j := 0; j < len(tags) && r.err == nil; j++ {
-			tags[j] = r.stamp()
+	idx := s.decodeORIdx & 1
+	set, err := decodeORSet(s, &s.decodeORBank[idx], raw)
+	if err == nil {
+		s.decodeORIdx = idx ^ 1
+	}
+	return set, err
+}
+
+func decodeORSet(s *MergeScratch, bank *orSetScratchBank, raw []byte) (ORSet, error) {
+	r := newBinReader(raw, codecMagicORSet)
+	// Minimum encoded ORSetTombstone: 21B OriginStamp + 12B HLC = 33B.
+	remCount := r.countMinBytes(33)
+	var rem []ORSetTombstone
+	if bank != nil {
+		rem = allocBuf(bank.removed, remCount)[:remCount]
+	} else {
+		rem = nilIfEmpty(make([]ORSetTombstone, remCount))
+	}
+	for i := 0; i < remCount && r.err == nil; i++ {
+		rem[i] = ORSetTombstone{Tag: r.stampWith(s), RemovedAt: r.hlcTS()}
+	}
+	// Minimum encoded ORSetEntry: 1B elem len + 1B tag count = 2B.
+	entCount := r.countMinBytes(2)
+	if bank == nil {
+		entries := nilIfEmpty(make([]ORSetEntry, entCount))
+		for i := 0; i < entCount && r.err == nil; i++ {
+			elem, tags := cloneBytes(r.bytesSlice()), nilIfEmpty(make([]OriginStamp, r.countMinBytes(21)))
+			for j := 0; j < len(tags) && r.err == nil; j++ {
+				tags[j] = r.stamp()
+			}
+			entries[i] = ORSetEntry{Element: elem, Tags: tags}
 		}
-		entries[i] = ORSetEntry{Element: elem, Tags: tags}
+		if err := r.done(); err != nil {
+			return ORSet{}, err
+		}
+		return ensureCanonicalORSet(ORSet{Entries: entries, Removed: rem}), nil
+	}
+	// Bank-backed decode packs all element bytes into bank.elemBuf and all
+	// entry tag slices into bank.tags (re-slicing after final append so growth
+	// never invalidates earlier entries).
+	entries := allocBuf(bank.entries, entCount)[:entCount]
+	elemBuf := bank.elemBuf[:0]
+	tagBuf := bank.tags[:0]
+	for i := 0; i < entCount && r.err == nil; i++ {
+		rawElem := r.bytesSlice()
+		elemStart := len(elemBuf)
+		if len(rawElem) > 0 {
+			elemBuf = append(elemBuf, rawElem...)
+		}
+		// Minimum encoded OriginStamp: 12B HLC + 1B region len + 8B nodeID = 21B.
+		tagCount := r.countMinBytes(21)
+		tagStart := len(tagBuf)
+		if cap(tagBuf)-tagStart < tagCount {
+			grown := make([]OriginStamp, tagStart, max(cap(tagBuf)*2, tagStart+tagCount))
+			copy(grown, tagBuf)
+			tagBuf = grown
+		}
+		tagBuf = tagBuf[:tagStart+tagCount]
+		for j := 0; j < tagCount && r.err == nil; j++ {
+			tagBuf[tagStart+j] = r.stampWith(s)
+		}
+		// Store offsets temporarily via slice headers; finalize after loop in
+		// case elemBuf or tagBuf reallocated on a later entry.
+		entries[i] = ORSetEntry{
+			Element: elemBuf[elemStart:len(elemBuf):len(elemBuf)],
+			Tags:    tagBuf[tagStart : tagStart+tagCount : tagStart+tagCount],
+		}
 	}
 	if err := r.done(); err != nil {
+		clear(rem)
+		clear(entries)
+		clear(tagBuf)
 		return ORSet{}, err
 	}
-	return ensureCanonicalORSet(ORSet{Entries: entries, Removed: rem}), nil
+	// Re-bind sub-slices to the final backing arrays when growth occurred.
+	if entCount > 0 {
+		eOff, tOff := 0, 0
+		for i := range entries {
+			if n := len(entries[i].Element); n > 0 {
+				entries[i].Element = elemBuf[eOff : eOff+n : eOff+n]
+				eOff += n
+			} else {
+				entries[i].Element = nil
+			}
+			if n := len(entries[i].Tags); n > 0 {
+				entries[i].Tags = tagBuf[tOff : tOff+n : tOff+n]
+				tOff += n
+			} else {
+				entries[i].Tags = nil
+			}
+		}
+	}
+	if cap(rem) <= mergeScratchMaxRetainElems {
+		clear(rem[len(rem):cap(rem)])
+		bank.removed = rem
+	}
+	elemOversized := cap(elemBuf) > mergeScratchMaxRetainBytes
+	tagOversized := cap(tagBuf) > mergeScratchMaxRetainElems
+	if !elemOversized {
+		bank.elemBuf = elemBuf
+	}
+	if !tagOversized {
+		clear(tagBuf[len(tagBuf):cap(tagBuf)])
+		bank.tags = tagBuf
+	}
+	if elemOversized || tagOversized {
+		// Detach bank.entries without mutating returned entries so bank
+		// does not pin an oversized elemBuf or tagBuf slab.
+		bank.entries = nil
+	} else if cap(entries) <= mergeScratchMaxRetainElems {
+		clear(entries[len(entries):cap(entries)])
+		bank.entries = entries
+	}
+	return ensureCanonicalORSet(ORSet{Entries: nilIfEmpty(entries), Removed: nilIfEmpty(rem)}), nil
 }

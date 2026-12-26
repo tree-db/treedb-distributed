@@ -422,11 +422,40 @@ func EncodeFieldLWW(env FieldLWWEnvelope) []byte {
 
 // DecodeFieldLWW decodes a FieldLWWEnvelope encoded by EncodeFieldLWW.
 func DecodeFieldLWW(raw []byte) (FieldLWWEnvelope, error) {
+	return decodeFieldLWW(nil, nil, raw)
+}
+
+// DecodeFieldLWW decodes a FieldLWWEnvelope reusing s's double-buffered decode
+// scratch bank and bounded string intern table for zero steady-state heap
+// allocations. Returned slices remain valid until the second subsequent
+// DecodeFieldLWW call on s.
+func (s *MergeScratch) DecodeFieldLWW(raw []byte) (FieldLWWEnvelope, error) {
+	if s == nil {
+		return decodeFieldLWW(nil, nil, raw)
+	}
+	idx := s.decodeFieldIdx & 1
+	env, err := decodeFieldLWW(s, &s.decodeFieldBank[idx], raw)
+	if err == nil {
+		s.decodeFieldIdx = idx ^ 1
+	}
+	return env, err
+}
+
+func decodeFieldLWW(s *MergeScratch, bank *fieldScratchBank, raw []byte) (FieldLWWEnvelope, error) {
 	r := newBinReader(raw, codecMagicFieldLWW)
-	rowAlive, rowDel, count := r.stamp(), r.stamp(), r.count()
-	fields, total := nilIfEmpty(make([]FieldEntry, count)), 0
+	// Minimum encoded FieldEntry: 1B name len + 21B OriginStamp (12B HLC + 1B region len + 8B nodeID) + 1B flag = 23B.
+	rowAlive, rowDel, count := r.stampWith(s), r.stampWith(s), r.countMinBytes(23)
+	var fields []FieldEntry
+	var valBase []byte
+	if bank != nil {
+		fields = allocBuf(bank.fields, count)[:count]
+		valBase = bank.valBuf
+	} else {
+		fields = nilIfEmpty(make([]FieldEntry, count))
+	}
+	total := 0
 	for i := 0; i < count && r.err == nil; i++ {
-		name, stamp, flag := r.str(), r.stamp(), r.byte()
+		name, stamp, flag := r.strWith(s), r.stampWith(s), r.byte()
 		if flag == 1 {
 			fields[i] = FieldEntry{Name: name, Stamp: stamp, Deleted: true}
 		} else if flag == 0 {
@@ -437,8 +466,24 @@ func DecodeFieldLWW(raw []byte) (FieldLWWEnvelope, error) {
 		}
 	}
 	if err := r.done(); err != nil {
+		if bank != nil {
+			clear(fields)
+		}
 		return FieldLWWEnvelope{}, err
 	}
-	copyFieldValuesInto(fields, total, nil)
-	return ensureCanonicalFieldLWW(FieldLWWEnvelope{RowAliveStamp: rowAlive, RowDeleteStamp: rowDel, Fields: fields}), nil
+	arena := copyFieldValuesInto(fields, total, valBase)
+	if bank != nil {
+		if cap(arena) > mergeScratchMaxRetainBytes {
+			// Detach bank.fields without mutating returned fields so bank
+			// does not pin the oversized arena via Value sub-slices.
+			bank.fields = nil
+		} else {
+			bank.valBuf = arena
+			if cap(fields) <= mergeScratchMaxRetainElems {
+				clear(fields[len(fields):cap(fields)])
+				bank.fields = fields
+			}
+		}
+	}
+	return ensureCanonicalFieldLWW(FieldLWWEnvelope{RowAliveStamp: rowAlive, RowDeleteStamp: rowDel, Fields: nilIfEmpty(fields)}), nil
 }
