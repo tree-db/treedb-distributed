@@ -2137,3 +2137,77 @@ func TestSafekeeper_ConfChange_RestartReappliesTombstoneAfterFailedUnscopedRemov
 		t.Fatalf("expected peerRouteRetryPending=false after immediate tombstone removal on restart")
 	}
 }
+
+type nonComparablePeerUpdater struct {
+	peers map[uint64]string
+	tags  []string // makes struct non-comparable
+}
+
+func (u nonComparablePeerUpdater) AddPeer(nodeID uint64, addr string) error {
+	u.peers[nodeID] = addr
+	return nil
+}
+
+func (u nonComparablePeerUpdater) RemovePeer(nodeID uint64) error {
+	delete(u.peers, nodeID)
+	return nil
+}
+
+type ifaceWrappingNonComparablePeerUpdater struct {
+	inner any // static type comparable, dynamic value non-comparable
+	peers map[uint64]string
+}
+
+func (u ifaceWrappingNonComparablePeerUpdater) AddPeer(nodeID uint64, addr string) error {
+	u.peers[nodeID] = addr
+	return nil
+}
+
+func (u ifaceWrappingNonComparablePeerUpdater) RemovePeer(nodeID uint64) error {
+	delete(u.peers, nodeID)
+	return nil
+}
+
+func TestSafekeeper_ConfChange_NonComparablePeerUpdaterDoesNotPanicOrLeakState(t *testing.T) {
+	l := &Loglet{
+		committedRoutes:     make(map[uint64]string),
+		committedRouteIndex: make(map[uint64]uint64),
+		appliedRoutesByNode: make(map[uint64]map[uint64]string),
+		cleanedRouteNodes:   make(map[uint64]struct{}),
+		provisionalRoutes:   make(map[uint64]provisionalPeerRoute),
+	}
+
+	puDirect := nonComparablePeerUpdater{peers: make(map[uint64]string), tags: []string{"a"}}
+	puIface := ifaceWrappingNonComparablePeerUpdater{inner: []int{1, 2}, peers: make(map[uint64]string)}
+
+	if _, ok := peerUpdaterIdentityKey(puDirect); ok {
+		t.Fatalf("expected nonComparablePeerUpdater to have no comparable identity key")
+	}
+	if _, ok := peerUpdaterIdentityKey(puIface); ok {
+		t.Fatalf("expected ifaceWrappingNonComparablePeerUpdater (holding slice) to have no comparable identity key")
+	}
+
+	// Must not panic and must not accumulate unbounded unscopedUpdaterState entries.
+	for idx := uint64(1); idx <= 10; idx++ {
+		l.commitPeerRouteAddAt(1, 4, fmt.Sprintf("127.0.0.1:%d", 68000+idx), idx, puDirect, false)
+		l.commitPeerRouteAddAt(2, 4, fmt.Sprintf("127.0.0.1:%d", 68000+idx), idx, puIface, false)
+	}
+	l.peerRouteMu.Lock()
+	stateLen := len(l.unscopedUpdaterState)
+	l.peerRouteMu.Unlock()
+	if stateLen != 0 {
+		t.Fatalf("expected 0 cached unscopedUpdaterState entries for non-comparable updaters, got %d", stateLen)
+	}
+	if got := puDirect.peers[4]; got != "127.0.0.1:68010" {
+		t.Fatalf("puDirect peer 4 = %q, want 127.0.0.1:68010", got)
+	}
+	if got := puIface.peers[4]; got != "127.0.0.1:68010" {
+		t.Fatalf("puIface peer 4 = %q, want 127.0.0.1:68010", got)
+	}
+
+	// Stale apply on non-comparable updater must still converge without panicking.
+	l.commitPeerRouteAddAt(2, 4, "127.0.0.1:68001", 1, puIface, false)
+	if got := puIface.peers[4]; got != "127.0.0.1:68010" {
+		t.Fatalf("stale apply on puIface clobbered authoritative addr: got %q", got)
+	}
+}

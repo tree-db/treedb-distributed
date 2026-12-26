@@ -639,11 +639,11 @@ func (l *Loglet) allNodePeerUpdaters() []nodePeerUpdaterBinding {
 			continue
 		}
 		if !isScoped {
-			if rt := reflect.TypeOf(pu); rt != nil && rt.Comparable() {
-				if _, dup := seen[pu]; dup {
+			if key, ok := peerUpdaterIdentityKey(pu); ok {
+				if _, dup := seen[key]; dup {
 					continue
 				}
-				seen[pu] = struct{}{}
+				seen[key] = struct{}{}
 			}
 		}
 		out = append(out, nodePeerUpdaterBinding{nodeID: n.id, updater: pu, isScoped: isScoped})
@@ -957,27 +957,28 @@ type unscopedUpdaterRoutes struct {
 	peers   map[uint64]unscopedRouteVersion
 }
 
+func peerUpdaterIdentityKey(pu PeerUpdater) (any, bool) {
+	var x any = pu
+	if va, ok := pu.(voidPeerUpdaterAdapter); ok {
+		x = va.u
+	}
+	if x == nil {
+		return nil, false
+	}
+	if !reflect.ValueOf(x).Comparable() {
+		return nil, false
+	}
+	return x, true
+}
+
 func samePeerUpdaterInstance(a, b PeerUpdater) bool {
-	var xa, xb any = a, b
-	if va, ok := a.(voidPeerUpdaterAdapter); ok {
-		vb, ok := b.(voidPeerUpdaterAdapter)
-		if !ok {
-			return false
-		}
-		xa, xb = va.u, vb.u
-	}
-	if xa == nil || xb == nil {
-		return false
-	}
-	ta, tb := reflect.TypeOf(xa), reflect.TypeOf(xb)
-	if ta != tb || !ta.Comparable() {
-		return false
-	}
-	return xa == xb
+	ka, oka := peerUpdaterIdentityKey(a)
+	kb, okb := peerUpdaterIdentityKey(b)
+	return oka && okb && reflect.TypeOf(ka) == reflect.TypeOf(kb) && ka == kb
 }
 
 func (l *Loglet) unscopedUpdaterConvergedAtLocked(pu PeerUpdater, nodeID, wantIndex uint64) bool {
-	if pu == nil {
+	if _, ok := peerUpdaterIdentityKey(pu); !ok {
 		return false
 	}
 	for i := range l.unscopedUpdaterState {
@@ -990,7 +991,10 @@ func (l *Loglet) unscopedUpdaterConvergedAtLocked(pu PeerUpdater, nodeID, wantIn
 }
 
 func (l *Loglet) recordUnscopedUpdaterRouteLocked(pu PeerUpdater, isScoped bool, nodeID, index uint64) {
-	if isScoped || pu == nil || nodeID == 0 {
+	if isScoped || nodeID == 0 {
+		return
+	}
+	if _, ok := peerUpdaterIdentityKey(pu); !ok {
 		return
 	}
 	for i := range l.unscopedUpdaterState {
