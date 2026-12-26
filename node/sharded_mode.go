@@ -93,6 +93,9 @@ type rangeAdminLeaderError struct {
 }
 
 func extractMultiRangeRoutingKey(payload []byte) ([]byte, bool) {
+	if txn.IsReplicatedTxnPayload(payload) {
+		return nil, false
+	}
 	if gateway.IsGatewayPayload(payload) {
 		return gateway.ExtractPayloadRoutingKey(payload)
 	}
