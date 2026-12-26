@@ -35,6 +35,7 @@ type sqlTableDef struct {
 	Name          string                 `json:"name"`
 	Columns       []string               `json:"columns"`
 	ColumnTypes   map[string]string      `json:"column_types,omitempty"`
+	NotNullCols   map[string]bool        `json:"not_null_cols,omitempty"`
 	PKCol         string                 `json:"pk_col"`
 	Constraints   TableSchemaConstraints `json:"constraints"`
 	UniqueIndexes []sqlUniqueIndexDef    `json:"unique_indexes,omitempty"`
@@ -51,10 +52,20 @@ func (d *sqlTableDef) clone() *sqlTableDef {
 			colTypes[k] = v
 		}
 	}
+	var notNullCols map[string]bool
+	if len(d.NotNullCols) > 0 {
+		notNullCols = make(map[string]bool, len(d.NotNullCols))
+		for k, v := range d.NotNullCols {
+			if v {
+				notNullCols[k] = true
+			}
+		}
+	}
 	cp := &sqlTableDef{
 		Name:        d.Name,
 		Columns:     append([]string(nil), d.Columns...),
 		ColumnTypes: colTypes,
+		NotNullCols: notNullCols,
 		PKCol:       d.PKCol,
 		Constraints: TableSchemaConstraints{
 			TableName:              d.Constraints.TableName,
@@ -964,6 +975,18 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 	if !ok || pkPtr == nil || *pkPtr == "" {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateNotNullViolation, Message: "missing primary key value"}
 	}
+	for _, col := range def.Columns {
+		colLower := strings.ToLower(col)
+		if !def.NotNullCols[colLower] {
+			continue
+		}
+		if ptr, present := row[colLower]; !present || ptr == nil {
+			return 0, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateNotNullViolation,
+				Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", colLower, def.Name),
+			}
+		}
+	}
 	pk := *pkPtr
 	key := sqlRowKey(def.Name, pk)
 	if _, exists, gerr := tx.Get(ctx, key); gerr != nil {
@@ -1057,6 +1080,18 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 			return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateNotNullViolation, Message: "primary key cannot be empty"}
 		}
 		newPK = pkSet.val
+	}
+	for _, col := range def.Columns {
+		colLower := strings.ToLower(col)
+		if !def.NotNullCols[colLower] {
+			continue
+		}
+		if ptr, present := newRow[colLower]; !present || ptr == nil {
+			return 0, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateNotNullViolation,
+				Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", colLower, def.Name),
+			}
+		}
 	}
 	if newPK != whereVal {
 		newKey := sqlRowKey(def.Name, newPK)
@@ -1656,6 +1691,7 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 	body := sanitized[openIdx+1 : closeIdx]
 	var cols []string
 	colTypes := make(map[string]string)
+	var notNullCols map[string]bool
 	var pk string
 	for _, part := range splitTopLevelCommas(body) {
 		clean := strings.TrimSpace(part)
@@ -1688,7 +1724,17 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 		}
 		cols = append(cols, colName)
 		colTypes[colName] = parseDeclaredColumnTypeFamily(rest)
-		if hasTokenSeq(sqlUpperWordTokens(clean), "PRIMARY", "KEY") {
+		restTokens := sqlUpperWordTokens(rest)
+		for i := 0; i+1 < len(restTokens); i++ {
+			if restTokens[i] == "NOT" && restTokens[i+1] == "NULL" && (i == 0 || restTokens[i-1] != "IS") {
+				if notNullCols == nil {
+					notNullCols = make(map[string]bool)
+				}
+				notNullCols[colName] = true
+				break
+			}
+		}
+		if hasTokenSeq(restTokens, "PRIMARY", "KEY") {
 			if pk != "" {
 				return nil, false, &tdbsql.SQLStateError{
 					Code:    pgwire.SQLStateFeatureNotSupported,
@@ -1704,7 +1750,7 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 	if pk == "" {
 		pk = cols[0]
 	}
-	return &sqlTableDef{Name: name, Columns: cols, ColumnTypes: colTypes, PKCol: pk}, ifNotExists, nil
+	return &sqlTableDef{Name: name, Columns: cols, ColumnTypes: colTypes, NotNullCols: notNullCols, PKCol: pk}, ifNotExists, nil
 }
 
 func leadingIdentWord(s string) string {

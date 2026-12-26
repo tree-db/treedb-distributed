@@ -1065,4 +1065,58 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 			t.Fatalf("expected exactly 1 row")
 		}
 	})
+
+	t.Run("NotNullConstraints_Enforced_23502", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, nil)
+		pgSrv, sqlDB, err := gateway.NewDistributedPGServer(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedPGServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() {
+			_ = pgSrv.Close()
+			_ = ln.Close()
+			_ = sqlDB.Close()
+		}()
+		go func() { _ = pgSrv.Serve(ln) }()
+
+		c := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c.Close() }()
+
+		if res := c.SimpleQuery(`CREATE TABLE nn_items (id TEXT PRIMARY KEY, val TEXT NOT NULL, note TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE nn_items: %v", res.err)
+		}
+		// INSERT with explicit NULL into NOT NULL column -> 23502.
+		if res := c.SimpleQuery(`INSERT INTO nn_items (id, val, note) VALUES ('a', NULL, 'ok')`); res.err == nil || !strings.Contains(res.err.Error(), "23502") {
+			t.Fatalf("expected 23502 for INSERT explicit NULL, got: %+v", res)
+		}
+		// INSERT omitting NOT NULL column -> 23502.
+		if res := c.SimpleQuery(`INSERT INTO nn_items (id, note) VALUES ('b', 'ok')`); res.err == nil || !strings.Contains(res.err.Error(), "23502") {
+			t.Fatalf("expected 23502 for INSERT omitted NOT NULL col, got: %+v", res)
+		}
+		// Valid non-null NOT NULL column with NULL nullable column succeeds.
+		if res := c.SimpleQuery(`INSERT INTO nn_items (id, val, note) VALUES ('c', 'hello', NULL)`); res.err != nil {
+			t.Fatalf("valid INSERT with nullable note=NULL failed: %v", res.err)
+		}
+		// Empty string is NOT NULL in SQL and must succeed.
+		if res := c.SimpleQuery(`INSERT INTO nn_items (id, val, note) VALUES ('d', '', NULL)`); res.err != nil {
+			t.Fatalf("valid INSERT with empty string val='' failed: %v", res.err)
+		}
+		// UPDATE setting NOT NULL column to NULL -> 23502.
+		if res := c.SimpleQuery(`UPDATE nn_items SET val = NULL WHERE id = 'c'`); res.err == nil || !strings.Contains(res.err.Error(), "23502") {
+			t.Fatalf("expected 23502 for UPDATE SET val=NULL, got: %+v", res)
+		}
+		// UPDATE setting nullable column to NULL and NOT NULL column to non-null succeeds.
+		if res := c.SimpleQuery(`UPDATE nn_items SET val = 'world', note = NULL WHERE id = 'c'`); res.err != nil {
+			t.Fatalf("valid UPDATE failed: %v", res.err)
+		}
+		// Confirm row c was preserved with val='world'.
+		sel := c.SimpleQuery(`SELECT id, val FROM nn_items WHERE id = 'c'`)
+		if sel.err != nil || len(sel.rows) != 1 || sel.rows[0][1] != "world" {
+			t.Fatalf("SELECT id='c' = %+v, want val='world'", sel)
+		}
+	})
 }
