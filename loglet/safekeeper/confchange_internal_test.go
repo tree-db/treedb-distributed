@@ -924,3 +924,190 @@ func TestSafekeeper_ConfChange_ProvisionalRollbackRestoresSeedPeerRoute(t *testi
 		t.Fatalf("expected rollback with seedPeerAddrs to call AddPeer (not RemovePeer), got remAttempts=%d", remAttempts)
 	}
 }
+
+func TestSafekeeper_ConfChange_OutOfOrderReplicaCommitIndexDoesNotClobberRoute(t *testing.T) {
+	t.Run("shared_unscoped_updater", func(t *testing.T) {
+		pu := newMockPeerUpdater()
+		l := &Loglet{
+			peerUpdater:         pu,
+			committedRoutes:     make(map[uint64]string),
+			appliedRoutesByNode: make(map[uint64]map[uint64]string),
+			provisionalRoutes:   make(map[uint64]provisionalPeerRoute),
+		}
+
+		const (
+			peerID = uint64(4)
+			addr11 = "127.0.0.1:60004"
+			addr14 = "127.0.0.1:60014"
+		)
+
+		// Node 1 applies Add@11, then Remove@12.
+		l.commitPeerRouteAddAt(1, peerID, addr11, 11, pu, false)
+		if got, ok := pu.get(peerID); !ok || got != addr11 {
+			t.Fatalf("after Add@11: pu.get(%d) = (%q, %v), want (%q, true)", peerID, got, ok, addr11)
+		}
+		l.commitPeerRouteRemoveAt(1, peerID, 12, pu, false)
+		if got, ok := pu.get(peerID); ok {
+			t.Fatalf("after Remove@12: pu.get(%d) = (%q, true), want absent", peerID, got)
+		}
+
+		pu.mu.Lock()
+		addsBeforeStale := pu.addAttempts
+		pu.mu.Unlock()
+
+		// Lagging Node 3 applies stale Add@11: must NOT resurrect committedRoutes[4]
+		// or invoke AddPeer on the shared unscoped updater.
+		l.commitPeerRouteAddAt(3, peerID, addr11, 11, pu, false)
+		if _, ok := l.committedRoutes[peerID]; ok {
+			t.Fatalf("stale Add@11 resurrected l.committedRoutes[%d]", peerID)
+		}
+		if gotIdx := l.committedRouteIndex[peerID]; gotIdx != 12 {
+			t.Fatalf("stale Add@11 regressed committedRouteIndex[%d] = %d, want 12", peerID, gotIdx)
+		}
+		if got, ok := pu.get(peerID); ok {
+			t.Fatalf("stale Add@11 resurrected peer %d on shared updater: %q", peerID, got)
+		}
+		pu.mu.Lock()
+		addsAfterStale := pu.addAttempts
+		pu.mu.Unlock()
+		if addsAfterStale != addsBeforeStale {
+			t.Fatalf("stale Add@11 invoked AddPeer on shared updater: before=%d after=%d", addsBeforeStale, addsAfterStale)
+		}
+
+		// Symmetric: Node 1 applies Add@14, then lagging Node 3 applies stale Remove@13.
+		l.commitPeerRouteAddAt(1, peerID, addr14, 14, pu, false)
+		if got, ok := pu.get(peerID); !ok || got != addr14 {
+			t.Fatalf("after Add@14: pu.get(%d) = (%q, %v), want (%q, true)", peerID, got, ok, addr14)
+		}
+		pu.mu.Lock()
+		remsBeforeStale := pu.remAttempts
+		pu.mu.Unlock()
+
+		l.commitPeerRouteRemoveAt(3, peerID, 13, pu, false)
+		if got, ok := l.committedRoutes[peerID]; !ok || got != addr14 {
+			t.Fatalf("stale Remove@13 clobbered l.committedRoutes[%d] = (%q, %v), want (%q, true)", peerID, got, ok, addr14)
+		}
+		if gotIdx := l.committedRouteIndex[peerID]; gotIdx != 14 {
+			t.Fatalf("stale Remove@13 regressed committedRouteIndex[%d] = %d, want 14", peerID, gotIdx)
+		}
+		if got, ok := pu.get(peerID); !ok || got != addr14 {
+			t.Fatalf("stale Remove@13 clobbered peer %d on shared updater: got (%q, %v), want (%q, true)", peerID, got, ok, addr14)
+		}
+		pu.mu.Lock()
+		remsAfterStale := pu.remAttempts
+		pu.mu.Unlock()
+		if remsAfterStale != remsBeforeStale {
+			t.Fatalf("stale Remove@13 invoked RemovePeer on shared updater: before=%d after=%d", remsBeforeStale, remsAfterStale)
+		}
+
+		// Empty-address update at non-stale index must not advance committedRouteIndex
+		// or overwrite committedRoutes.
+		l.commitPeerRouteAddAt(1, peerID, "", 15, pu, false)
+		if gotIdx := l.committedRouteIndex[peerID]; gotIdx != 14 {
+			t.Fatalf("empty addr Add@15 advanced committedRouteIndex[%d] = %d, want 14", peerID, gotIdx)
+		}
+		if got, ok := l.committedRoutes[peerID]; !ok || got != addr14 {
+			t.Fatalf("empty addr Add@15 overwrote committedRoutes[%d] = (%q, %v), want (%q, true)", peerID, got, ok, addr14)
+		}
+	})
+
+	t.Run("per_node_scoped_updaters_and_provisional_preservation", func(t *testing.T) {
+		u1 := newMockPeerUpdater()
+		u3 := newMockPeerUpdater()
+		l := &Loglet{
+			committedRoutes:      make(map[uint64]string),
+			appliedRoutesByNode:  map[uint64]map[uint64]string{1: {}, 3: {}},
+			scopedUpdaters:       make(map[uint64]PeerUpdater),
+			scopedInstalledPeers: make(map[uint64]map[uint64]struct{}),
+			cleanedRouteNodes:    make(map[uint64]struct{}),
+			provisionalRoutes:    make(map[uint64]provisionalPeerRoute),
+		}
+
+		const (
+			peerID   = uint64(4)
+			addr11   = "127.0.0.1:61004"
+			addr14   = "127.0.0.1:61014"
+			provAddr = "127.0.0.1:61099"
+		)
+
+		// Both nodes add peer 4 at index 11.
+		l.commitPeerRouteAddAt(1, peerID, addr11, 11, u1, true)
+		l.commitPeerRouteAddAt(3, peerID, addr11, 11, u3, true)
+
+		// Node 1 removes peer 4 at index 12; u3 still has peer 4.
+		l.commitPeerRouteRemoveAt(1, peerID, 12, u1, true)
+		if _, ok := u1.get(peerID); ok {
+			t.Fatalf("expected u1 to have removed peer %d at index 12", peerID)
+		}
+		if _, ok := u3.get(peerID); !ok {
+			t.Fatalf("expected u3 to still have peer %d before lagging apply", peerID)
+		}
+
+		// Lagging Node 3 applies stale Add@11: scoped updater u3 must converge
+		// directly to removed (the authoritative committed state at index 12).
+		l.commitPeerRouteAddAt(3, peerID, addr11, 11, u3, true)
+		if _, ok := l.committedRoutes[peerID]; ok {
+			t.Fatalf("stale scoped Add@11 resurrected l.committedRoutes[%d]", peerID)
+		}
+		if got, ok := u3.get(peerID); ok {
+			t.Fatalf("stale scoped Add@11 left peer %d on u3 (%q), want removed", peerID, got)
+		}
+		if _, installed := l.scopedInstalledPeers[3][peerID]; installed {
+			t.Fatalf("expected scopedInstalledPeers[3][%d] to be cleared after stale convergence", peerID)
+		}
+
+		// Symmetric: Node 1 applies Add@14, lagging Node 3 applies stale Remove@12 ->
+		// u3 converges directly to addr14.
+		l.commitPeerRouteAddAt(1, peerID, addr14, 14, u1, true)
+		l.commitPeerRouteRemoveAt(3, peerID, 12, u3, true)
+		if got, ok := u3.get(peerID); !ok || got != addr14 {
+			t.Fatalf("stale scoped Remove@12 failed to converge u3 to %q: got (%q, %v)", addr14, got, ok)
+		}
+		if _, installed := l.scopedInstalledPeers[3][peerID]; !installed {
+			t.Fatalf("expected scopedInstalledPeers[3][%d] to be recorded after stale add convergence", peerID)
+		}
+
+		// Provisional route preservation: Node 1 removes peer 4 at index 16, then a new
+		// in-flight provisional route is installed for peer 4 before lagging Node 3
+		// applies stale Add@15 (with non-empty and empty addr).
+		l.commitPeerRouteRemoveAt(1, peerID, 16, u1, true)
+		l.provisionalRoutes[peerID] = provisionalPeerRoute{opID: 77, addr: provAddr}
+		_ = u3.AddPeer(peerID, provAddr)
+
+		l.commitPeerRouteAddAt(3, peerID, addr14, 15, u3, true)
+		if prov, ok := l.provisionalRoutes[peerID]; !ok || prov.opID != 77 || prov.addr != provAddr {
+			t.Fatalf("stale scoped Add@15 clobbered provisionalRoutes[%d]: got (%+v, %v)", peerID, prov, ok)
+		}
+		if got, ok := u3.get(peerID); !ok || got != provAddr {
+			t.Fatalf("stale scoped Add@15 clobbered provisional route on u3: got (%q, %v), want (%q, true)", got, ok, provAddr)
+		}
+
+		l.commitPeerRouteAddAt(3, peerID, "", 15, u3, true)
+		if prov, ok := l.provisionalRoutes[peerID]; !ok || prov.opID != 77 || prov.addr != provAddr {
+			t.Fatalf("stale scoped empty-addr Add@15 clobbered provisionalRoutes[%d]: got (%+v, %v)", peerID, prov, ok)
+		}
+		if got, ok := u3.get(peerID); !ok || got != provAddr {
+			t.Fatalf("stale scoped empty-addr Add@15 clobbered u3: got (%q, %v), want (%q, true)", got, ok, provAddr)
+		}
+
+		// Cleaned local node must return cleanly without invoking u3 or recreating tracking.
+		delete(l.provisionalRoutes, peerID)
+		l.cleanupNodePeerRoutes(3)
+		u3.mu.Lock()
+		u3RemsBefore := u3.remAttempts
+		u3AddsBefore := u3.addAttempts
+		u3.mu.Unlock()
+		l.commitPeerRouteAddAt(3, peerID, addr14, 15, u3, true)
+		u3.mu.Lock()
+		u3RemsAfter := u3.remAttempts
+		u3AddsAfter := u3.addAttempts
+		u3.mu.Unlock()
+		if u3RemsAfter != u3RemsBefore || u3AddsAfter != u3AddsBefore {
+			t.Fatalf("stale apply on cleaned node 3 invoked u3: adds %d->%d rems %d->%d",
+				u3AddsBefore, u3AddsAfter, u3RemsBefore, u3RemsAfter)
+		}
+		if _, exists := l.appliedRoutesByNode[3]; exists {
+			t.Fatalf("stale apply on cleaned node 3 recreated appliedRoutesByNode[3]")
+		}
+	})
+}

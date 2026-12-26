@@ -227,6 +227,7 @@ type peerUpdate struct {
 	nodeID uint64
 	addr   string
 	remove bool
+	index  uint64
 }
 
 type membersReply struct {
@@ -838,15 +839,29 @@ func (l *Loglet) clearPendingSeedRouteLocked(localNodeID, remoteNodeID uint64) {
 }
 
 func (l *Loglet) commitPeerRouteAdd(localNodeID, nodeID uint64, addr string, pu PeerUpdater, isScoped bool) {
+	l.commitPeerRouteAddAt(localNodeID, nodeID, addr, 0, pu, isScoped)
+}
+
+func (l *Loglet) commitPeerRouteAddAt(localNodeID, nodeID uint64, addr string, commitIndex uint64, pu PeerUpdater, isScoped bool) {
 	l.peerRouteMu.Lock()
 	defer l.peerRouteMu.Unlock()
 	l.clearPendingSeedRouteLocked(localNodeID, nodeID)
+	if commitIndex > 0 && commitIndex < l.committedRouteIndex[nodeID] {
+		l.convergeStalePeerRouteLocked(localNodeID, nodeID, pu, isScoped)
+		return
+	}
 	if addr == "" {
 		delete(l.provisionalRoutes, nodeID)
 		if l.allUpdatersConvergedLocked() {
 			l.peerRouteRetryPending.Store(false)
 		}
 		return
+	}
+	if commitIndex > 0 {
+		if l.committedRouteIndex == nil {
+			l.committedRouteIndex = make(map[uint64]uint64)
+		}
+		l.committedRouteIndex[nodeID] = commitIndex
 	}
 	if l.committedRoutes == nil {
 		l.committedRoutes = make(map[uint64]string)
@@ -875,10 +890,24 @@ func (l *Loglet) commitPeerRouteAdd(localNodeID, nodeID uint64, addr string, pu 
 }
 
 func (l *Loglet) commitPeerRouteRemove(localNodeID, nodeID uint64, pu PeerUpdater, isScoped bool) {
+	l.commitPeerRouteRemoveAt(localNodeID, nodeID, 0, pu, isScoped)
+}
+
+func (l *Loglet) commitPeerRouteRemoveAt(localNodeID, nodeID, commitIndex uint64, pu PeerUpdater, isScoped bool) {
 	l.peerRouteMu.Lock()
 	defer l.peerRouteMu.Unlock()
-	delete(l.committedRoutes, nodeID)
 	l.clearPendingSeedRouteLocked(localNodeID, nodeID)
+	if commitIndex > 0 && commitIndex < l.committedRouteIndex[nodeID] {
+		l.convergeStalePeerRouteLocked(localNodeID, nodeID, pu, isScoped)
+		return
+	}
+	if commitIndex > 0 {
+		if l.committedRouteIndex == nil {
+			l.committedRouteIndex = make(map[uint64]uint64)
+		}
+		l.committedRouteIndex[nodeID] = commitIndex
+	}
+	delete(l.committedRoutes, nodeID)
 	if _, hasProv := l.provisionalRoutes[nodeID]; hasProv {
 		return
 	}
@@ -897,6 +926,59 @@ func (l *Loglet) commitPeerRouteRemove(localNodeID, nodeID uint64, pu PeerUpdate
 		if isScoped {
 			l.clearScopedPeerLocked(localNodeID, nodeID)
 		}
+		if l.allUpdatersConvergedLocked() {
+			l.peerRouteRetryPending.Store(false)
+		}
+	} else {
+		if _, ok := applied[nodeID]; !ok {
+			applied[nodeID] = ""
+		}
+		l.peerRouteRetryPending.Store(true)
+	}
+}
+
+// convergeStalePeerRouteLocked handles an out-of-order replica applying a
+// membership change at an older Raft commit index than the authoritative route
+// state already committed on l. Unscoped shared PeerUpdaters are left untouched
+// so a lagging replica never clobbers a newer route; per-node scoped
+// PeerUpdaters converge directly toward l.committedRoutes[nodeID] while
+// preserving any active in-flight provisional route.
+func (l *Loglet) convergeStalePeerRouteLocked(localNodeID, nodeID uint64, pu PeerUpdater, isScoped bool) {
+	if !isScoped || pu == nil {
+		if l.allUpdatersConvergedLocked() {
+			l.peerRouteRetryPending.Store(false)
+		}
+		return
+	}
+	if _, cleaned := l.cleanedRouteNodes[localNodeID]; cleaned {
+		if l.allUpdatersConvergedLocked() {
+			l.peerRouteRetryPending.Store(false)
+		}
+		return
+	}
+	if curAddr, ok := l.committedRoutes[nodeID]; ok && curAddr != "" {
+		applied := l.appliedRoutesForNodeLocked(localNodeID)
+		if err := pu.AddPeer(nodeID, curAddr); err == nil {
+			applied[nodeID] = curAddr
+			l.recordScopedPeerLocked(localNodeID, nodeID, pu, true)
+			if l.allUpdatersConvergedLocked() {
+				l.peerRouteRetryPending.Store(false)
+			}
+		} else {
+			if cur, ok := applied[nodeID]; ok && cur == curAddr {
+				delete(applied, nodeID)
+			}
+			l.peerRouteRetryPending.Store(true)
+		}
+		return
+	}
+	if _, hasProv := l.provisionalRoutes[nodeID]; hasProv {
+		return
+	}
+	applied := l.appliedRoutesForNodeLocked(localNodeID)
+	if err := pu.RemovePeer(nodeID); err == nil {
+		delete(applied, nodeID)
+		l.clearScopedPeerLocked(localNodeID, nodeID)
 		if l.allUpdatersConvergedLocked() {
 			l.peerRouteRetryPending.Store(false)
 		}
@@ -1949,6 +2031,7 @@ func (l *Loglet) applyConfChangeEntry(g *skGroup, idx uint64, cc *raftpb.ConfCha
 						nodeID: nid,
 						addr:   addr,
 						remove: false,
+						index:  idx,
 					})
 				}
 			}
@@ -2042,6 +2125,7 @@ func (l *Loglet) applyConfChangeEntry(g *skGroup, idx uint64, cc *raftpb.ConfCha
 						nodeID: nid,
 						addr:   effectiveAddr,
 						remove: false,
+						index:  idx,
 					})
 				}
 			}
@@ -2053,6 +2137,7 @@ func (l *Loglet) applyConfChangeEntry(g *skGroup, idx uint64, cc *raftpb.ConfCha
 				summary.peerUpdates = append(summary.peerUpdates, peerUpdate{
 					nodeID: nid,
 					remove: true,
+					index:  idx,
 				})
 			}
 		}

@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -353,64 +354,94 @@ func reserveTCPAddr(tb testing.TB) string {
 	return addr
 }
 
+func isAddrInUseErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, syscall.EADDRINUSE) ||
+		strings.Contains(strings.ToLower(err.Error()), "address already in use")
+}
+
 func startGateway3NodeCluster(tb testing.TB, partID string) *gatewayTestCluster {
 	tb.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	raftAddrs := map[uint64]string{
-		1: reserveTCPAddr(tb),
-		2: reserveTCPAddr(tb),
-		3: reserveTCPAddr(tb),
-	}
-
-	nodes := make([]*node.Node, 3)
-	errs := make([]error, 3)
-	var startWG sync.WaitGroup
-	for i := 0; i < 3; i++ {
-		i := i
-		nodeID := uint64(i + 1)
-		role := virtuallog.RoleFollower
-		if nodeID == 1 {
-			role = virtuallog.RolePrimary
+	const maxAttempts = 5
+	baseDir := tb.TempDir()
+	var nodes []*node.Node
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		raftAddrs := map[uint64]string{
+			1: reserveTCPAddr(tb),
+			2: reserveTCPAddr(tb),
+			3: reserveTCPAddr(tb),
 		}
-		dir := filepath.Join(tb.TempDir(), fmt.Sprintf("node-%d", nodeID))
-		startWG.Add(1)
-		go func() {
-			defer startWG.Done()
-			nodes[i], errs[i] = node.NewNode(ctx, node.NodeConfig{
-				Mode:               node.ModeSelfHosted,
-				NodeID:             nodeID,
-				OwnerID:            fmt.Sprintf("node-%d", nodeID),
-				PartitionID:        partID,
-				Epoch:              1,
-				Role:               role,
-				DataDir:            dir,
-				HTTPAddr:           "127.0.0.1:0",
-				RaftAddr:           raftAddrs[nodeID],
-				DisableP2PSnapshot: true,
-				Peers:              raftAddrs,
-				NativeAddr:         "127.0.0.1:0",
-				PGAddr:             "127.0.0.1:0",
-				MongoAddr:          "127.0.0.1:0",
-				PollInterval:       5 * time.Millisecond,
-				TickInterval:       10 * time.Millisecond,
-				ElectionTick:       10,
-				HeartbeatTick:      1,
-				DisableWALSync:     true,
-			})
-		}()
-	}
-	startWG.Wait()
-	for i, err := range errs {
-		if err != nil {
-			for _, nd := range nodes {
-				if nd != nil {
-					_ = nd.Close(context.Background())
+
+		attemptNodes := make([]*node.Node, 3)
+		errs := make([]error, 3)
+		attemptDir := filepath.Join(baseDir, fmt.Sprintf("attempt-%d", attempt))
+		var startWG sync.WaitGroup
+		for i := 0; i < 3; i++ {
+			i := i
+			nodeID := uint64(i + 1)
+			role := virtuallog.RoleFollower
+			if nodeID == 1 {
+				role = virtuallog.RolePrimary
+			}
+			dir := filepath.Join(attemptDir, fmt.Sprintf("node-%d", nodeID))
+			startWG.Add(1)
+			go func() {
+				defer startWG.Done()
+				attemptNodes[i], errs[i] = node.NewNode(ctx, node.NodeConfig{
+					Mode:               node.ModeSelfHosted,
+					NodeID:             nodeID,
+					OwnerID:            fmt.Sprintf("node-%d", nodeID),
+					PartitionID:        partID,
+					Epoch:              1,
+					Role:               role,
+					DataDir:            dir,
+					HTTPAddr:           "127.0.0.1:0",
+					RaftAddr:           raftAddrs[nodeID],
+					DisableP2PSnapshot: true,
+					Peers:              raftAddrs,
+					NativeAddr:         "127.0.0.1:0",
+					PGAddr:             "127.0.0.1:0",
+					MongoAddr:          "127.0.0.1:0",
+					PollInterval:       5 * time.Millisecond,
+					TickInterval:       10 * time.Millisecond,
+					ElectionTick:       10,
+					HeartbeatTick:      1,
+					DisableWALSync:     true,
+				})
+			}()
+		}
+		startWG.Wait()
+
+		firstErrIdx := -1
+		retryableAddrInUse := false
+		for i, err := range errs {
+			if err != nil {
+				if firstErrIdx < 0 {
+					firstErrIdx = i
+				}
+				if isAddrInUseErr(err) {
+					retryableAddrInUse = true
 				}
 			}
-			tb.Fatalf("NewNode(%d): %v", i+1, err)
 		}
+		if firstErrIdx < 0 {
+			nodes = attemptNodes
+			break
+		}
+		for _, nd := range attemptNodes {
+			if nd != nil {
+				_ = nd.Close(context.Background())
+			}
+		}
+		if retryableAddrInUse && ctx.Err() == nil && attempt+1 < maxAttempts {
+			continue
+		}
+		tb.Fatalf("NewNode(%d): %v", firstErrIdx+1, errs[firstErrIdx])
 	}
 
 	peerHTTP := map[uint64]string{

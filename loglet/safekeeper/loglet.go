@@ -832,6 +832,7 @@ type Loglet struct {
 
 	peerRouteMu           dst.Mutex
 	committedRoutes       map[uint64]string
+	committedRouteIndex   map[uint64]uint64
 	appliedRoutesByNode   map[uint64]map[uint64]string
 	pendingSeedRoutes     map[uint64]map[uint64]string
 	scopedUpdaters        map[uint64]PeerUpdater
@@ -1094,6 +1095,7 @@ func newClusterLoglet(ctx context.Context, cfg Config) (*Loglet, error) {
 		confChangeSem:            dst.MakeChan[struct{}](w, 1),
 		confWaiters:              make(map[uint64]*confWaiter),
 		committedRoutes:          make(map[uint64]string),
+		committedRouteIndex:      make(map[uint64]uint64),
 		appliedRoutesByNode:      make(map[uint64]map[uint64]string),
 		pendingSeedRoutes:        make(map[uint64]map[uint64]string),
 		scopedUpdaters:           make(map[uint64]PeerUpdater),
@@ -4975,6 +4977,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 						snapPeerUpdates = append(snapPeerUpdates, peerUpdate{
 							nodeID: depID,
 							remove: true,
+							index:  snapIdx,
 						})
 					}
 					if hasSnapMeta {
@@ -5000,6 +5003,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 									nodeID: id,
 									addr:   addr,
 									remove: false,
+									index:  snapIdx,
 								})
 							}
 						}
@@ -5132,16 +5136,16 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 				// rollbacks so a timed-out AddVoter never clobbers a committed route.
 				for _, pu := range snapPeerUpdates {
 					if pu.remove {
-						l.commitPeerRouteRemove(g.nodeID, pu.nodeID, g.peerUpdater, g.peerUpdaterScoped)
+						l.commitPeerRouteRemoveAt(g.nodeID, pu.nodeID, pu.index, g.peerUpdater, g.peerUpdaterScoped)
 					} else {
-						l.commitPeerRouteAdd(g.nodeID, pu.nodeID, pu.addr, g.peerUpdater, g.peerUpdaterScoped)
+						l.commitPeerRouteAddAt(g.nodeID, pu.nodeID, pu.addr, pu.index, g.peerUpdater, g.peerUpdaterScoped)
 					}
 				}
 				for _, pu := range summary.peerUpdates {
 					if pu.remove {
-						l.commitPeerRouteRemove(g.nodeID, pu.nodeID, g.peerUpdater, g.peerUpdaterScoped)
+						l.commitPeerRouteRemoveAt(g.nodeID, pu.nodeID, pu.index, g.peerUpdater, g.peerUpdaterScoped)
 					} else {
-						l.commitPeerRouteAdd(g.nodeID, pu.nodeID, pu.addr, g.peerUpdater, g.peerUpdaterScoped)
+						l.commitPeerRouteAddAt(g.nodeID, pu.nodeID, pu.addr, pu.index, g.peerUpdater, g.peerUpdaterScoped)
 					}
 				}
 
