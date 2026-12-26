@@ -31,11 +31,20 @@ type sqlUniqueIndexDef struct {
 	Columns []string `json:"columns"`
 }
 
+type sqlCheckConstraint struct {
+	Name   string `json:"name,omitempty"`
+	Column string `json:"column"`
+	Op     string `json:"op"`
+	Value  string `json:"value"`
+	IsNull bool   `json:"is_null,omitempty"`
+}
+
 type sqlTableDef struct {
 	Name          string                 `json:"name"`
 	Columns       []string               `json:"columns"`
 	ColumnTypes   map[string]string      `json:"column_types,omitempty"`
 	NotNullCols   map[string]bool        `json:"not_null_cols,omitempty"`
+	Checks        []sqlCheckConstraint   `json:"checks,omitempty"`
 	PKCol         string                 `json:"pk_col"`
 	Constraints   TableSchemaConstraints `json:"constraints"`
 	UniqueIndexes []sqlUniqueIndexDef    `json:"unique_indexes,omitempty"`
@@ -66,6 +75,7 @@ func (d *sqlTableDef) clone() *sqlTableDef {
 		Columns:     append([]string(nil), d.Columns...),
 		ColumnTypes: colTypes,
 		NotNullCols: notNullCols,
+		Checks:      append([]sqlCheckConstraint(nil), d.Checks...),
 		PKCol:       d.PKCol,
 		Constraints: TableSchemaConstraints{
 			TableName:              d.Constraints.TableName,
@@ -992,18 +1002,23 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 		}
 	}
 	pkLower := strings.ToLower(def.PKCol)
-	pk, nerr := normalizeTypedPKValue(def, *pkPtr)
+	pkRaw := strings.TrimSpace(*pkPtr)
+	pkKey, nerr := normalizeTypedPKValue(def, pkRaw)
 	if nerr != nil {
 		return 0, nerr
 	}
-	row[pkLower] = &pk
-	key := sqlRowKey(def.Name, pk)
+	pkStored := storedTypedPKValue(def, pkRaw, pkKey)
+	row[pkLower] = &pkStored
+	if err := enforceTableChecks(def, row); err != nil {
+		return 0, err
+	}
+	key := sqlRowKey(def.Name, pkKey)
 	if _, exists, gerr := tx.Get(ctx, key); gerr != nil {
 		return 0, gerr
 	} else if exists {
 		return 0, &tdbsql.SQLStateError{
 			Code:    pgwire.SQLStateUniqueViolation,
-			Message: fmt.Sprintf("duplicate key value violates unique constraint %q (%s=%s)", def.Name, def.PKCol, pk),
+			Message: fmt.Sprintf("duplicate key value violates unique constraint %q (%s=%s)", def.Name, def.PKCol, pkStored),
 		}
 	}
 	var uniqueKeys [][]byte
@@ -1033,7 +1048,7 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 		return 0, err
 	}
 	for _, uKey := range uniqueKeys {
-		if err := tx.Put(uKey, []byte(pk)); err != nil {
+		if err := tx.Put(uKey, []byte(pkKey)); err != nil {
 			return 0, err
 		}
 	}
@@ -1098,7 +1113,11 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 			return 0, nerr
 		}
 		newPK = normNewPK
-		newRow[pkLower] = &newPK
+		storedNewPK := storedTypedPKValue(def, strings.TrimSpace(pkSet.val), normNewPK)
+		newRow[pkLower] = &storedNewPK
+	}
+	if err := enforceTableChecks(def, newRow); err != nil {
+		return 0, err
 	}
 	for _, col := range def.Columns {
 		colLower := strings.ToLower(col)
@@ -1436,22 +1455,19 @@ func compareSQLOrderByValues(colType, a, b string) int {
 			}
 		}
 	case "numeric", "numeric_scaled":
-		ar, aok := new(big.Rat).SetString(strings.TrimSpace(a))
-		br, bok := new(big.Rat).SetString(strings.TrimSpace(b))
-		if aok && bok {
-			return ar.Cmp(br)
-		}
-		aNaN := strings.EqualFold(strings.TrimSpace(a), "nan")
-		bNaN := strings.EqualFold(strings.TrimSpace(b), "nan")
-		if aNaN || bNaN {
-			switch {
-			case aNaN && bNaN:
-				return 0
-			case aNaN:
+		ar, aRank := parseNumericRank(a)
+		br, bRank := parseNumericRank(b)
+		if aRank < 3 && bRank < 3 {
+			if aRank != bRank {
+				if aRank < bRank {
+					return -1
+				}
 				return 1
-			default:
-				return -1
 			}
+			if aRank == 0 {
+				return ar.Cmp(br)
+			}
+			return 0
 		}
 	case "bool":
 		ab, aok := parseSQLBool(a)
@@ -1555,6 +1571,32 @@ func canonicalizeUniqueIndexValue(colName, colType, raw string) (string, error) 
 			Message: fmt.Sprintf("unique index equality for column %q of type %q is not supported", colName, colType),
 		}
 	}
+}
+
+func parseNumericRank(raw string) (*big.Rat, int) {
+	s := strings.TrimSpace(raw)
+	switch strings.ToLower(s) {
+	case "-inf", "-infinity":
+		return nil, -1
+	case "inf", "+inf", "infinity", "+infinity":
+		return nil, 1
+	case "nan":
+		return nil, 2
+	}
+	if r, ok := new(big.Rat).SetString(s); ok {
+		return r, 0
+	}
+	return nil, 3
+}
+
+func storedTypedPKValue(def *sqlTableDef, raw, canonicalKey string) string {
+	if def != nil && def.ColumnTypes != nil {
+		colType := def.ColumnTypes[strings.ToLower(def.PKCol)]
+		if colType == "numeric" || colType == "numeric_scaled" {
+			return raw
+		}
+	}
+	return canonicalKey
 }
 
 func normalizeTypedPKValue(def *sqlTableDef, raw string) (string, error) {
@@ -1721,23 +1763,295 @@ func indexUnquotedByte(s string, target byte) int {
 	return -1
 }
 
+func stripSQLCommentsKeepLiterals(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		switch {
+		case s[i] == '-' && i+1 < len(s) && s[i+1] == '-':
+			b.WriteByte(' ')
+			i += 2
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+		case s[i] == '/' && i+1 < len(s) && s[i+1] == '*':
+			b.WriteByte(' ')
+			i += 2
+			depth := 1
+			for i < len(s) && depth > 0 {
+				if s[i] == '/' && i+1 < len(s) && s[i+1] == '*' {
+					depth++
+					i += 2
+				} else if s[i] == '*' && i+1 < len(s) && s[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+		case s[i] == '\'', s[i] == '"':
+			q := s[i]
+			b.WriteByte(q)
+			i++
+			for i < len(s) {
+				c := s[i]
+				b.WriteByte(c)
+				i++
+				if c == q {
+					if i < len(s) && s[i] == q {
+						b.WriteByte(q)
+						i++
+						continue
+					}
+					break
+				}
+			}
+		default:
+			b.WriteByte(s[i])
+			i++
+		}
+	}
+	return b.String()
+}
+
+func extractBalancedParens(s string, openPos int) (int, bool) {
+	depth := 0
+	var quote byte
+	for i := openPos; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c == '(' {
+			depth++
+		} else if c == ')' {
+			depth--
+			if depth == 0 {
+				return i, true
+			}
+		}
+	}
+	return -1, false
+}
+
+func parseSimpleCheckExpr(expr, name string) (sqlCheckConstraint, error) {
+	s := strings.TrimSpace(expr)
+	for strings.HasPrefix(s, "(") {
+		if closePos, ok := extractBalancedParens(s, 0); ok && closePos == len(s)-1 {
+			s = strings.TrimSpace(s[1:closePos])
+			continue
+		}
+		break
+	}
+	opIdx := -1
+	op := ""
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if i+1 < len(s) {
+			two := s[i : i+2]
+			if two == ">=" || two == "<=" || two == "!=" || two == "<>" {
+				opIdx, op = i, two
+				break
+			}
+		}
+		if c == '>' || c == '<' || c == '=' {
+			opIdx, op = i, s[i:i+1]
+			break
+		}
+	}
+	if opIdx < 0 {
+		return sqlCheckConstraint{}, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("unsupported CHECK constraint %q: only simple column <op> literal is supported", strings.TrimSpace(expr)),
+		}
+	}
+	lhs := strings.TrimSpace(s[:opIdx])
+	rhs := strings.TrimSpace(s[opIdx+len(op):])
+	if !isSimpleSQLColumnIdent(lhs) || !isSupportedSQLScalarLiteral(rhs) {
+		return sqlCheckConstraint{}, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("unsupported CHECK constraint %q: only simple column <op> literal is supported", strings.TrimSpace(expr)),
+		}
+	}
+	val, err := resolveSQLScalarExpr(rhs, nil)
+	if err != nil {
+		return sqlCheckConstraint{}, err
+	}
+	col := strings.ToLower(unquoteSQLIdentifier(lhs))
+	if name == "" {
+		name = fmt.Sprintf("check_%s", col)
+	}
+	return sqlCheckConstraint{
+		Name:   name,
+		Column: col,
+		Op:     op,
+		Value:  val.val,
+		IsNull: val.isNull,
+	}, nil
+}
+
+func extractCheckConstraintFromClause(rawClause string, fallbackCol string) (sqlCheckConstraint, bool, error) {
+	chkIdx := indexFoldASCII(rawClause, "CHECK")
+	if chkIdx < 0 {
+		return sqlCheckConstraint{}, false, nil
+	}
+	// Ensure CHECK is not inside a quoted string/identifier or part of another word.
+	if !hasUnquotedKeywordASCII(rawClause, "CHECK") {
+		return sqlCheckConstraint{}, false, nil
+	}
+	var cName string
+	if strings.EqualFold(leadingIdentWord(rawClause), "CONSTRAINT") {
+		rest := strings.TrimSpace(rawClause[len("CONSTRAINT"):])
+		cName, _ = extractLeadingColumnIdentAndRest(rest)
+	}
+	// Find unquoted CHECK keyword position.
+	var quote byte
+	pos := -1
+	for i := 0; i < len(rawClause); i++ {
+		c := rawClause[i]
+		if quote != 0 {
+			if c == quote {
+				if i+1 < len(rawClause) && rawClause[i+1] == quote {
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if hasPrefixFoldASCII(rawClause[i:], "CHECK") {
+			beforeOK := i == 0 || isSQLWordBoundary(rawClause[i-1])
+			afterIdx := i + len("CHECK")
+			afterOK := afterIdx == len(rawClause) || isSQLWordBoundary(rawClause[afterIdx])
+			if beforeOK && afterOK {
+				pos = i + len("CHECK")
+				break
+			}
+		}
+	}
+	if pos < 0 {
+		return sqlCheckConstraint{}, false, nil
+	}
+	after := strings.TrimSpace(rawClause[pos:])
+	if !strings.HasPrefix(after, "(") {
+		return sqlCheckConstraint{}, false, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateSyntaxError,
+			Message: "malformed CHECK constraint",
+		}
+	}
+	closePos, ok := extractBalancedParens(after, 0)
+	if !ok {
+		return sqlCheckConstraint{}, false, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateSyntaxError,
+			Message: "unclosed '(' in CHECK constraint",
+		}
+	}
+	chk, err := parseSimpleCheckExpr(after[1:closePos], cName)
+	if err != nil {
+		return sqlCheckConstraint{}, false, err
+	}
+	if fallbackCol != "" && chk.Name == "check_"+chk.Column {
+		chk.Name = fmt.Sprintf("check_%s", fallbackCol)
+	}
+	return chk, true, nil
+}
+
+func enforceTableChecks(def *sqlTableDef, row map[string]*string) error {
+	for _, chk := range def.Checks {
+		colLower := strings.ToLower(chk.Column)
+		ptr, present := row[colLower]
+		if !present || ptr == nil || chk.IsNull {
+			continue
+		}
+		colType := ""
+		if def.ColumnTypes != nil {
+			colType = def.ColumnTypes[colLower]
+		}
+		cmp := compareSQLOrderByValues(colType, *ptr, chk.Value)
+		ok := false
+		switch chk.Op {
+		case ">":
+			ok = cmp > 0
+		case ">=":
+			ok = cmp >= 0
+		case "<":
+			ok = cmp < 0
+		case "<=":
+			ok = cmp <= 0
+		case "=":
+			ok = cmp == 0
+		case "!=", "<>":
+			ok = cmp != 0
+		}
+		if !ok {
+			return &tdbsql.SQLStateError{
+				Code:    "23514",
+				Message: fmt.Sprintf("new row for relation %q violates check constraint %q", def.Name, chk.Name),
+			}
+		}
+	}
+	return nil
+}
+
 func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 	sanitized := stripSQLCommentsAndLiterals(q)
+	commentStripped := stripSQLCommentsKeepLiterals(q)
 	openIdx, closeIdx, name := findCreateTableBody(sanitized)
 	if openIdx < 0 || closeIdx <= openIdx || name == "" {
 		return nil, false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed CREATE TABLE"}
 	}
+	rawOpenIdx, rawCloseIdx, _ := findCreateTableBody(commentStripped)
 	ifNotExists := hasTokenSeq(sqlUpperWordTokens(sanitized[:openIdx]), "IF", "NOT", "EXISTS")
 	body := sanitized[openIdx+1 : closeIdx]
+	sanitizedParts := splitTopLevelCommas(body)
+	var rawParts []string
+	if rawOpenIdx >= 0 && rawCloseIdx > rawOpenIdx {
+		rawParts = splitTopLevelCommas(commentStripped[rawOpenIdx+1 : rawCloseIdx])
+	}
 	var cols []string
 	colTypes := make(map[string]string)
 	var notNullCols map[string]bool
 	var rawUniques []sqlUniqueIndexDef
+	var checks []sqlCheckConstraint
 	var pk string
-	for _, part := range splitTopLevelCommas(body) {
+	for partIdx, part := range sanitizedParts {
 		clean := strings.TrimSpace(part)
 		if clean == "" {
 			continue
+		}
+		rawClean := clean
+		if partIdx < len(rawParts) {
+			rawClean = strings.TrimSpace(rawParts[partIdx])
 		}
 		if clean[0] != '"' {
 			lead := strings.ToUpper(leadingIdentWord(clean))
@@ -1762,6 +2076,15 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 				}
 				if len(uCols) > 0 {
 					rawUniques = append(rawUniques, sqlUniqueIndexDef{Name: uName, Columns: uCols})
+				}
+				if hasTokenSeq(sqlUpperWordTokens(clean), "CHECK") {
+					chk, hasChk, cErr := extractCheckConstraintFromClause(rawClean, "")
+					if cErr != nil {
+						return nil, false, cErr
+					}
+					if hasChk {
+						checks = append(checks, chk)
+					}
 				}
 				continue
 			}
@@ -1794,12 +2117,30 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 		if hasTokenSeq(restTokens, "UNIQUE") {
 			rawUniques = append(rawUniques, sqlUniqueIndexDef{Columns: []string{colName}})
 		}
+		if hasTokenSeq(restTokens, "CHECK") {
+			_, rawRest := extractLeadingColumnIdentAndRest(rawClean)
+			chk, hasChk, cErr := extractCheckConstraintFromClause(rawRest, colName)
+			if cErr != nil {
+				return nil, false, cErr
+			}
+			if hasChk {
+				checks = append(checks, chk)
+			}
+		}
 	}
 	if len(cols) == 0 {
 		return nil, false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "CREATE TABLE requires >= 1 column"}
 	}
 	if pk == "" {
 		pk = cols[0]
+	}
+	for _, chk := range checks {
+		if !slices.Contains(cols, chk.Column) {
+			return nil, false, &tdbsql.SQLStateError{
+				Code:    "42703",
+				Message: fmt.Sprintf("column %q referenced in CHECK constraint does not exist", chk.Column),
+			}
+		}
 	}
 	var uniqueIndexes []sqlUniqueIndexDef
 	if len(rawUniques) > 0 {
@@ -1832,7 +2173,7 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 			})
 		}
 	}
-	return &sqlTableDef{Name: name, Columns: cols, ColumnTypes: colTypes, NotNullCols: notNullCols, PKCol: pk, UniqueIndexes: uniqueIndexes}, ifNotExists, nil
+	return &sqlTableDef{Name: name, Columns: cols, ColumnTypes: colTypes, NotNullCols: notNullCols, Checks: checks, PKCol: pk, UniqueIndexes: uniqueIndexes}, ifNotExists, nil
 }
 
 func leadingIdentWord(s string) string {
@@ -2516,6 +2857,82 @@ func isSimpleSQLColumnIdent(raw string) bool {
 	return true
 }
 
+func isSupportedSQLScalarLiteral(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == '\'' {
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				return i == len(s)-1
+			}
+		}
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "null", "true", "false":
+		return true
+	}
+	// Numeric literal: [+-]?(digits(\.digits?)?|\.digits)([eE][+-]?digits)?
+	i := 0
+	if s[i] == '+' || s[i] == '-' {
+		i++
+	}
+	hasDigits := false
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		hasDigits = true
+		i++
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			hasDigits = true
+			i++
+		}
+	}
+	if !hasDigits {
+		return false
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		hasExp := false
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			hasExp = true
+			i++
+		}
+		if !hasExp {
+			return false
+		}
+	}
+	return i == len(s)
+}
+
+func isSupportedSQLScalarLiteralOrParam(s string) bool {
+	if s == "?" {
+		return true
+	}
+	if len(s) >= 2 && s[0] == '$' {
+		allDigits := true
+		for i := 1; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return true
+		}
+	}
+	return isSupportedSQLScalarLiteral(s)
+}
+
 func parseSimpleEqScalar(expr string, args []driver.NamedValue) (string, sqlScalarValue, error) {
 	eq := indexUnquotedByte(expr, '=')
 	if eq < 0 {
@@ -2536,6 +2953,12 @@ func parseSimpleEqScalar(expr string, args []driver.NamedValue) (string, sqlScal
 		return "", sqlScalarValue{}, &tdbsql.SQLStateError{
 			Code:    pgwire.SQLStateFeatureNotSupported,
 			Message: fmt.Sprintf("unsupported compound predicate %q: only simple column = value is supported", strings.TrimSpace(expr)),
+		}
+	}
+	if !isSupportedSQLScalarLiteralOrParam(rhs) {
+		return "", sqlScalarValue{}, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("unsupported predicate value %q: only literals and parameters are supported", rhs),
 		}
 	}
 	val, err := resolveSQLScalarExpr(rhs, args)

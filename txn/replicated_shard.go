@@ -673,6 +673,17 @@ func (rs *ReplicatedTxnStore) Apply(_ treedb.Batch, env replication.CommandEnvel
 		return encodeReplicatedOutcome(ReplicatedTxnOutcome{Err: EncodeTxnError(err)})
 	}
 
+	// Check durable committed 1PC outcome BEFORE range-bounds and Raft-term
+	// checks so a lost-reply retry for an already-committed 1PC transaction
+	// still returns its exact CommitTS even after a split moved those keys.
+	if cmd.Op == ReplicatedOpCommitSingleRange && cmd.Txn != nil && !cmd.Txn.ID.IsZero() {
+		if prevTS, found, lerr := rs.lookupCommitted1PC(env.Watermark.PartitionID, cmd.Txn.ID); lerr != nil {
+			return nil, lerr
+		} else if found {
+			return encodeReplicatedOutcome(ReplicatedTxnOutcome{CommitTS: prevTS})
+		}
+	}
+
 	var (
 		bounds    replication.RangeBounds
 		hasBounds bool
@@ -690,13 +701,6 @@ func (rs *ReplicatedTxnStore) Apply(_ treedb.Batch, env replication.CommandEnvel
 	// reject deterministically without mutating KV state so the primary
 	// re-primes its ReadTSCache floor for the new term and retries.
 	if cmd.ExpectedTerm > 0 && env.Watermark.Term > 0 && env.Watermark.Term != cmd.ExpectedTerm {
-		if cmd.Op == ReplicatedOpCommitSingleRange && cmd.Txn != nil && !cmd.Txn.ID.IsZero() {
-			if prevTS, found, lerr := rs.lookupCommitted1PC(env.Watermark.PartitionID, cmd.Txn.ID); lerr != nil {
-				return nil, lerr
-			} else if found {
-				return encodeReplicatedOutcome(ReplicatedTxnOutcome{CommitTS: prevTS})
-			}
-		}
 		return encodeReplicatedOutcome(ReplicatedTxnOutcome{Err: EncodeTxnError(ErrLeaderTermChanged)})
 	}
 
@@ -2656,6 +2660,26 @@ func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
 		if err != nil {
 			return hlc.Timestamp{}, err
 		}
+		// Fast-path idempotency check BEFORE bounds validation so a lost-reply
+		// retry for an already-committed 1PC transaction still returns its exact
+		// durable CommitTS even after a split moved those keys off this range.
+		if partID != "" {
+			var (
+				prevTS    hlc.Timestamp
+				prevFound bool
+			)
+			rerr := host.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(_ *treedb.DB) error {
+				var lerr error
+				prevTS, prevFound, lerr = rs.lookupCommitted1PC(partID, txnRec.ID)
+				return lerr
+			})
+			if rerr != nil {
+				return hlc.Timestamp{}, rerr
+			}
+			if prevFound {
+				return prevTS, nil
+			}
+		}
 		if hasBounds {
 			for i := range norm {
 				if !bounds.ContainsKey(norm[i].Key) {
@@ -2692,6 +2716,26 @@ func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
 			guard.Release()
 			return hlc.Timestamp{}, err
 		}
+		// Re-check committed 1PC outcome under the latch BEFORE curHasBounds.
+		if partID != "" {
+			var (
+				prevTS    hlc.Timestamp
+				prevFound bool
+			)
+			rerr := host.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(_ *treedb.DB) error {
+				var lerr error
+				prevTS, prevFound, lerr = rs.lookupCommitted1PC(partID, txnRec.ID)
+				return lerr
+			})
+			if rerr != nil {
+				guard.Release()
+				return hlc.Timestamp{}, rerr
+			}
+			if prevFound {
+				guard.Release()
+				return prevTS, nil
+			}
+		}
 		if curHasBounds {
 			for i := range norm {
 				if !curBounds.ContainsKey(norm[i].Key) {
@@ -2710,29 +2754,6 @@ func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
 					guard.Release()
 					return hlc.Timestamp{}, ErrOutOfRangeBounds
 				}
-			}
-		}
-
-		// Fast-path idempotency check for lost-reply / post-failover retries:
-		// if this TxnID already committed on this partition, return its exact
-		// original CommitTS without re-proposing or hitting ReadTSCache bumps.
-		if partID != "" {
-			var (
-				prevTS    hlc.Timestamp
-				prevFound bool
-			)
-			rerr := host.Read(ctx, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, func(_ *treedb.DB) error {
-				var lerr error
-				prevTS, prevFound, lerr = rs.lookupCommitted1PC(partID, txnRec.ID)
-				return lerr
-			})
-			if rerr != nil {
-				guard.Release()
-				return hlc.Timestamp{}, rerr
-			}
-			if prevFound {
-				guard.Release()
-				return prevTS, nil
 			}
 		}
 

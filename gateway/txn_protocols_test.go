@@ -1199,4 +1199,125 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 			t.Fatalf("SELECT after DELETE WHERE id = 01 = %+v, want 0 rows", selDel)
 		}
 	})
+
+	t.Run("CheckConstraints_NumericPKPreserved_WhereRHS_NumericInfinities", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, nil)
+		pgSrv, sqlDB, err := gateway.NewDistributedPGServer(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedPGServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() {
+			_ = pgSrv.Close()
+			_ = ln.Close()
+			_ = sqlDB.Close()
+		}()
+		go func() { _ = pgSrv.Serve(ln) }()
+
+		c := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c.Close() }()
+
+		// 1. CHECK constraints: enforce simple comparisons (23514), allow NULL, reject complex (0A000).
+		if res := c.SimpleQuery(`CREATE TABLE chk_items (id TEXT PRIMARY KEY, qty INT CHECK (qty > 0))`); res.err != nil {
+			t.Fatalf("CREATE TABLE chk_items: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO chk_items (id, qty) VALUES ('a', -1)`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for qty=-1, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO chk_items (id, qty) VALUES ('a', 0)`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for qty=0, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO chk_items (id, qty) VALUES ('a', 5)`); res.err != nil {
+			t.Fatalf("INSERT qty=5: %v", res.err)
+		}
+		if res := c.SimpleQuery(`UPDATE chk_items SET qty = -2 WHERE id = 'a'`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for UPDATE qty=-2, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO chk_items (id, qty) VALUES ('b', NULL)`); res.err != nil {
+			t.Fatalf("INSERT qty=NULL (nullable CHECK passes): %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE chk_complex (id TEXT PRIMARY KEY CHECK (length(id) > 1))`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for complex CHECK(length(id) > 1), got: %+v", res)
+		}
+
+		// 2. NUMERIC PK preserves decimal text ("0.5", not "1/2") while keying canonically (0.5 == 0.50).
+		if res := c.SimpleQuery(`CREATE TABLE num_pk (id NUMERIC PRIMARY KEY, label TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE num_pk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO num_pk (id, label) VALUES (0.5, 'half')`); res.err != nil {
+			t.Fatalf("INSERT 0.5: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO num_pk (id, label) VALUES (0.50, 'dup-half')`); res.err == nil || !strings.Contains(res.err.Error(), "23505") {
+			t.Fatalf("expected 23505 for INSERT 0.50 after 0.5, got: %+v", res)
+		}
+		selNum := c.SimpleQuery(`SELECT id FROM num_pk WHERE id = 0.50`)
+		if selNum.err != nil || len(selNum.rows) != 1 || selNum.rows[0][0] != "0.5" {
+			t.Fatalf("SELECT id WHERE id = 0.50 = %+v, want [('0.5')]", selNum)
+		}
+
+		// 3. Unsupported WHERE RHS expressions fail closed with 0A000.
+		for _, badQ := range []string{
+			`SELECT id FROM chk_items WHERE id = lower('ABC')`,
+			`SELECT id FROM chk_items WHERE qty = 1 + 1`,
+			`SELECT id FROM chk_items WHERE id = other_col`,
+		} {
+			if res := c.SimpleQuery(badQ); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+				t.Fatalf("expected 0A000 for %q, got: %+v", badQ, res)
+			}
+		}
+		for _, okQ := range []string{
+			`SELECT id FROM chk_items WHERE id = 'a'`,
+			`SELECT id FROM chk_items WHERE qty = 5`,
+			`SELECT id FROM chk_items WHERE qty = -1.5`,
+			`SELECT id FROM chk_items WHERE id = NULL`,
+		} {
+			if res := c.SimpleQuery(okQ); res.err != nil {
+				t.Fatalf("expected literal WHERE query %q to succeed, got: %+v", okQ, res)
+			}
+		}
+		if res := c.SimpleQuery(`SELECT id FROM chk_items WHERE id = 'a'`); res.err != nil || len(res.rows) != 1 {
+			t.Fatalf("expected 1 row for id='a': %+v", res)
+		}
+		if _, err := sqlDB.QueryContext(ctx, `SELECT id FROM chk_items WHERE id = $1`, "a"); err != nil {
+			t.Fatalf("expected param $1 WHERE query to succeed, got: %v", err)
+		}
+
+		// 4. NUMERIC infinities sort: -Infinity < finite < +Infinity < NaN.
+		if res := c.SimpleQuery(`CREATE TABLE num_sort (id TEXT PRIMARY KEY, v NUMERIC)`); res.err != nil {
+			t.Fatalf("CREATE TABLE num_sort: %v", res.err)
+		}
+		for _, ins := range []string{
+			`INSERT INTO num_sort (id, v) VALUES ('nan', 'NaN')`,
+			`INSERT INTO num_sort (id, v) VALUES ('pinf', '+Infinity')`,
+			`INSERT INTO num_sort (id, v) VALUES ('fin', '1.5')`,
+			`INSERT INTO num_sort (id, v) VALUES ('ninf', '-Infinity')`,
+		} {
+			if res := c.SimpleQuery(ins); res.err != nil {
+				t.Fatalf("%s: %v", ins, res.err)
+			}
+		}
+		asc := c.SimpleQuery(`SELECT id FROM num_sort ORDER BY v ASC`)
+		wantAsc := []string{"ninf", "fin", "pinf", "nan"}
+		if asc.err != nil || len(asc.rows) != len(wantAsc) {
+			t.Fatalf("ORDER BY v ASC = %+v, want %v", asc, wantAsc)
+		}
+		for i, w := range wantAsc {
+			if asc.rows[i][0] != w {
+				t.Fatalf("ORDER BY v ASC row[%d] = %q, want %q (all=%+v)", i, asc.rows[i][0], w, asc.rows)
+			}
+		}
+		desc := c.SimpleQuery(`SELECT id FROM num_sort ORDER BY v DESC`)
+		wantDesc := []string{"nan", "pinf", "fin", "ninf"}
+		if desc.err != nil || len(desc.rows) != len(wantDesc) {
+			t.Fatalf("ORDER BY v DESC = %+v, want %v", desc, wantDesc)
+		}
+		for i, w := range wantDesc {
+			if desc.rows[i][0] != w {
+				t.Fatalf("ORDER BY v DESC row[%d] = %q, want %q (all=%+v)", i, desc.rows[i][0], w, desc.rows)
+			}
+		}
+	})
 }

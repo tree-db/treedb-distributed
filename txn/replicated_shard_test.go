@@ -1841,3 +1841,110 @@ func TestReplicatedTxnStore_Pending1PCMarkerDoesNotAckRetry(t *testing.T) {
 		t.Fatalf("post-commit term-mismatch Apply = (%+v, %v), want CommitTS=%s err=nil", out2, err, ts)
 	}
 }
+
+func TestReplicatedTxnStore_Committed1PCRetrySurvivesRangeSplitBounds(t *testing.T) {
+	ctx := context.Background()
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-1pc-split")))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const partID = "range-1"
+	var boundsMu sync.RWMutex
+	curBounds := replication.RangeBounds{}
+	rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB: db,
+		BoundsForPartition: func(pid string) (replication.RangeBounds, bool) {
+			boundsMu.RLock()
+			defer boundsMu.RUnlock()
+			return curBounds, pid == partID
+		},
+		IsLocalLeader: func(pid string) (bool, uint64) {
+			return pid == partID, 1
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore: %v", err)
+	}
+
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "node-1",
+		SharedDB:    db,
+		RangeBounds: &curBounds,
+		Loglet:      &memTestLoglet{partitionID: partID, epoch: 1},
+		ApplyFunc:   rs.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	// 1. Commit a 1PC txn at "z/key" while range-1 owns the full keyspace.
+	txnID := TxnID{0xFA, 0x01}
+	key := []byte("z/key")
+	ts := rs.Clock().Now()
+	rec := &TxnRecord{ID: txnID, AnchorKey: key, Isolation: IsolationSerializable, ReadTS: ts, CommitTS: ts}
+	writes := []WriteIntent{{TxnID: txnID, AnchorKey: key, Key: key, Value: []byte("committed-before-split"), Op: IntentPut}}
+	commitTS, err := rs.ExecuteCommitSingleRange(ctx, host, nil, rec, writes, nil, nil, false)
+	if err != nil {
+		t.Fatalf("initial ExecuteCommitSingleRange: %v", err)
+	}
+
+	// 2. Narrow range-1 bounds to ["", "m") simulating a split moving "z/key" to range-2.
+	narrowBounds := replication.RangeBounds{EndKey: []byte("m")}
+	boundsMu.Lock()
+	curBounds = narrowBounds
+	boundsMu.Unlock()
+	_ = host.Close()
+	host2, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "node-1",
+		SharedDB:    db,
+		RangeBounds: &narrowBounds,
+		Loglet:      &memTestLoglet{partitionID: partID, epoch: 2},
+		ApplyFunc:   rs.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost narrow: %v", err)
+	}
+	defer func() { _ = host2.Close() }()
+
+	// 3. Retry of the already-committed 1PC txn must STILL return its durable
+	//    CommitTS on both ExecuteCommitSingleRange and Apply!
+	retryTS, err := rs.ExecuteCommitSingleRange(ctx, host2, nil, rec, writes, nil, nil, false)
+	if err != nil || retryTS != commitTS {
+		t.Fatalf("post-split retry ExecuteCommitSingleRange = (%s, %v), want (%s, nil)", retryTS, err, commitTS)
+	}
+	dupPayload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
+		Op:      ReplicatedOpCommitSingleRange,
+		NowTS:   nextMVCCSafeTimestamp(commitTS),
+		Txn:     rec,
+		Intents: writes,
+	})
+	if err != nil {
+		t.Fatalf("encode dup cmd: %v", err)
+	}
+	rawResp, err := rs.Apply(nil, replication.CommandEnvelope{
+		Watermark: replication.Watermark{PartitionID: partID, Epoch: 2, Index: 10, Term: 1},
+		Payload:   dupPayload,
+	})
+	if err != nil {
+		t.Fatalf("post-split retry Apply error: %v", err)
+	}
+	out, err := decodeReplicatedOutcome(rawResp)
+	if err != nil || out.Err != nil || out.CommitTS != commitTS {
+		t.Fatalf("post-split retry Apply outcome = (%+v, %v), want CommitTS=%s err=nil", out, err, commitTS)
+	}
+
+	// 4. A brand-new uncommitted txn targeting "z/key" must still fail with ErrOutOfRangeBounds.
+	newID := TxnID{0xFA, 0x02}
+	_, err = rs.ExecuteCommitSingleRange(ctx, host2, nil,
+		&TxnRecord{ID: newID, AnchorKey: key, Isolation: IsolationSerializable, ReadTS: nextMVCCSafeTimestamp(commitTS), CommitTS: nextMVCCSafeTimestamp(commitTS)},
+		[]WriteIntent{{TxnID: newID, AnchorKey: key, Key: key, Value: []byte("new"), Op: IntentPut}},
+		nil, nil, false)
+	if !errors.Is(err, ErrOutOfRangeBounds) {
+		t.Fatalf("new uncommitted post-split txn err = %v, want ErrOutOfRangeBounds", err)
+	}
+}
