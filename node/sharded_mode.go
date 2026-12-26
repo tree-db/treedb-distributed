@@ -562,7 +562,7 @@ func (n *Node) reconcileRangesOnceInternal(ctx context.Context) ([]frozenMergePa
 				continue
 			}
 			curBounds, hasBounds = host.RangeBounds()
-			if boundsChanged && (!hasBounds ||
+			if (boundsChanged || epochBehind) && (!hasBounds ||
 				!bytes.Equal(curBounds.StartKey, desc.StartKey) ||
 				!bytes.Equal(curBounds.EndKey, desc.EndKey) ||
 				host.RangeEpoch() < desc.RangeEpoch) {
@@ -667,10 +667,13 @@ func (n *Node) reconcileRangesOnceInternal(ctx context.Context) ([]frozenMergePa
 			// Non-genesis range at RangeEpoch > 1 with no local metadata (this
 			// node never applied the creating SplitBarrier locally): hydrate
 			// [StartKey, EndKey) + watermark/LocalRangeMeta from a live peer cut.
-			if len(n.peerStreamAddrsForRange(desc)) > 0 {
-				_, recErr := n.recoverMergedRangeFromPeerSnapshot(ctx, desc, fmt.Errorf("missing local range meta for range %d at epoch %d", desc.RangeID, desc.RangeEpoch))
-				return recErr
+			// Never fall through to MountRange at the catalog epoch without
+			// inherited pre-split data.
+			if len(n.peerStreamAddrsForRange(desc)) == 0 {
+				return fmt.Errorf("node: deferring mount of split range %d at epoch %d without local metadata or peer snapshot source", desc.RangeID, desc.RangeEpoch)
 			}
+			_, recErr := n.recoverMergedRangeFromPeerSnapshot(ctx, desc, fmt.Errorf("missing local range meta for range %d at epoch %d", desc.RangeID, desc.RangeEpoch))
+			return recErr
 		}
 
 		role := n.rangeMountRole(desc)
@@ -1994,8 +1997,16 @@ func (n *Node) handleV1RangesExecMergeBarrier(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	rightSealedWM, err := rightHost.FreezeForMerge(r.Context(), leftID.PartitionID(), uint64(leftID))
+	expectedRightBounds := &replication.RangeBounds{
+		StartKey: append([]byte(nil), req.Right.StartKey...),
+		EndKey:   append([]byte(nil), req.Right.EndKey...),
+	}
+	rightSealedWM, err := rightHost.FreezeForMergeWithExpectation(r.Context(), leftID.PartitionID(), uint64(leftID), req.Right.RangeEpoch, expectedRightBounds)
 	if err != nil {
+		if errors.Is(err, virtuallog.ErrRangeEpochMismatch) {
+			writeAPIError(w, http.StatusConflict, errCodeRangeEpochMismatch, err.Error())
+			return
+		}
 		n.writeRangeAdminError(w, err)
 		return
 	}

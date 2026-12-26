@@ -868,6 +868,19 @@ func (h *PartitionHost) ProposeMergeBarrier(ctx context.Context, p MergeBarrierP
 //
 // FreezeForMerge is idempotent if re-invoked during crash recovery.
 func (h *PartitionHost) FreezeForMerge(ctx context.Context, leftPartitionID string, leftRangeID uint64) (replication.Watermark, error) {
+	return h.FreezeForMergeWithExpectation(ctx, leftPartitionID, leftRangeID, 0, nil)
+}
+
+// FreezeForMergeWithExpectation seals this right-hand range like FreezeForMerge,
+// validating expectedRightEpoch and expectedRightBounds atomically under the
+// freeze lock hierarchy before sealing the active Loglet.
+func (h *PartitionHost) FreezeForMergeWithExpectation(
+	ctx context.Context,
+	leftPartitionID string,
+	leftRangeID uint64,
+	expectedRightEpoch uint64,
+	expectedRightBounds *replication.RangeBounds,
+) (replication.Watermark, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -892,6 +905,21 @@ func (h *PartitionHost) FreezeForMerge(ctx context.Context, leftPartitionID stri
 	if h.closed {
 		h.opMu.Unlock()
 		return replication.Watermark{}, ErrClosed
+	}
+	if expectedRightEpoch > 0 || expectedRightBounds != nil {
+		st := h.loadRangeState()
+		if expectedRightEpoch > 0 && st.epoch != expectedRightEpoch {
+			h.opMu.Unlock()
+			return replication.Watermark{}, fmt.Errorf("%w: right range %q epoch %d != expected %d",
+				ErrRangeEpochMismatch, h.partitionID, st.epoch, expectedRightEpoch)
+		}
+		if expectedRightBounds != nil &&
+			(!bytes.Equal(st.bounds.StartKey, expectedRightBounds.StartKey) ||
+				!bytes.Equal(st.bounds.EndKey, expectedRightBounds.EndKey)) {
+			h.opMu.Unlock()
+			return replication.Watermark{}, fmt.Errorf("%w: right range %q bounds mismatch before freeze",
+				ErrRangeEpochMismatch, h.partitionID)
+		}
 	}
 	var activeLoglet Loglet
 	if h.vlog != nil {

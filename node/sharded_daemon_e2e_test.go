@@ -3361,6 +3361,176 @@ func TestShardedDaemon_GatewayPayloadFencedAfterSplit(t *testing.T) {
 	}
 }
 
+func TestShardedDaemon_HighDataIntegrityGuards(t *testing.T) {
+	t.Run("reconcile_verifies_applied_epoch_when_bounds_unchanged", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:           ModeSelfHosted,
+			NodeID:         1,
+			DataDir:        filepath.Join(t.TempDir(), "n1"),
+			MultiRange:     true,
+			HTTPAddr:       "127.0.0.1:0",
+			RaftAddr:       "127.0.0.1:0",
+			P2PStreamAddr:  "127.0.0.1:0",
+			TickInterval:   10 * time.Millisecond,
+			ElectionTick:   8,
+			HeartbeatTick:  1,
+			PollInterval:   15 * time.Millisecond,
+			DisableWALSync: true,
+		})
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		defer func() { _ = n.Close(context.Background()) }()
+
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if st, err := n.Status(); err == nil && st.RangeCount == 1 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		n.stopRangeReconciler()
+
+		// Simulate a missed split+merge in _meta: range 1 still has full bounds
+		// ["", "") (boundsChanged == false), but catalog epoch advanced 1 -> 3
+		// while the local host is still at epoch 1!
+		if _, _, _, err := n.rangeDir.CommitSplitDescriptors(ctx, 1, 1, []byte("kv/m"), 2); err != nil {
+			t.Fatalf("CommitSplitDescriptors: %v", err)
+		}
+		if _, _, err := n.rangeDir.CommitMergeDescriptors(ctx, 1, 2, 2, 2); err != nil {
+			t.Fatalf("CommitMergeDescriptors: %v", err)
+		}
+
+		recErr := n.reconcileRangesOnce(ctx)
+		if recErr == nil {
+			t.Fatalf("expected reconcileRangesOnce to refuse advancing epoch 1 -> 3 without replaying missed barriers")
+		}
+		if got := n.RangeManager().Host(1).RangeEpoch(); got != 1 {
+			t.Fatalf("host epoch advanced prematurely to %d, want 1", got)
+		}
+	})
+
+	t.Run("freeze_for_merge_with_expectation_rejects_stale_epoch_without_sealing", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:           ModeSelfHosted,
+			NodeID:         1,
+			DataDir:        filepath.Join(t.TempDir(), "n1"),
+			MultiRange:     true,
+			HTTPAddr:       "127.0.0.1:0",
+			RaftAddr:       "127.0.0.1:0",
+			P2PStreamAddr:  "127.0.0.1:0",
+			TickInterval:   10 * time.Millisecond,
+			ElectionTick:   8,
+			HeartbeatTick:  1,
+			PollInterval:   15 * time.Millisecond,
+			DisableWALSync: true,
+		})
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		defer func() { _ = n.Close(context.Background()) }()
+
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if st, err := n.Status(); err == nil && st.RangeCount == 1 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		httpClient := &http.Client{Timeout: 10 * time.Second}
+		splitResp, err := httpClient.Post(n.HTTPURL()+"/v1/ranges/split", "application/json", strings.NewReader(`{"range_id":1,"split_key":"kv/m"}`))
+		if err != nil {
+			t.Fatalf("split: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, splitResp.Body)
+		_ = splitResp.Body.Close()
+		if splitResp.StatusCode != http.StatusOK {
+			t.Fatalf("split status=%d, want 200", splitResp.StatusCode)
+		}
+
+		r2 := n.RangeManager().Host(2)
+		if r2 == nil {
+			t.Fatalf("missing range 2")
+		}
+		// Advance right host epoch as if a concurrent split won right before freeze lock.
+		r2.SetRangeEpoch(3)
+		wantBounds := replication.RangeBounds{StartKey: []byte("kv/m"), EndKey: nil}
+		if _, err := r2.FreezeForMergeWithExpectation(ctx, rangedir.RangeID(1).PartitionID(), 1, 2, &wantBounds); !errors.Is(err, virtuallog.ErrRangeEpochMismatch) {
+			t.Fatalf("FreezeForMergeWithExpectation err=%v, want ErrRangeEpochMismatch", err)
+		}
+		if r2.IsRetired() {
+			t.Fatalf("range 2 was retired/sealed despite stale expected epoch")
+		}
+		if _, err := r2.Propose(ctx, "post-reject-write", mustEncodeKVPut(t, "z-alive", "ok"), nil); err != nil {
+			t.Fatalf("expected range 2 to stay writable after rejected stale freeze, got %v", err)
+		}
+	})
+
+	t.Run("split_child_without_meta_or_peer_snapshot_stays_unmounted", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:           ModeSelfHosted,
+			NodeID:         1,
+			DataDir:        filepath.Join(t.TempDir(), "n1"),
+			MultiRange:     true,
+			HTTPAddr:       "127.0.0.1:0",
+			RaftAddr:       "127.0.0.1:0",
+			P2PStreamAddr:  "127.0.0.1:0",
+			TickInterval:   10 * time.Millisecond,
+			ElectionTick:   8,
+			HeartbeatTick:  1,
+			PollInterval:   15 * time.Millisecond,
+			DisableWALSync: true,
+		})
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		defer func() { _ = n.Close(context.Background()) }()
+
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if st, err := n.Status(); err == nil && st.RangeCount == 1 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		n.stopRangeReconciler()
+
+		// Publish a split child (range 2 at epoch 2) in _meta with no local metadata
+		// and no remote peer stream addresses available.
+		if _, _, _, err := n.rangeDir.CommitSplitDescriptors(ctx, 1, 1, []byte("kv/m"), 2); err != nil {
+			t.Fatalf("CommitSplitDescriptors: %v", err)
+		}
+		if err := n.RangeManager().UpdateRangeBounds(1, nil, []byte("kv/m"), 2); err != nil {
+			t.Fatalf("UpdateRangeBounds(1): %v", err)
+		}
+
+		if err := n.reconcileRangesOnce(ctx); err == nil {
+			t.Fatalf("expected reconcileRangesOnce to refuse mounting split child 2 without metadata or peer snapshot")
+		}
+		if n.RangeManager().Host(2) != nil {
+			t.Fatalf("split child 2 was mounted without local metadata or peer snapshot")
+		}
+	})
+}
+
+func mustEncodeKVPut(t *testing.T, key, val string) []byte {
+	t.Helper()
+	b, err := encodeKVCommand(kvOpPut, key, []byte(val))
+	if err != nil {
+		t.Fatalf("encodeKVCommand(%s): %v", key, err)
+	}
+	return b
+}
+
 // --- Minimal pgwire & mongo wire helpers for sharded daemon E2E tests ---
 
 type nodePGClient struct {
