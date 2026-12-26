@@ -954,5 +954,126 @@ func TestShardedTxn_InternalTxnEndpointMTLSAuth(t *testing.T) {
 	}
 }
 
+// TestShardedTxn_3NodeReelectionWithoutWritesBumpsReadTSCacheFloor verifies
+// that when leadership moves A -> B -> A while B serves linearizable reads
+// without committing any Raft commands (leaving Watermark().Term unchanged and
+// sending zero requests to A while follower), A detects the higher live Raft
+// consensus term on re-election and raises its ReadTSCache low-water floor
+// above B's read timestamp before serving writes.
+func TestShardedTxn_3NodeReelectionWithoutWritesBumpsReadTSCacheFloor(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	c := startShardedTxnCluster(t, ctx)
+	r1 := rangedir.RangeID(1)
+	const shardID = "range-1"
+	c.transferRangeLeader(r1, 1)
+
+	nodeA := c.nodes[0]
+	nodeB := c.nodes[1]
+	hostA := nodeA.RangeManager().Host(r1)
+	if hostA == nil {
+		t.Fatalf("nodeA missing range 1 host")
+	}
+
+	// 1. Commit an initial write on leader A so A's ReadTSCache is primed at term1.
+	key := []byte("ssi/reelect/key")
+	initTS := nodeA.TxnCoordinator().Clock().Now()
+	initRec := txn.TxnRecord{
+		ID:        txn.TxnID{0x11, 0x22, 0x33, 0x44},
+		AnchorKey: key,
+		Isolation: txn.IsolationSerializable,
+		ReadTS:    initTS,
+		CommitTS:  initTS,
+	}
+	for attempt := 0; attempt < 8; attempt++ {
+		recCopy := initRec
+		_, err := nodeA.TxnCoordinator().RPC().CommitSingleRange(ctx, shardID, &recCopy, []txn.WriteIntent{{
+			TxnID: initRec.ID, AnchorKey: key, Key: key, Value: []byte("v1"), Op: txn.IntentPut,
+		}}, nil, nil)
+		if err == nil {
+			break
+		}
+		var bumpErr *txn.CommitTSBumpedError
+		if errors.As(err, &bumpErr) {
+			initRec.CommitTS = bumpErr.MinCommitTS
+			continue
+		}
+		t.Fatalf("initial CommitSingleRange on A: %v", err)
+	}
+
+	wmBefore, err := hostA.Watermark()
+	if err != nil {
+		t.Fatalf("hostA.Watermark before failover: %v", err)
+	}
+	leadBefore, termBefore := nodeA.RangeManager().RangeLeaderAndTerm(r1)
+	if leadBefore != 1 || termBefore == 0 {
+		t.Fatalf("expected nodeA leader with non-zero term before failover, got lead=%d term=%d", leadBefore, termBefore)
+	}
+	lwBefore := nodeA.replicatedTxn.ReadTSCacheLowWater(shardID)
+	if lwBefore.IsZero() {
+		t.Fatalf("expected non-zero ReadTSCache low-water on A after initial write")
+	}
+
+	// 2. Move leadership A -> B. Serve a linearizable read on B with ZERO writes
+	//    committed while B leads, and send ZERO requests to A while follower.
+	c.transferRangeLeader(r1, 2)
+	readTSB := nodeB.TxnCoordinator().Clock().Now()
+	val, found, _, err := nodeB.TxnCoordinator().RPC().ReadKey(ctx, shardID, &txn.TxnRecord{
+		ID:        txn.TxnID{0x55, 0x66},
+		Isolation: txn.IsolationSerializable,
+		ReadTS:    readTSB,
+	}, key)
+	if err != nil || !found || string(val) != "v1" {
+		t.Fatalf("linearizable ReadKey on leader B = (%q, %v, %v), want (v1, true, nil)", val, found, err)
+	}
+
+	// 3. Move leadership B -> A with zero Raft commands committed in B's term.
+	c.transferRangeLeader(r1, 1)
+
+	wmAfter, err := hostA.Watermark()
+	if err != nil {
+		t.Fatalf("hostA.Watermark after re-election: %v", err)
+	}
+	if wmAfter.Term != wmBefore.Term {
+		t.Fatalf("expected Watermark().Term unchanged when B committed 0 writes: before=%d after=%d", wmBefore.Term, wmAfter.Term)
+	}
+	leadAfter, termAfter := nodeA.RangeManager().RangeLeaderAndTerm(r1)
+	if leadAfter != 1 || termAfter < termBefore+2 {
+		t.Fatalf("expected live Raft term on A to advance by >=2 across A->B->A: lead=%d before=%d after=%d", leadAfter, termBefore, termAfter)
+	}
+
+	// 4. Propose a write on re-elected leader A with CommitTS == readTSB (an
+	//    older txn attempting to write at/below B's acknowledged read). A MUST
+	//    detect the live term increase, bump ReadTSCache low-water above readTSB,
+	//    and reject/bump the stale CommitTS via CommitTSBumpedError.
+	staleID := txn.TxnID{0x77, 0x88}
+	staleRec := txn.TxnRecord{
+		ID:            staleID,
+		AnchorKey:     key,
+		State:         txn.TxnStaging,
+		Isolation:     txn.IsolationSerializable,
+		Epoch:         1,
+		ReadTS:        readTSB,
+		CommitTS:      readTSB,
+		LastHeartbeat: readTSB,
+		Participants:  [][]byte{key},
+	}
+	_, stageErr := nodeA.TxnCoordinator().RPC().StageIntentBatch(ctx, shardID, &staleRec, []txn.WriteIntent{{
+		TxnID: staleID, AnchorKey: key, Key: key, Value: []byte("stale-write"), Op: txn.IntentPut,
+	}}, true)
+	var bumpErr *txn.CommitTSBumpedError
+	if !errors.As(stageErr, &bumpErr) {
+		t.Fatalf("expected CommitTSBumpedError for write at B's readTS %s after A->B->A re-election, got %v", readTSB, stageErr)
+	}
+	if !readTSB.Less(bumpErr.MinCommitTS) {
+		t.Fatalf("expected MinCommitTS > B's readTS (%s), got %s", readTSB, bumpErr.MinCommitTS)
+	}
+	lwAfter := nodeA.replicatedTxn.ReadTSCacheLowWater(shardID)
+	if !readTSB.Less(lwAfter) || !lwBefore.Less(lwAfter) {
+		t.Fatalf("expected ReadTSCache low-water on A raised above B's readTS (%s) and prior floor (%s), got %s", readTSB, lwBefore, lwAfter)
+	}
+}
+
 // Keep errors import used if needed across build tags.
 var _ = errors.Is

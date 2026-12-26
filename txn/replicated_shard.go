@@ -649,11 +649,14 @@ func (rs *ReplicatedTxnStore) Apply(_ treedb.Batch, env replication.CommandEnvel
 		return encodeReplicatedOutcome(ReplicatedTxnOutcome{Err: EncodeTxnError(err)})
 	}
 
+	var (
+		bounds    replication.RangeBounds
+		hasBounds bool
+	)
 	if rs.boundsForPartition != nil && env.Watermark.PartitionID != "" {
-		if bounds, hasBounds := rs.boundsForPartition(env.Watermark.PartitionID); hasBounds {
-			if !checkCommandBounds(bounds, &cmd) {
-				return nil, ErrOutOfRangeBounds
-			}
+		bounds, hasBounds = rs.boundsForPartition(env.Watermark.PartitionID)
+		if hasBounds && !checkCommandBounds(bounds, &cmd) {
+			return nil, ErrOutOfRangeBounds
 		}
 	}
 
@@ -666,7 +669,7 @@ func (rs *ReplicatedTxnStore) Apply(_ treedb.Batch, env replication.CommandEnvel
 	case ReplicatedOpCommitSingleRange:
 		out, err = rs.applyCommitSingleRange(env.Watermark, &cmd)
 	case ReplicatedOpResolveIntentBatch:
-		out, err = rs.applyResolveIntentBatch(&cmd)
+		out, err = rs.applyResolveIntentBatch(bounds, hasBounds, &cmd)
 	case ReplicatedOpProbeOrPreventIntent:
 		out, err = rs.applyProbeOrPreventIntent(&cmd)
 	case ReplicatedOpFinalizeStagingRecord:
@@ -844,9 +847,6 @@ func (rs *ReplicatedTxnStore) applyStageIntentBatch(cmd *ReplicatedTxnCommand) (
 			return ReplicatedTxnOutcome{}, werr
 		}
 		return ReplicatedTxnOutcome{Err: EncodeTxnError(werr)}, nil
-	}
-	if cmd.StageAnchor {
-		s.rememberAnchor(txnRec.ID, txnRec.AnchorKey)
 	}
 	return ReplicatedTxnOutcome{CommitTS: commitTS}, nil
 }
@@ -1054,7 +1054,52 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 	return ReplicatedTxnOutcome{CommitTS: effCommitTS}, nil
 }
 
-func (rs *ReplicatedTxnStore) applyResolveIntentBatch(cmd *ReplicatedTxnCommand) (ReplicatedTxnOutcome, error) {
+// discoverPartitionAnchor discovers the transaction's anchor key strictly from
+// deterministic persisted state within the applying partition's [StartKey,
+// EndKey) bounds. It intentionally NEVER consults the node-wide volatile
+// localAnchors cache so co-located participant ranges on a SharedDB node cannot
+// observe or mutate another range's anchor record outside that anchor range's
+// Raft log.
+func (rs *ReplicatedTxnStore) discoverPartitionAnchor(bounds replication.RangeBounds, hasBounds bool, txnID TxnID, keys [][]byte) ([]byte, error) {
+	s := rs.store
+	inBounds := func(k []byte) bool {
+		return len(k) > 0 && (!hasBounds || bounds.ContainsKey(k))
+	}
+	for _, k := range keys {
+		if !inBounds(k) {
+			continue
+		}
+		_, found, err := s.getTxnRecordRaw(k, txnID)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			return k, nil
+		}
+	}
+	for _, k := range keys {
+		if !inBounds(k) {
+			continue
+		}
+		in, ok, err := s.getIntentRaw(k)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || in.TxnID != txnID || !inBounds(in.AnchorKey) {
+			continue
+		}
+		_, recFound, rerr := s.getTxnRecordRaw(in.AnchorKey, txnID)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if recFound {
+			return in.AnchorKey, nil
+		}
+	}
+	return nil, nil
+}
+
+func (rs *ReplicatedTxnStore) applyResolveIntentBatch(bounds replication.RangeBounds, hasBounds bool, cmd *ReplicatedTxnCommand) (ReplicatedTxnOutcome, error) {
 	s := rs.store
 	txnID := cmd.TxnID
 	state := cmd.State
@@ -1066,7 +1111,13 @@ func (rs *ReplicatedTxnStore) applyResolveIntentBatch(cmd *ReplicatedTxnCommand)
 		}, nil
 	}
 
-	anchorKey := s.discoverLocalAnchor(txnID, keys)
+	anchorKey, aerr := rs.discoverPartitionAnchor(bounds, hasBounds, txnID, keys)
+	if aerr != nil {
+		if isStorageFatalErr(aerr) {
+			return ReplicatedTxnOutcome{}, aerr
+		}
+		return ReplicatedTxnOutcome{Err: EncodeTxnError(aerr)}, nil
+	}
 	var rec *TxnRecord
 	alreadyCommitted := false
 	if len(anchorKey) > 0 {
@@ -1432,6 +1483,21 @@ func (rs *ReplicatedTxnStore) ensureLeaderReadyForWrite(ctx context.Context, hos
 
 	bounds, hasBounds := host.RangeBounds()
 	return entry.cache, bounds, hasBounds, host.RangeEpoch(), nil
+}
+
+// ReadTSCacheLowWater returns the current conservative ReadTSCache low-water
+// floor for partitionID, or the zero Timestamp if not initialized.
+func (rs *ReplicatedTxnStore) ReadTSCacheLowWater(partitionID string) hlc.Timestamp {
+	if rs == nil || partitionID == "" {
+		return hlc.Timestamp{}
+	}
+	rs.cacheMu.Lock()
+	entry := rs.rangeCaches[partitionID]
+	rs.cacheMu.Unlock()
+	if entry == nil || entry.cache == nil {
+		return hlc.Timestamp{}
+	}
+	return entry.cache.LowWater()
 }
 
 func (rs *ReplicatedTxnStore) primePrimaryCache(partID string, epoch, term uint64) *ReadTSCache {

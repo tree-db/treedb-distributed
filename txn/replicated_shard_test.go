@@ -324,3 +324,218 @@ func TestReplicatedTxnStore_ReadTSCachePromotionFloor(t *testing.T) {
 		t.Fatalf("SplitReadTSCache lost parent read timestamp: got %s want %s", got, t2)
 	}
 }
+
+// TestReplicatedTxnStore_CoLocatedParticipantResolveDoesNotMutateRemoteAnchor
+// verifies that when a single SharedDB node hosts BOTH the anchor range
+// ("range-1" [nil, "m")) and a participant range ("range-2" ["m", nil)),
+// applying ResolveIntentBatch inside the participant range's Raft Apply never
+// reads, depends on, or mutates the out-of-range anchor record (even if the
+// volatile node-wide localAnchors cache happens to contain it).
+func TestReplicatedTxnStore_CoLocatedParticipantResolveDoesNotMutateRemoteAnchor(t *testing.T) {
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "shared-db")))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	boundsByPart := map[string]replication.RangeBounds{
+		"range-1": {StartKey: nil, EndKey: []byte("m")},
+		"range-2": {StartKey: []byte("m"), EndKey: nil},
+	}
+	rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB: db,
+		BoundsForPartition: func(partID string) (replication.RangeBounds, bool) {
+			b, ok := boundsByPart[partID]
+			return b, ok
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore: %v", err)
+	}
+
+	applyOn := func(partID string, idx uint64, cmd ReplicatedTxnCommand) (ReplicatedTxnOutcome, error) {
+		payload, encErr := EncodeReplicatedTxnCommand(cmd)
+		if encErr != nil {
+			t.Fatalf("EncodeReplicatedTxnCommand: %v", encErr)
+		}
+		resp, appErr := rs.Apply(nil, replication.CommandEnvelope{
+			Watermark: replication.Watermark{PartitionID: partID, Epoch: 1, Index: idx},
+			Payload:   payload,
+		})
+		if appErr != nil {
+			return ReplicatedTxnOutcome{}, appErr
+		}
+		out, decErr := decodeReplicatedOutcome(resp)
+		if decErr != nil {
+			t.Fatalf("decodeReplicatedOutcome: %v", decErr)
+		}
+		return out, nil
+	}
+
+	ts1 := hlc.Timestamp{WallTime: time.Now().Add(50 * time.Millisecond).UnixNano(), Logical: 1}
+	txn1 := TxnID{0xA1}
+	anchor1 := []byte("a/anchor1")
+	part1 := []byte("z/part1")
+
+	// Stage anchor1 on range-1 and part1 on range-2.
+	if out, err := applyOn("range-1", 1, ReplicatedTxnCommand{
+		Op:          ReplicatedOpStageIntentBatch,
+		NowTS:       ts1,
+		StageAnchor: true,
+		Txn: &TxnRecord{
+			ID:           txn1,
+			AnchorKey:    anchor1,
+			State:        TxnStaging,
+			Isolation:    IsolationSerializable,
+			Epoch:        1,
+			ReadTS:       ts1,
+			CommitTS:     ts1,
+			Participants: [][]byte{anchor1, part1},
+		},
+		Intents: []WriteIntent{{TxnID: txn1, AnchorKey: anchor1, Key: anchor1, Value: []byte("va1"), Op: IntentPut}},
+	}); err != nil || out.Err != nil {
+		t.Fatalf("stage anchor1 on range-1: out=%+v err=%v", out, err)
+	}
+	// Poison the volatile node-wide localAnchors cache to verify Apply ignores it.
+	rs.IntentStore().rememberAnchor(txn1, anchor1)
+
+	if out, err := applyOn("range-2", 1, ReplicatedTxnCommand{
+		Op:          ReplicatedOpStageIntentBatch,
+		NowTS:       ts1,
+		StageAnchor: false,
+		Txn: &TxnRecord{
+			ID:        txn1,
+			AnchorKey: anchor1,
+			State:     TxnStaging,
+			Isolation: IsolationSerializable,
+			Epoch:     1,
+			ReadTS:    ts1,
+			CommitTS:  ts1,
+		},
+		Intents: []WriteIntent{{TxnID: txn1, AnchorKey: anchor1, Key: part1, Value: []byte("vz1"), Op: IntentPut}},
+	}); err != nil || out.Err != nil {
+		t.Fatalf("stage part1 on range-2: out=%+v err=%v", out, err)
+	}
+
+	// 1. ResolveIntentBatch(COMMITTED) on participant range-2 MUST commit part1
+	//    without mutating range-1's STAGING anchor1 record.
+	if out, err := applyOn("range-2", 2, ReplicatedTxnCommand{
+		Op:       ReplicatedOpResolveIntentBatch,
+		NowTS:    ts1,
+		TxnID:    txn1,
+		State:    TxnCommitted,
+		CommitTS: ts1,
+		Keys:     [][]byte{part1},
+	}); err != nil || out.Err != nil {
+		t.Fatalf("resolve part1 COMMITTED on range-2: out=%+v err=%v", out, err)
+	}
+	rec1, found, err := rs.IntentStore().getTxnRecordRaw(anchor1, txn1)
+	if err != nil || !found {
+		t.Fatalf("getTxnRecordRaw(anchor1): found=%v err=%v", found, err)
+	}
+	if rec1.State != TxnStaging {
+		t.Fatalf("participant range-2 mutated remote anchor1 state to %v, want TxnStaging", rec1.State)
+	}
+	valZ1, okZ1, err := rs.IntentStore().ReadKey(context.Background(), &TxnRecord{ReadTS: nextMVCCSafeTimestamp(ts1)}, part1)
+	if err != nil || !okZ1 || string(valZ1) != "vz1" {
+		t.Fatalf("part1 after participant resolve = (%q, %v, %v), want (vz1, true, nil)", valZ1, okZ1, err)
+	}
+
+	// 2. Finalize anchor1 to COMMITTED on its own range-1, then verify a
+	//    participant range-2 ResolveIntentBatch(ABORTED) for txn1 does NOT peek
+	//    at range-1's COMMITTED anchor1 or fail with "cannot abort committed txn".
+	if out, err := applyOn("range-1", 2, ReplicatedTxnCommand{
+		Op:            ReplicatedOpFinalizeStagingRecord,
+		NowTS:         ts1,
+		AnchorKey:     anchor1,
+		TxnID:         txn1,
+		State:         TxnCommitted,
+		CommitTS:      ts1,
+		ExpectedEpoch: 1,
+	}); err != nil || out.Err != nil || out.Record == nil || out.Record.State != TxnCommitted {
+		t.Fatalf("finalize anchor1 on range-1: out=%+v err=%v", out, err)
+	}
+	if out, err := applyOn("range-2", 3, ReplicatedTxnCommand{
+		Op:    ReplicatedOpResolveIntentBatch,
+		NowTS: ts1,
+		TxnID: txn1,
+		State: TxnAborted,
+		Keys:  [][]byte{[]byte("z/part1-extra")},
+	}); err != nil || out.Err != nil {
+		t.Fatalf("participant range-2 ABORT resolve unexpectedly depended on remote range-1 anchor: out=%+v err=%v", out, err)
+	}
+
+	// 3. Stage txn2 (anchor2 on range-1, part2 on range-2) and apply ABORTED on
+	//    participant range-2 -> anchor2 in range-1 must remain TxnStaging, and
+	//    subsequent ResolveIntentBatch on anchor's OWN range-1 transitions it!
+	ts2 := nextMVCCSafeTimestamp(ts1)
+	txn2 := TxnID{0xA2}
+	anchor2 := []byte("a/anchor2")
+	part2 := []byte("z/part2")
+	if out, err := applyOn("range-1", 3, ReplicatedTxnCommand{
+		Op:          ReplicatedOpStageIntentBatch,
+		NowTS:       ts2,
+		StageAnchor: true,
+		Txn: &TxnRecord{
+			ID:           txn2,
+			AnchorKey:    anchor2,
+			State:        TxnStaging,
+			Isolation:    IsolationSerializable,
+			Epoch:        1,
+			ReadTS:       ts2,
+			CommitTS:     ts2,
+			Participants: [][]byte{anchor2, part2},
+		},
+		Intents: []WriteIntent{{TxnID: txn2, AnchorKey: anchor2, Key: anchor2, Value: []byte("va2"), Op: IntentPut}},
+	}); err != nil || out.Err != nil {
+		t.Fatalf("stage anchor2 on range-1: out=%+v err=%v", out, err)
+	}
+	rs.IntentStore().rememberAnchor(txn2, anchor2)
+	if out, err := applyOn("range-2", 4, ReplicatedTxnCommand{
+		Op:          ReplicatedOpStageIntentBatch,
+		NowTS:       ts2,
+		StageAnchor: false,
+		Txn: &TxnRecord{
+			ID:        txn2,
+			AnchorKey: anchor2,
+			State:     TxnStaging,
+			Isolation: IsolationSerializable,
+			Epoch:     1,
+			ReadTS:    ts2,
+			CommitTS:  ts2,
+		},
+		Intents: []WriteIntent{{TxnID: txn2, AnchorKey: anchor2, Key: part2, Value: []byte("vz2"), Op: IntentPut}},
+	}); err != nil || out.Err != nil {
+		t.Fatalf("stage part2 on range-2: out=%+v err=%v", out, err)
+	}
+	if out, err := applyOn("range-2", 5, ReplicatedTxnCommand{
+		Op:    ReplicatedOpResolveIntentBatch,
+		NowTS: ts2,
+		TxnID: txn2,
+		State: TxnAborted,
+		Keys:  [][]byte{part2},
+	}); err != nil || out.Err != nil {
+		t.Fatalf("resolve part2 ABORTED on range-2: out=%+v err=%v", out, err)
+	}
+	rec2, found, err := rs.IntentStore().getTxnRecordRaw(anchor2, txn2)
+	if err != nil || !found || rec2.State != TxnStaging {
+		t.Fatalf("anchor2 after participant range-2 abort: found=%v state=%v err=%v, want TxnStaging", found, rec2.State, err)
+	}
+	if _, hasIntent, err := rs.IntentStore().getIntentRaw(part2); err != nil || hasIntent {
+		t.Fatalf("part2 intent should be deleted after abort: hasIntent=%v err=%v", hasIntent, err)
+	}
+	if out, err := applyOn("range-1", 4, ReplicatedTxnCommand{
+		Op:       ReplicatedOpResolveIntentBatch,
+		NowTS:    ts2,
+		TxnID:    txn2,
+		State:    TxnCommitted,
+		CommitTS: ts2,
+		Keys:     [][]byte{anchor2},
+	}); err != nil || out.Err != nil {
+		t.Fatalf("resolve anchor2 COMMITTED on owning range-1: out=%+v err=%v", out, err)
+	}
+	rec2After, found, err := rs.IntentStore().getTxnRecordRaw(anchor2, txn2)
+	if err != nil || !found || rec2After.State != TxnCommitted {
+		t.Fatalf("anchor2 after owning range-1 resolve: found=%v state=%v err=%v, want TxnCommitted", found, rec2After.State, err)
+	}
+}

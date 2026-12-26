@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/url"
 	"slices"
@@ -673,6 +674,10 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 
 	if sel.orderByCol != "" && len(matched) > 1 {
 		colKey := strings.ToLower(sel.orderByCol)
+		colType := ""
+		if def != nil && def.ColumnTypes != nil {
+			colType = def.ColumnTypes[colKey]
+		}
 		desc := sel.orderByDesc
 		slices.SortStableFunc(matched, func(a, b map[string]*string) int {
 			ap, aok := a[colKey]
@@ -694,7 +699,7 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 				}
 				return -1
 			}
-			cmp := strings.Compare(*ap, *bp)
+			cmp := compareSQLOrderByValues(colType, *ap, *bp)
 			if desc {
 				return -cmp
 			}
@@ -1296,6 +1301,103 @@ func parseCanonicalUUID(raw string) (string, bool) {
 	out[23] = '-'
 	copy(out[24:36], hexBuf[20:32])
 	return string(out[:]), true
+}
+
+func parseSQLBool(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "t", "1", "yes", "y", "on":
+		return true, true
+	case "false", "f", "0", "no", "n", "off":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func compareSQLOrderByValues(colType, a, b string) int {
+	switch colType {
+	case "int":
+		ai, aerr := strconv.ParseInt(strings.TrimSpace(a), 10, 64)
+		bi, berr := strconv.ParseInt(strings.TrimSpace(b), 10, 64)
+		if aerr == nil && berr == nil {
+			switch {
+			case ai < bi:
+				return -1
+			case ai > bi:
+				return 1
+			default:
+				return 0
+			}
+		}
+	case "real", "float":
+		bits := 64
+		if colType == "real" {
+			bits = 32
+		}
+		af, aerr := strconv.ParseFloat(strings.TrimSpace(a), bits)
+		bf, berr := strconv.ParseFloat(strings.TrimSpace(b), bits)
+		if aerr == nil && berr == nil {
+			aNaN, bNaN := math.IsNaN(af), math.IsNaN(bf)
+			if aNaN || bNaN {
+				switch {
+				case aNaN && bNaN:
+					return 0
+				case aNaN:
+					return 1
+				default:
+					return -1
+				}
+			}
+			switch {
+			case af < bf:
+				return -1
+			case af > bf:
+				return 1
+			default:
+				return 0
+			}
+		}
+	case "numeric", "numeric_scaled":
+		ar, aok := new(big.Rat).SetString(strings.TrimSpace(a))
+		br, bok := new(big.Rat).SetString(strings.TrimSpace(b))
+		if aok && bok {
+			return ar.Cmp(br)
+		}
+		aNaN := strings.EqualFold(strings.TrimSpace(a), "nan")
+		bNaN := strings.EqualFold(strings.TrimSpace(b), "nan")
+		if aNaN || bNaN {
+			switch {
+			case aNaN && bNaN:
+				return 0
+			case aNaN:
+				return 1
+			default:
+				return -1
+			}
+		}
+	case "bool":
+		ab, aok := parseSQLBool(a)
+		bb, bok := parseSQLBool(b)
+		if aok && bok {
+			switch {
+			case !ab && bb:
+				return -1
+			case ab && !bb:
+				return 1
+			default:
+				return 0
+			}
+		}
+	case "char":
+		return strings.Compare(strings.TrimRight(a, " "), strings.TrimRight(b, " "))
+	case "uuid":
+		au, aok := parseCanonicalUUID(a)
+		bu, bok := parseCanonicalUUID(b)
+		if aok && bok {
+			return strings.Compare(au, bu)
+		}
+	}
+	return strings.Compare(a, b)
 }
 
 func canonicalizeUniqueIndexValue(colName, colType, raw string) (string, error) {
@@ -1935,7 +2037,7 @@ func parseSelectQuery(q string, args []driver.NamedValue) (parsedSelect, error) 
 		orderExpr := strings.TrimSpace(work[idx+len(" ORDER BY "):])
 		fields := strings.Fields(orderExpr)
 		if len(fields) >= 1 {
-			out.orderByCol = strings.ToLower(unquoteSQLScalar(strings.TrimSuffix(fields[0], ",")))
+			out.orderByCol = strings.ToLower(unquoteSQLIdentifier(strings.TrimSuffix(fields[0], ",")))
 			if len(fields) >= 2 && strings.EqualFold(fields[1], "DESC") {
 				out.orderByDesc = true
 			}

@@ -538,31 +538,47 @@ func (rm *RangeManager) MountedDescriptors() []rangedir.RangeDescriptor {
 // RangeLeaderID returns the currently known Raft leader node ID for rangeID,
 // or 0 if not mounted or no leader is known.
 func (rm *RangeManager) RangeLeaderID(rangeID rangedir.RangeID) uint64 {
+	id, _ := rm.RangeLeaderAndTerm(rangeID)
+	return id
+}
+
+// RangeLeaderAndTerm returns the currently known Raft leader node ID and its
+// live consensus term for rangeID, or (0, 0) if not mounted or no leader is
+// known.
+func (rm *RangeManager) RangeLeaderAndTerm(rangeID rangedir.RangeID) (uint64, uint64) {
 	if rm == nil {
-		return 0
+		return 0, 0
 	}
 	rm.mu.RLock()
 	mr := rm.rangesByID[rangeID]
 	rm.mu.RUnlock()
 	if mr == nil || mr.skLoglet == nil {
-		return 0
+		return 0, 0
 	}
-	return mr.skLoglet.LeaderID()
+	return mr.skLoglet.LeaderAndTerm()
 }
 
 // RangeLeaderIDByPartitionID returns the currently known Raft leader node ID
 // for partitionID, or 0 if not mounted or no leader is known.
 func (rm *RangeManager) RangeLeaderIDByPartitionID(partitionID string) uint64 {
+	id, _ := rm.RangeLeaderAndTermByPartitionID(partitionID)
+	return id
+}
+
+// RangeLeaderAndTermByPartitionID returns the currently known Raft leader node
+// ID and its live consensus term for partitionID, or (0, 0) if not mounted or
+// no leader is known.
+func (rm *RangeManager) RangeLeaderAndTermByPartitionID(partitionID string) (uint64, uint64) {
 	if rm == nil || partitionID == "" {
-		return 0
+		return 0, 0
 	}
 	rm.mu.RLock()
 	mr := rm.rangesByPartID[partitionID]
 	rm.mu.RUnlock()
 	if mr == nil || mr.skLoglet == nil {
-		return 0
+		return 0, 0
 	}
-	return mr.skLoglet.LeaderID()
+	return mr.skLoglet.LeaderAndTerm()
 }
 
 // RangeCount returns the number of ranges currently mounted on this RangeManager.

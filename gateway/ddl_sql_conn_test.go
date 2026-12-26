@@ -2290,3 +2290,94 @@ func TestPGWire_DistributedSQLConnector_NullWhereCompositePKTypedUniqueAndSchema
 		t.Fatalf("DELETE esc_pk_t affected %d rows, want 1", n)
 	}
 }
+
+func TestPGWire_DistributedSQLConnector_OrderByTypedColumns(t *testing.T) {
+	ctx := t.Context()
+	coord, _ := buildGatewayMultiShardCoordinator(t, [][]byte{
+		[]byte("sql/"),
+		[]byte("sys/"),
+	})
+	conn, err := gateway.NewDistributedSQLConnector(coord)
+	if err != nil {
+		t.Fatalf("NewDistributedSQLConnector: %v", err)
+	}
+	db := stdsql.OpenDB(conn)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE sort_items (
+		id INT PRIMARY KEY,
+		score INT,
+		price NUMERIC(10, 2),
+		ratio DOUBLE PRECISION,
+		flag BOOLEAN,
+		code CHAR(4),
+		label TEXT
+	)`); err != nil {
+		t.Fatalf("CREATE TABLE sort_items: %v", err)
+	}
+
+	inserts := []string{
+		`INSERT INTO sort_items (id, score, price, ratio, flag, code, label) VALUES (10, -2, '10.25', 10.5, true, 'b   ', 'item10')`,
+		`INSERT INTO sort_items (id, score, price, ratio, flag, code, label) VALUES (2, 10, '2.05', -1.25, false, 'a ', 'item2')`,
+		`INSERT INTO sort_items (id, score, price, ratio, flag, code, label) VALUES (1, -10, '-10.50', 2.5, true, 'c', 'item1')`,
+		`INSERT INTO sort_items (id, score, price, ratio, flag, code, label) VALUES (-5, NULL, NULL, NULL, NULL, NULL, NULL)`,
+	}
+	for _, q := range inserts {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("seed %q: %v", q, err)
+		}
+	}
+
+	queryIDs := func(q string) []string {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("Query %q: %v", q, err)
+		}
+		defer func() { _ = rows.Close() }()
+		var got []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("Scan %q: %v", q, err)
+			}
+			got = append(got, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("Rows.Err %q: %v", q, err)
+		}
+		return got
+	}
+
+	assertSlice := func(label string, got, want []string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s: got %v, want %v", label, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s: got %v, want %v", label, got, want)
+			}
+		}
+	}
+
+	// INT primary key: numeric ordering (-5, 1, 2, 10), not lexicographic (-5, 1, 10, 2).
+	assertSlice("INT id ASC", queryIDs(`SELECT id FROM sort_items ORDER BY id ASC`), []string{"-5", "1", "2", "10"})
+	assertSlice("INT id DESC", queryIDs(`SELECT id FROM sort_items ORDER BY id DESC`), []string{"10", "2", "1", "-5"})
+
+	// Nullable INT with negatives: ASC NULLS LAST, DESC NULLS FIRST.
+	assertSlice("INT score ASC", queryIDs(`SELECT id FROM sort_items ORDER BY score ASC`), []string{"1", "10", "2", "-5"})
+	assertSlice("INT score DESC", queryIDs(`SELECT id FROM sort_items ORDER BY score DESC`), []string{"-5", "2", "10", "1"})
+
+	// Scaled NUMERIC(10, 2) with negatives & NULLs.
+	assertSlice("NUMERIC price ASC", queryIDs(`SELECT id FROM sort_items ORDER BY price ASC`), []string{"1", "2", "10", "-5"})
+	assertSlice("NUMERIC price DESC", queryIDs(`SELECT id FROM sort_items ORDER BY price DESC`), []string{"-5", "10", "2", "1"})
+
+	// DOUBLE PRECISION float with negatives & NULLs.
+	assertSlice("FLOAT ratio ASC", queryIDs(`SELECT id FROM sort_items ORDER BY ratio ASC`), []string{"2", "1", "10", "-5"})
+	assertSlice("FLOAT ratio DESC", queryIDs(`SELECT id FROM sort_items ORDER BY ratio DESC`), []string{"-5", "10", "1", "2"})
+
+	// CHAR(4) ignoring trailing spaces & NULLs.
+	assertSlice("CHAR code ASC", queryIDs(`SELECT id FROM sort_items ORDER BY code ASC`), []string{"2", "10", "1", "-5"})
+	assertSlice("CHAR code DESC", queryIDs(`SELECT id FROM sort_items ORDER BY code DESC`), []string{"-5", "1", "10", "2"})
+}

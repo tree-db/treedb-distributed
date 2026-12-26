@@ -177,11 +177,11 @@ func (n *Node) isLocalRangeLeaderByPartition(partID string) (bool, uint64) {
 	if h == nil || h.Role() != virtuallog.RolePrimary || h.IsRetired() {
 		return false, 0
 	}
-	if n.rangeMgr.RangeLeaderIDByPartitionID(partID) != n.cfg.NodeID {
+	leadID, term := n.rangeMgr.RangeLeaderAndTermByPartitionID(partID)
+	if leadID != n.cfg.NodeID {
 		return false, 0
 	}
-	var term uint64
-	if wm, err := h.Watermark(); err == nil {
+	if wm, err := h.Watermark(); err == nil && wm.Term > term {
 		term = wm.Term
 	}
 	return true, term
