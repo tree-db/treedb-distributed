@@ -1435,3 +1435,209 @@ func TestSafekeeper_ConfChange_LaggingRestartPreservesAuthoritativeRoutesAndTomb
 		}
 	})
 }
+
+// unscopedEngineTransport wraps a shared MemoryTransport while providing a
+// distinct per-node unscoped PeerUpdater (implementing neither
+// ScopedTransportProvider nor voidScopedPeerUpdater).
+type unscopedEngineTransport struct {
+	*MemoryTransport
+	*mockPeerUpdater
+}
+
+func TestSafekeeper_ConfChange_DistinctUnscopedEngineUpdatersConvergeOnStaleRestartAndApply(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	baseTr := NewMemoryTransport(905)
+	tr1 := &unscopedEngineTransport{MemoryTransport: baseTr, mockPeerUpdater: newMockPeerUpdater()}
+	tr2 := &unscopedEngineTransport{MemoryTransport: baseTr, mockPeerUpdater: newMockPeerUpdater()}
+	tr3 := &unscopedEngineTransport{MemoryTransport: baseTr, mockPeerUpdater: newMockPeerUpdater()}
+
+	eng1, err := NewEngine(EngineConfig{LocalNodeID: 1, Transport: tr1, TickInterval: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("NewEngine(1): %v", err)
+	}
+	defer func() { _ = eng1.Close() }()
+	eng2, err := NewEngine(EngineConfig{LocalNodeID: 2, Transport: tr2, TickInterval: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("NewEngine(2): %v", err)
+	}
+	defer func() { _ = eng2.Close() }()
+	eng3, err := NewEngine(EngineConfig{LocalNodeID: 3, Transport: tr3, TickInterval: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("NewEngine(3): %v", err)
+	}
+	defer func() { _ = eng3.Close() }()
+
+	const (
+		partID = "cc-distinct-unscoped-engines"
+		epoch  = uint64(1)
+		addrA  = "127.0.0.1:66104"
+		addrB  = "127.0.0.1:66204"
+		addr5  = "127.0.0.1:66105"
+		addr6  = "127.0.0.1:66106"
+	)
+
+	// Build WALs where replicas 1 & 3 are ahead (snapshot at index 20: peer 4 -> addrB,
+	// peer 5 removed, peer 6 added -> addr6) while lagging replica 2 is behind
+	// (snapshot at index 10: peer 4 -> stale addrA, peer 5 -> addr5, peer 6 absent).
+	makeSnapWAL := func(t *testing.T, dir string, snapIdx uint64, voters, learners []uint64, memberAddrs map[uint64]string) WALStore {
+		t.Helper()
+		meta := safekeeperSnapshotMeta{
+			Version:        safekeeperSnapshotMetaVersion,
+			PartitionID:    partID,
+			Epoch:          epoch,
+			CompactedIndex: snapIdx,
+			MemberAddrs:    memberAddrs,
+		}
+		raw, err := encodeSnapshotMeta(meta)
+		if err != nil {
+			t.Fatalf("encodeSnapshotMeta: %v", err)
+		}
+		w, err := OpenDiskWALStore(dir, DiskWALOptions{DisableSync: true})
+		if err != nil {
+			t.Fatalf("OpenDiskWALStore(%s): %v", dir, err)
+		}
+		snap := &raftpb.Snapshot{
+			Data: raw,
+			Metadata: &raftpb.SnapshotMetadata{
+				Index: proto.Uint64(snapIdx),
+				Term:  proto.Uint64(2),
+				ConfState: &raftpb.ConfState{
+					Voters:   voters,
+					Learners: learners,
+				},
+			},
+		}
+		hs := &raftpb.HardState{Term: proto.Uint64(2), Commit: proto.Uint64(snapIdx)}
+		if err := w.Save(hs, snap, nil); err != nil {
+			_ = w.Close()
+			t.Fatalf("wal.Save(%s): %v", dir, err)
+		}
+		return w
+	}
+
+	baseDir := t.TempDir()
+	newerAddrs := map[uint64]string{
+		1: "127.0.0.1:66001",
+		2: "127.0.0.1:66002",
+		3: "127.0.0.1:66003",
+		4: addrB,
+		6: addr6,
+	}
+	staleAddrs := map[uint64]string{
+		1: "127.0.0.1:66001",
+		2: "127.0.0.1:66002",
+		3: "127.0.0.1:66003",
+		4: addrA,
+		5: addr5,
+	}
+	wals := map[uint64]WALStore{
+		1: makeSnapWAL(t, filepath.Join(baseDir, "n1"), 20, []uint64{1, 2, 3}, []uint64{4, 6}, newerAddrs),
+		2: makeSnapWAL(t, filepath.Join(baseDir, "n2"), 10, []uint64{1, 2, 3}, []uint64{4, 5}, staleAddrs),
+		3: makeSnapWAL(t, filepath.Join(baseDir, "n3"), 20, []uint64{1, 2, 3}, []uint64{4, 6}, newerAddrs),
+	}
+
+	// Pre-populate stale peer 5 on tr2 to verify startup removes it once replica 1
+	// has established a removal tombstone (or once replica 2 converges).
+	_ = tr2.AddPeer(5, addr5)
+
+	// Start cluster: Node 1 starts first (index 20 -> committedRoutes[4]=addrB@20,
+	// committedRoutes[6]=addr6@20), then lagging Node 2 starts (index 10 ->
+	// stale addrA for peer 4, stale addr5 for peer 5, missing peer 6).
+	sk, err := NewClusterLoglet(Config{
+		PartitionID:   partID,
+		Epoch:         epoch,
+		NodeIDs:       []uint64{1, 2, 3},
+		Engines:       map[uint64]*Engine{1: eng1, 2: eng2, 3: eng3},
+		TickInterval:  10 * time.Millisecond,
+		ElectionTick:  8,
+		HeartbeatTick: 1,
+		WALFactory:    func(id uint64) WALStore { return wals[id] },
+	})
+	if err != nil {
+		t.Fatalf("NewClusterLoglet: %v", err)
+	}
+	defer func() { _ = sk.Close() }()
+
+	// Confirm peerUpdaterForNode classifies tr2 as distinct unscoped (isScoped=false, isShared=false).
+	pu2, isScoped2 := sk.peerUpdaterForNode(2, tr2)
+	if pu2 != tr2 || isScoped2 {
+		t.Fatalf("peerUpdaterForNode(2) = (%T, scoped=%v), want (*unscopedEngineTransport, false)", pu2, isScoped2)
+	}
+	if sk.peerUpdaterIsShared(2, pu2, isScoped2) {
+		t.Fatalf("expected distinct per-engine unscoped updater tr2 to report peerUpdaterIsShared=false")
+	}
+
+	// Lagging Node 2's distinct unscoped updater tr2 MUST have converged to
+	// authoritative addrB for peer 4 and installed peer 6 (never left empty or addrA!).
+	if got, ok := tr2.get(4); !ok || got != addrB {
+		t.Fatalf("tr2 peer 4 after lagging startup = (%q, %v), want (%q, true)", got, ok, addrB)
+	}
+	if got, ok := tr2.get(6); !ok || got != addr6 {
+		t.Fatalf("tr2 peer 6 after lagging startup = (%q, %v), want (%q, true)", got, ok, addr6)
+	}
+	// Verify unscoped tr2 was NOT registered in scopedInstalledPeers.
+	sk.peerRouteMu.Lock()
+	_, trackedScoped := sk.scopedInstalledPeers[2]
+	sk.peerRouteMu.Unlock()
+	if trackedScoped {
+		t.Fatalf("unscoped distinct updater tr2 must not be recorded in scopedInstalledPeers")
+	}
+
+	// Verify live stale out-of-order apply and error retry arming on distinct
+	// unscoped tr2:
+	// 1. Authoritative Remove(5)@25 on tr1; lagging tr2 applies stale Add(5)@11 ->
+	//    tr2 must converge to removed!
+	sk.commitPeerRouteRemoveAt(1, 5, 25, tr1, false)
+	sk.commitPeerRouteAddAt(2, 5, addr5, 11, tr2, false)
+	if got, ok := tr2.get(5); ok {
+		t.Fatalf("distinct unscoped tr2 did not remove peer 5 on stale Add@11 after Remove@25: got %q", got)
+	}
+
+	// 2. Authoritative Add(7, addr7)@30 on tr1; inject failure on tr2's AddPeer(7)
+	//    during stale Remove(7)@29 -> must arm peerRouteRetryPending=true and then
+	//    converge on reconcileCommittedPeerRoutes!
+	const addr7 = "127.0.0.1:66107"
+	sk.commitPeerRouteAddAt(1, 7, addr7, 30, tr1, false)
+	tr2.mockPeerUpdater.mu.Lock()
+	tr2.failNextAdd[7] = 1
+	tr2.mockPeerUpdater.mu.Unlock()
+	sk.commitPeerRouteRemoveAt(2, 7, 29, tr2, false)
+	if !sk.peerRouteRetryPending.Load() {
+		t.Fatalf("expected peerRouteRetryPending=true after distinct unscoped tr2 AddPeer failure during stale convergence")
+	}
+	sk.reconcileCommittedPeerRoutes(2, tr2, false)
+	if got, ok := tr2.get(7); !ok || got != addr7 {
+		t.Fatalf("distinct unscoped tr2 did not converge peer 7 after retry reconciliation: got (%q, %v), want (%q, true)", got, ok, addr7)
+	}
+
+	// 3. Contrast: when two engines share the EXACT same unscoped transport
+	//    pointer, peerUpdaterIsShared MUST return true so stale apply skips it.
+	sharedTr := &unscopedEngineTransport{MemoryTransport: NewMemoryTransport(906), mockPeerUpdater: newMockPeerUpdater()}
+	lShared := &Loglet{
+		nodeIDs:             []uint64{1, 2},
+		engines:             map[uint64]*Engine{1: {transport: sharedTr}, 2: {transport: sharedTr}},
+		committedRoutes:     make(map[uint64]string),
+		committedRouteIndex: make(map[uint64]uint64),
+		appliedRoutesByNode: make(map[uint64]map[uint64]string),
+	}
+	if !lShared.peerUpdaterIsShared(2, sharedTr, false) {
+		t.Fatalf("expected identical transport across engines to report peerUpdaterIsShared=true")
+	}
+	lShared.commitPeerRouteRemoveAt(1, 9, 12, sharedTr, false)
+	sharedTr.mockPeerUpdater.mu.Lock()
+	remsBefore := sharedTr.remAttempts
+	sharedTr.mockPeerUpdater.mu.Unlock()
+	lShared.commitPeerRouteAddAt(2, 9, "127.0.0.1:66109", 11, sharedTr, false)
+	sharedTr.mockPeerUpdater.mu.Lock()
+	remsAfter := sharedTr.remAttempts
+	sharedTr.mockPeerUpdater.mu.Unlock()
+	if remsAfter != remsBefore {
+		t.Fatalf("genuinely shared engine updater invoked RemovePeer redundantly on stale apply: %d -> %d", remsBefore, remsAfter)
+	}
+
+	if _, err := sk.WaitLeader(ctx); err != nil {
+		t.Fatalf("WaitLeader: %v", err)
+	}
+}

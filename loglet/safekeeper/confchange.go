@@ -937,14 +937,59 @@ func (l *Loglet) commitPeerRouteRemoveAt(localNodeID, nodeID, commitIndex uint64
 	}
 }
 
+// peerUpdaterIsShared reports whether localNodeID's unscoped PeerUpdater is
+// shared with at least one other local node in l. Only genuinely shared
+// unscoped updaters suppress stale-index route applications (because the
+// replica that committed the newer authoritative route already updated that
+// shared updater); distinct per-node updaters—whether group-scoped or
+// per-engine unscoped—must converge directly toward l.committedRoutes[nodeID].
+func (l *Loglet) peerUpdaterIsShared(localNodeID uint64, pu PeerUpdater, isScoped bool) bool {
+	if isScoped || pu == nil {
+		return false
+	}
+	if l.peerUpdater != nil || l.cfgTransport != nil || len(l.engines) == 0 {
+		return true
+	}
+	resolveBase := func(id uint64) Transport {
+		if eng := l.engines[id]; eng != nil && eng.transport != nil {
+			return eng.transport
+		}
+		return l.transport
+	}
+	myTr := resolveBase(localNodeID)
+	if myTr == nil || !reflect.TypeOf(myTr).Comparable() {
+		return false
+	}
+	for _, otherID := range l.nodeIDs {
+		if otherID == localNodeID {
+			continue
+		}
+		otherTr := resolveBase(otherID)
+		if otherTr != nil && reflect.TypeOf(otherTr).Comparable() && myTr == otherTr {
+			return true
+		}
+	}
+	for _, otherID := range slices.Sorted(maps.Keys(l.engines)) {
+		if otherID == localNodeID {
+			continue
+		}
+		otherTr := resolveBase(otherID)
+		if otherTr != nil && reflect.TypeOf(otherTr).Comparable() && myTr == otherTr {
+			return true
+		}
+	}
+	return false
+}
+
 // convergeStalePeerRouteLocked handles an out-of-order replica applying a
 // membership change at an older Raft commit index than the authoritative route
-// state already committed on l. Unscoped shared PeerUpdaters are left untouched
-// so a lagging replica never clobbers a newer route; per-node scoped
-// PeerUpdaters converge directly toward l.committedRoutes[nodeID] while
-// preserving any active in-flight provisional route.
+// state already committed on l. Genuinely shared unscoped PeerUpdaters are left
+// untouched so a lagging replica never clobbers a newer route; distinct
+// per-node PeerUpdaters (group-scoped or per-engine unscoped) converge directly
+// toward l.committedRoutes[nodeID] while preserving any active in-flight
+// provisional route.
 func (l *Loglet) convergeStalePeerRouteLocked(localNodeID, nodeID uint64, pu PeerUpdater, isScoped bool) {
-	if !isScoped || pu == nil {
+	if pu == nil || l.peerUpdaterIsShared(localNodeID, pu, isScoped) {
 		if l.allUpdatersConvergedLocked() {
 			l.peerRouteRetryPending.Store(false)
 		}
@@ -960,7 +1005,7 @@ func (l *Loglet) convergeStalePeerRouteLocked(localNodeID, nodeID uint64, pu Pee
 		applied := l.appliedRoutesForNodeLocked(localNodeID)
 		if err := pu.AddPeer(nodeID, curAddr); err == nil {
 			applied[nodeID] = curAddr
-			l.recordScopedPeerLocked(localNodeID, nodeID, pu, true)
+			l.recordScopedPeerLocked(localNodeID, nodeID, pu, isScoped)
 			if l.allUpdatersConvergedLocked() {
 				l.peerRouteRetryPending.Store(false)
 			}
@@ -978,7 +1023,9 @@ func (l *Loglet) convergeStalePeerRouteLocked(localNodeID, nodeID uint64, pu Pee
 	applied := l.appliedRoutesForNodeLocked(localNodeID)
 	if err := pu.RemovePeer(nodeID); err == nil {
 		delete(applied, nodeID)
-		l.clearScopedPeerLocked(localNodeID, nodeID)
+		if isScoped {
+			l.clearScopedPeerLocked(localNodeID, nodeID)
+		}
 		if l.allUpdatersConvergedLocked() {
 			l.peerRouteRetryPending.Store(false)
 		}
@@ -1125,6 +1172,34 @@ func (l *Loglet) syncRecoveredPeerRoutes(
 				if _, ok := applied[id]; !ok {
 					applied[id] = ""
 				}
+				l.peerRouteRetryPending.Store(true)
+			}
+		}
+	}
+
+	// For distinct per-node updaters (group-scoped or per-engine unscoped), also
+	// install any newer authoritative committed routes absent from this lagging
+	// replica's WAL/seed state so it can immediately contact peers added while
+	// it was offline.
+	if pu != nil && !l.peerUpdaterIsShared(localNodeID, pu, isScoped) {
+		for _, id := range slices.Sorted(maps.Keys(l.committedRoutes)) {
+			if id == localNodeID {
+				continue
+			}
+			if _, ok := synced[id]; ok {
+				continue
+			}
+			addr := l.committedRoutes[id]
+			if addr == "" {
+				continue
+			}
+			if appliedAddr, ok := applied[id]; ok && appliedAddr == addr {
+				continue
+			}
+			if err := pu.AddPeer(id, addr); err == nil {
+				applied[id] = addr
+				l.recordScopedPeerLocked(localNodeID, id, pu, isScoped)
+			} else {
 				l.peerRouteRetryPending.Store(true)
 			}
 		}
