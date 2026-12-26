@@ -3029,6 +3029,173 @@ func TestShardedDaemon_CodeRabbitRegressions(t *testing.T) {
 		}
 		<-released
 	})
+
+	t.Run("remote_split_retry_reuses_pending_child_id", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+
+		ports := reserveLoopbackAddrs(t, 9)
+		httpAddrs := []string{ports[0], ports[1], ports[2]}
+		raftAddrs := []string{ports[3], ports[4], ports[5]}
+		streamAddrs := []string{ports[6], ports[7], ports[8]}
+		peers := map[uint64]string{1: raftAddrs[0], 2: raftAddrs[1], 3: raftAddrs[2]}
+		peerStreamAddrs := map[uint64]string{1: streamAddrs[0], 2: streamAddrs[1], 3: streamAddrs[2]}
+		peerHTTPAddrs := map[uint64]string{1: "http://" + httpAddrs[0], 2: "http://" + httpAddrs[1], 3: "http://" + httpAddrs[2]}
+
+		roles := []virtuallog.Role{virtuallog.RoleFollower, virtuallog.RolePrimary, virtuallog.RolePrimary}
+		electionTicks := []int{6, 30, 30}
+		nodes := make([]*Node, 3)
+		for i := 0; i < 3; i++ {
+			id := uint64(i + 1)
+			n, err := NewNode(ctx, NodeConfig{
+				Mode:            ModeSelfHosted,
+				Role:            roles[i],
+				NodeID:          id,
+				DataDir:         filepath.Join(t.TempDir(), fmt.Sprintf("n%d", id)),
+				MultiRange:      true,
+				HTTPAddr:        httpAddrs[i],
+				RaftAddr:        raftAddrs[i],
+				P2PStreamAddr:   streamAddrs[i],
+				Peers:           peers,
+				PeerStreamAddrs: peerStreamAddrs,
+				PeerHTTPAddrs:   peerHTTPAddrs,
+				TickInterval:    10 * time.Millisecond,
+				ElectionTick:    electionTicks[i],
+				HeartbeatTick:   1,
+				PollInterval:    20 * time.Millisecond,
+				DisableWALSync:  true,
+			})
+			if err != nil {
+				for j := 0; j < i; j++ {
+					_ = nodes[j].Close(context.Background())
+				}
+				t.Fatalf("NewNode(%d): %v", id, err)
+			}
+			nodes[i] = n
+		}
+		defer func() {
+			for _, n := range nodes {
+				if n != nil {
+					_ = n.Close(context.Background())
+				}
+			}
+		}()
+
+		waitAllRangeCount := func(want int) {
+			t.Helper()
+			deadline := time.Now().Add(20 * time.Second)
+			for time.Now().Before(deadline) {
+				ok := true
+				for _, n := range nodes {
+					if st, err := n.Status(); err != nil || st.RangeCount != want {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for RangeCount=%d", want)
+		}
+		waitAllRangeCount(1)
+
+		leaderDeadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(leaderDeadline) && !nodes[0].MetaRaftStore().IsLeader() {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !nodes[0].MetaRaftStore().IsLeader() {
+			t.Fatalf("expected RoleFollower node 1 to hold MetaRaft leadership")
+		}
+
+		// Pause MetaRaft leader's background reconciler and confirm the
+		// catalog still holds only range 1 epoch 1 before testing reuse.
+		nodes[0].stopRangeReconciler()
+
+		snap, _, err := nodes[0].rangeDir.Snapshot(ctx)
+		if err != nil || len(snap) != 1 {
+			t.Fatalf("snapshot initial range: err=%v len=%d", err, len(snap))
+		}
+		origChildID, err := nodes[0].rangeDir.AllocateRangeID(ctx)
+		if err != nil {
+			t.Fatalf("AllocateRangeID: %v", err)
+		}
+		firstReqBody, _ := json.Marshal(rangeExecSplitBarrierRequest{
+			Parent:         snap[0],
+			NewRangeID:     uint64(origChildID),
+			SplitKey:       []byte("kv/m"),
+			NextRangeEpoch: snap[0].RangeEpoch + 1,
+		})
+		httpClient := &http.Client{Timeout: 15 * time.Second}
+		resp, err := httpClient.Post(nodes[1].HTTPURL()+"/v1/ranges/exec-split-barrier", "application/json", bytes.NewReader(firstReqBody))
+		if err != nil {
+			t.Fatalf("first exec-split-barrier: %v", err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("first exec-split-barrier status=%d body=%s", resp.StatusCode, string(raw))
+		}
+
+		// Simulate a retry arriving at the executor with a newly allocated
+		// child ID while the first barrier is still unpublished in _meta:
+		// the executor MUST reuse origChildID and flag Recovered=true.
+		retryChildID, err := nodes[0].rangeDir.AllocateRangeID(ctx)
+		if err != nil {
+			t.Fatalf("AllocateRangeID(retry): %v", err)
+		}
+		retryReqBody, _ := json.Marshal(rangeExecSplitBarrierRequest{
+			Parent:         snap[0],
+			NewRangeID:     uint64(retryChildID),
+			SplitKey:       []byte("kv/m"),
+			NextRangeEpoch: snap[0].RangeEpoch + 1,
+		})
+		retryResp, err := httpClient.Post(nodes[1].HTTPURL()+"/v1/ranges/exec-split-barrier", "application/json", bytes.NewReader(retryReqBody))
+		if err != nil {
+			t.Fatalf("retry exec-split-barrier: %v", err)
+		}
+		retryRaw, _ := io.ReadAll(retryResp.Body)
+		_ = retryResp.Body.Close()
+		if retryResp.StatusCode != http.StatusOK {
+			t.Fatalf("retry exec-split-barrier status=%d body=%s", retryResp.StatusCode, string(retryRaw))
+		}
+		var barResp rangeExecSplitBarrierResponse
+		if err := json.Unmarshal(retryRaw, &barResp); err != nil {
+			t.Fatalf("decode retry barrier response: %v", err)
+		}
+		if !barResp.Recovered || barResp.Right.RangeID != origChildID || string(barResp.SplitKey) != "kv/m" {
+			t.Fatalf("unexpected retry barrier response: %+v (want Recovered=true Right.RangeID=%d SplitKey=kv/m)", barResp, origChildID)
+		}
+
+		// A retry explicitly requesting a DIFFERENT split key MUST fail with 409.
+		badKeyBody, _ := json.Marshal(rangeExecSplitBarrierRequest{
+			Parent:         snap[0],
+			NewRangeID:     uint64(retryChildID),
+			SplitKey:       []byte("kv/t"),
+			NextRangeEpoch: snap[0].RangeEpoch + 1,
+		})
+		badResp, err := httpClient.Post(nodes[1].HTTPURL()+"/v1/ranges/exec-split-barrier", "application/json", bytes.NewReader(badKeyBody))
+		if err != nil {
+			t.Fatalf("mismatched split key exec-split-barrier: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, badResp.Body)
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusConflict {
+			t.Fatalf("mismatched split key status=%d, want 409", badResp.StatusCode)
+		}
+
+		// Publish the recovered child ID on the MetaRaft leader and verify convergence.
+		if _, _, _, err := nodes[0].commitSplitDescriptorsIdempotent(ctx, snap[0], barResp.SplitKey, barResp.Right.RangeID); err != nil {
+			t.Fatalf("commitSplitDescriptorsIdempotent: %v", err)
+		}
+		nodes[0].startRangeReconciler()
+		waitAllRangeCount(2)
+		postSnap, _, err := nodes[0].rangeDir.Snapshot(ctx)
+		if err != nil || len(postSnap) != 2 || postSnap[1].RangeID != origChildID {
+			t.Fatalf("unexpected post-recovery catalog: err=%v snap=%+v (want child %d)", err, postSnap, origChildID)
+		}
+	})
 }
 
 // --- Minimal pgwire & mongo wire helpers for sharded daemon E2E tests ---

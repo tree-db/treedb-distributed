@@ -343,6 +343,17 @@ func (rr *RangeRouter) ReadKeyWithWatermark(
 		}
 		var cbErr error
 		err = host.Read(ctx, opts, func(db *treedb.DB) error {
+			// Revalidate structural ownership inside host.Read (after any
+			// session/linearizable barrier wait and while the DB read lock is held).
+			if host.IsRetired() {
+				return virtuallog.ErrRangeRetired
+			}
+			if host.RangeEpoch() != desc.RangeEpoch {
+				return virtuallog.ErrRangeEpochMismatch
+			}
+			if bounds, hasBounds := host.RangeBounds(); hasBounds && !bounds.ContainsKey(key) {
+				return virtuallog.ErrRangeEpochMismatch
+			}
 			if fn != nil {
 				var wm replication.Watermark
 				if ap := host.Applier(); ap != nil {

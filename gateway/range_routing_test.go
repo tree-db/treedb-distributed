@@ -915,3 +915,140 @@ func TestRangeRouter_SubmitKey_FastLocalSplitRecovery_SimulatedClock(t *testing.
 		}
 	})
 }
+
+type splitDuringBarrierLoglet struct {
+	*gwMemLoglet
+	onBarrier func()
+	once      sync.Once
+}
+
+func (l *splitDuringBarrierLoglet) LinearizableWatermark(ctx context.Context) (replication.Watermark, error) {
+	wm, err := l.gwMemLoglet.LinearizableWatermark(ctx)
+	l.once.Do(func() {
+		if l.onBarrier != nil {
+			l.onBarrier()
+		}
+	})
+	return wm, err
+}
+
+func TestRangeRouter_ReadKey_RevalidatesOwnershipAfterBarrier(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	provider := newRangeGatewayHostProvider(t)
+	defer provider.CloseAll()
+
+	dir, err := rangedir.NewDirectory(controlplane.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	initDesc, _, err := dir.BootstrapInitialRange(ctx, rangedir.RangeDescriptor{
+		RangeID:           1,
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1},
+		LeaseholderNodeID: 1,
+		Tier:              virtuallog.TierHotSafekeeper,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+
+	var splitHook func()
+	r1Loglet := &splitDuringBarrierLoglet{
+		gwMemLoglet: newGWMemLoglet(initDesc.PartitionID(), 1),
+		onBarrier: func() {
+			if splitHook != nil {
+				splitHook()
+			}
+		},
+	}
+	boundsR1 := replication.RangeBounds{StartKey: initDesc.StartKey, EndKey: initDesc.EndKey}
+	hostR1, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: initDesc.PartitionID(),
+		OwnerID:     "gw-node-1",
+		SharedDB:    provider.db,
+		RangeBounds: &boundsR1,
+		RangeEpoch:  initDesc.RangeEpoch,
+		Loglet:      r1Loglet,
+		ApplyFunc:   provider.applyFunc(),
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost(R1): %v", err)
+	}
+	provider.mu.Lock()
+	provider.hosts[initDesc.PartitionID()] = hostR1
+	provider.byID[initDesc.RangeID] = hostR1
+	provider.mu.Unlock()
+
+	cache := rangedir.NewRangeCache(dir)
+	if err := cache.Refresh(ctx); err != nil {
+		t.Fatalf("cache.Refresh: %v", err)
+	}
+
+	// Prepare R2 host ahead of time so the barrier hook can atomically publish
+	// the split [R1("", "m")@2, R2("m", +inf)@2] mid-read-barrier.
+	var hookErr error
+	splitHook = func() {
+		_, splitRight, _, serr := dir.CommitSplitDescriptors(ctx, initDesc.RangeID, initDesc.RangeEpoch, []byte("m"), 2)
+		if serr != nil {
+			hookErr = serr
+			return
+		}
+		if _, perr := hostR1.ProposeSplitBarrier(ctx, virtuallog.SplitBarrierPayload{
+			ParentPartitionID: initDesc.PartitionID(),
+			NewPartitionID:    splitRight.PartitionID(),
+			NewRangeID:        uint64(splitRight.RangeID),
+			SplitKey:          []byte("m"),
+			NextRangeEpoch:    splitRight.RangeEpoch,
+		}); perr != nil {
+			hookErr = perr
+			return
+		}
+		boundsR2 := replication.RangeBounds{StartKey: splitRight.StartKey, EndKey: splitRight.EndKey}
+		hostR2, oerr := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID: splitRight.PartitionID(),
+			OwnerID:     "gw-node-1",
+			SharedDB:    provider.db,
+			RangeBounds: &boundsR2,
+			RangeEpoch:  splitRight.RangeEpoch,
+			Loglet:      newGWMemLoglet(splitRight.PartitionID(), 1),
+			ApplyFunc:   provider.applyFunc(),
+		})
+		if oerr != nil {
+			hookErr = oerr
+			return
+		}
+		provider.mu.Lock()
+		provider.hosts[splitRight.PartitionID()] = hostR2
+		provider.byID[splitRight.RangeID] = hostR2
+		provider.mu.Unlock()
+	}
+
+	rr, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
+		Cache:    cache,
+		Provider: provider,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeRouter: %v", err)
+	}
+
+	var calls int
+	gotDesc, err := rr.ReadKeyWithWatermark(ctx, []byte("z"), virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(_ *treedb.DB, _ replication.Watermark) error {
+		calls++
+		return nil
+	})
+	if hookErr != nil {
+		t.Fatalf("split hook failed: %v", hookErr)
+	}
+	if err != nil {
+		t.Fatalf("ReadKeyWithWatermark: %v", err)
+	}
+	if gotDesc.RangeID != 2 || gotDesc.RangeEpoch != 2 {
+		t.Fatalf("ReadKeyWithWatermark returned range=%d epoch=%d, want range=2 epoch=2", gotDesc.RangeID, gotDesc.RangeEpoch)
+	}
+	if calls != 1 {
+		t.Fatalf("callback invoked %d times, want 1 (stale pre-split callback must be skipped)", calls)
+	}
+}

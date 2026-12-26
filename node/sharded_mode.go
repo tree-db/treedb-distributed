@@ -70,6 +70,7 @@ type rangeExecSplitBarrierResponse struct {
 	Right         rangedir.RangeDescriptor `json:"right"`
 	SplitKey      []byte                   `json:"split_key"`
 	ApplyDuration time.Duration            `json:"apply_duration"`
+	Recovered     bool                     `json:"recovered,omitempty"`
 }
 
 type rangeExecMergeBarrierRequest struct {
@@ -1592,12 +1593,16 @@ func (n *Node) handleV1RangesSplit(w http.ResponseWriter, r *http.Request) {
 		n.writeRangeAdminError(w, err)
 		return
 	}
-	if len(barResp.SplitKey) == 0 || barResp.Right.RangeID != newID {
+	if len(barResp.SplitKey) == 0 ||
+		!barResp.Right.RangeID.Valid() ||
+		barResp.Right.RangeID == rangeID ||
+		(barResp.Right.RangeID != newID && !barResp.Recovered) {
 		writeAPIError(w, http.StatusBadGateway, errCodeInternal, "remote split barrier returned invalid response")
 		return
 	}
+	childID := barResp.Right.RangeID
 
-	leftPub, rightPub, ver, err := n.commitSplitDescriptorsIdempotent(r.Context(), parentDesc, barResp.SplitKey, newID)
+	leftPub, rightPub, ver, err := n.commitSplitDescriptorsIdempotent(r.Context(), parentDesc, barResp.SplitKey, childID)
 	if err != nil {
 		n.writeRangeAdminError(w, err)
 		return
@@ -1776,8 +1781,11 @@ func (n *Node) handleV1RangesExecSplitBarrier(w http.ResponseWriter, r *http.Req
 
 	splitKey := append([]byte(nil), req.SplitKey...)
 	if host.RangeEpoch() == req.NextRangeEpoch {
-		if ps, hasPS := host.PendingSplitBarrier(); hasPS && ps.NewRangeID == req.NewRangeID && ps.NextRangeEpoch == req.NextRangeEpoch &&
+		childID := newID
+		if ps, hasPS := host.PendingSplitBarrier(); hasPS && ps.NextRangeEpoch == req.NextRangeEpoch &&
+			rangedir.RangeID(ps.NewRangeID).Valid() && ps.NewRangeID != uint64(parentID) &&
 			(len(splitKey) == 0 || bytes.Equal(ps.SplitKey, splitKey)) {
+			childID = rangedir.RangeID(ps.NewRangeID)
 			splitKey = append([]byte(nil), ps.SplitKey...)
 		} else if b, hasB := host.RangeBounds(); hasB && n.rangeMgr.Host(newID) != nil &&
 			bytes.Equal(b.StartKey, req.Parent.StartKey) &&
@@ -1788,15 +1796,16 @@ func (n *Node) handleV1RangesExecSplitBarrier(w http.ResponseWriter, r *http.Req
 			writeAPIError(w, http.StatusConflict, errCodeRangeEpochMismatch, fmt.Sprintf("range %d already at epoch %d with different split state", parentID, host.RangeEpoch()))
 			return
 		}
-		leftDesc, rightDesc := buildSplitChildDescriptors(req.Parent, newID, splitKey, req.NextRangeEpoch)
+		leftDesc, rightDesc := buildSplitChildDescriptors(req.Parent, childID, splitKey, req.NextRangeEpoch)
 		if _, err := n.rangeMgr.BootSplitRight(r.Context(), leftDesc, rightDesc); err != nil {
 			n.writeRangeAdminError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, rangeExecSplitBarrierResponse{
-			Left:     leftDesc,
-			Right:    rightDesc,
-			SplitKey: splitKey,
+			Left:      leftDesc,
+			Right:     rightDesc,
+			SplitKey:  splitKey,
+			Recovered: childID != newID,
 		})
 		return
 	}
