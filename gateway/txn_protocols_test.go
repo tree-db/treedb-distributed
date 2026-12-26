@@ -960,4 +960,109 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 			t.Fatalf("native partial static route GetShardDocument = (%q, %v, %v), want legacy doc", nDoc, nOk, err)
 		}
 	})
+
+	t.Run("UnsupportedWherePredicates_FailClosed_0A000", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, nil)
+		pgSrv, sqlDB, err := gateway.NewDistributedPGServer(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedPGServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() {
+			_ = pgSrv.Close()
+			_ = ln.Close()
+			_ = sqlDB.Close()
+		}()
+		go func() { _ = pgSrv.Serve(ln) }()
+
+		c := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c.Close() }()
+
+		if res := c.SimpleQuery(`CREATE TABLE pred_items (id INT PRIMARY KEY, name TEXT, "my col" TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE pred_items: %v", res.err)
+		}
+		for _, ins := range []string{
+			`INSERT INTO pred_items (id, name, "my col") VALUES (1, 'x > y', 'v1')`,
+			`INSERT INTO pred_items (id, name, "my col") VALUES (2, 'x AND y', 'v2')`,
+			`INSERT INTO pred_items (id, name, "my col") VALUES (3, 'a=b', 'v3')`,
+		} {
+			if res := c.SimpleQuery(ins); res.err != nil {
+				t.Fatalf("%s: %v", ins, res.err)
+			}
+		}
+
+		badPredicates := []string{
+			`id > 10`,
+			`id >= 10`,
+			`id <= 10`,
+			`id != 10`,
+			`id <> 10`,
+			`id == 10`,
+			`id IS NULL`,
+			`id IS NOT NULL`,
+			`id = 1 AND name = 'a'`,
+			`id = 1 OR id = 2`,
+			`id + 1 = 2`,
+			`id IS NOT NULL = true`,
+		}
+		for _, pred := range badPredicates {
+			for _, q := range []string{
+				fmt.Sprintf(`SELECT id FROM pred_items WHERE %s`, pred),
+				fmt.Sprintf(`UPDATE pred_items SET name = 'bad' WHERE %s`, pred),
+				fmt.Sprintf(`DELETE FROM pred_items WHERE %s`, pred),
+			} {
+				res := c.SimpleQuery(q)
+				if res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+					t.Fatalf("expected SQLSTATE 0A000 for %q, got: %+v", q, res)
+				}
+			}
+		}
+
+		// Verify direct database/sql QueryContext also fails closed with 0A000
+		// rather than returning all rows unfiltered.
+		_, qerr := sqlDB.QueryContext(ctx, `SELECT id FROM pred_items WHERE id > 10`)
+		var stateErr *tdbsql.SQLStateError
+		if !errors.As(qerr, &stateErr) || stateErr.Code != "0A000" {
+			t.Fatalf("sqlDB.QueryContext(WHERE id > 10) err = %v, want SQLStateError(0A000)", qerr)
+		}
+
+		// Quoted operator/keyword literals, SET col = NULL, and quoted column names must still pass.
+		for _, tc := range []struct {
+			q      string
+			wantID string
+		}{
+			{`SELECT id FROM pred_items WHERE name = 'x > y'`, "1"},
+			{`SELECT id FROM pred_items WHERE name = 'x AND y'`, "2"},
+			{`SELECT id FROM pred_items WHERE name = 'a=b'`, "3"},
+		} {
+			res := c.SimpleQuery(tc.q)
+			if res.err != nil || len(res.rows) != 1 || res.rows[0][0] != tc.wantID {
+				t.Fatalf("%q = (%+v), want single row id=%s", tc.q, res, tc.wantID)
+			}
+		}
+		if res := c.SimpleQuery(`UPDATE pred_items SET name = NULL, "my col" = 'foo = bar' WHERE id = 1`); res.err != nil {
+			t.Fatalf("UPDATE SET NULL / quoted '=': %v", res.err)
+		}
+		if res := c.SimpleQuery(`SELECT id FROM pred_items WHERE "my col" = 'foo = bar'`); res.err != nil || len(res.rows) != 1 || res.rows[0][0] != "1" {
+			t.Fatalf("SELECT quoted column name: %+v", res)
+		}
+		rows, err := sqlDB.QueryContext(ctx, `SELECT id FROM pred_items WHERE "my col" = $1`, "foo = bar")
+		if err != nil {
+			t.Fatalf("sqlDB.QueryContext quoted col param: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		if !rows.Next() {
+			t.Fatalf("expected 1 row for parameterized quoted column equality")
+		}
+		var gotID string
+		if err := rows.Scan(&gotID); err != nil || gotID != "1" {
+			t.Fatalf("Scan = (%q, %v), want (1, nil)", gotID, err)
+		}
+		if rows.Next() {
+			t.Fatalf("expected exactly 1 row")
+		}
+	})
 }

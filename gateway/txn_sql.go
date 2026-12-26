@@ -2248,14 +2248,108 @@ func parseAsOfTimestamp(raw string) (hlc.Timestamp, error) {
 	}
 }
 
+func isSQLWordBoundary(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '(' || c == ')'
+}
+
+func hasUnquotedKeywordASCII(s, upperKW string) bool {
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inSingle {
+			if c == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i++
+					continue
+				}
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		default:
+			if hasPrefixFoldASCII(s[i:], upperKW) {
+				beforeOK := i == 0 || isSQLWordBoundary(s[i-1])
+				afterIdx := i + len(upperKW)
+				afterOK := afterIdx == len(s) || isSQLWordBoundary(s[afterIdx])
+				if beforeOK && afterOK {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isSimpleSQLColumnIdent(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if s[0] == '"' {
+		for i := 1; i < len(s); i++ {
+			if s[i] == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i++
+					continue
+				}
+				return i == len(s)-1
+			}
+		}
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+			c == '!' || c == '<' || c == '>' || c == '=' ||
+			c == '+' || c == '-' || c == '*' || c == '/' ||
+			c == '(' || c == ')' || c == '\'' || c == '"' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseSimpleEqScalar(expr string, args []driver.NamedValue) (string, sqlScalarValue, error) {
 	eq := indexUnquotedByte(expr, '=')
 	if eq < 0 {
-		return "", sqlScalarValue{}, nil
+		return "", sqlScalarValue{}, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("unsupported predicate %q: only simple column = value is supported", strings.TrimSpace(expr)),
+		}
 	}
-	val, err := resolveSQLScalarExpr(expr[eq+1:], args)
+	lhs := strings.TrimSpace(expr[:eq])
+	rhs := strings.TrimSpace(expr[eq+1:])
+	if rhs == "" || (eq+1 < len(expr) && expr[eq+1] == '=') || indexUnquotedByte(rhs, '=') >= 0 || !isSimpleSQLColumnIdent(lhs) {
+		return "", sqlScalarValue{}, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("unsupported predicate %q: only simple column = value is supported", strings.TrimSpace(expr)),
+		}
+	}
+	if hasUnquotedKeywordASCII(rhs, "AND") || hasUnquotedKeywordASCII(rhs, "OR") {
+		return "", sqlScalarValue{}, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("unsupported compound predicate %q: only simple column = value is supported", strings.TrimSpace(expr)),
+		}
+	}
+	val, err := resolveSQLScalarExpr(rhs, args)
 	if err != nil {
 		return "", sqlScalarValue{}, err
 	}
-	return unquoteSQLIdentifier(expr[:eq]), val, nil
+	return unquoteSQLIdentifier(lhs), val, nil
 }
