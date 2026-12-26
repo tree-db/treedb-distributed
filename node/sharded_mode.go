@@ -1871,6 +1871,9 @@ func (n *Node) handleV1RangesExecSplitBarrier(w http.ResponseWriter, r *http.Req
 			n.writeRangeAdminError(w, err)
 			return
 		}
+		if n.replicatedTxn != nil {
+			n.replicatedTxn.SplitReadTSCache(leftDesc.PartitionID(), rightDesc.PartitionID())
+		}
 		writeJSON(w, http.StatusOK, rangeExecSplitBarrierResponse{
 			Left:      leftDesc,
 			Right:     rightDesc,
@@ -1930,6 +1933,9 @@ func (n *Node) handleV1RangesExecSplitBarrier(w http.ResponseWriter, r *http.Req
 	if _, err := n.rangeMgr.BootSplitRight(r.Context(), leftDesc, rightDesc); err != nil {
 		n.writeRangeAdminError(w, fmt.Errorf("boot split right %d: %w", newID, err))
 		return
+	}
+	if n.replicatedTxn != nil {
+		n.replicatedTxn.SplitReadTSCache(leftDesc.PartitionID(), rightDesc.PartitionID())
 	}
 	writeJSON(w, http.StatusOK, rangeExecSplitBarrierResponse{
 		Left:          leftDesc,
