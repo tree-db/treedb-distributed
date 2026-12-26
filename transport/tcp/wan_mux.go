@@ -921,11 +921,12 @@ func (t *TCPTransport) bulkWriteLoop(peer *multiLanePeer) {
 		}
 	}()
 	writePaced := func(c net.Conn, data []byte) error {
-		chunkSize := DefaultBulkChunkBytes
-		if t.bulkPacer != nil {
-			chunkSize = t.bulkPacer.ChunkSize()
-		}
+		targetInterval := pacingTargetInterval(t.writeTimeout)
 		for len(data) > 0 {
+			chunkSize := DefaultBulkChunkBytes
+			if t.bulkPacer != nil {
+				chunkSize = t.bulkPacer.PacedSliceSize(targetInterval)
+			}
 			take := len(data)
 			if take > chunkSize {
 				take = chunkSize

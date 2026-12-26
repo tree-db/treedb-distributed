@@ -1167,9 +1167,9 @@ func (n *Node) RaftAddr() string {
 }
 
 // WANLanesEnabled reports whether dual-lane WAN priority Raft transport is
-// enabled on this node.
+// active on this node.
 func (n *Node) WANLanesEnabled() bool {
-	if n == nil {
+	if n == nil || n.raftTransport == nil {
 		return false
 	}
 	return n.cfg.WANLanes
@@ -1217,6 +1217,7 @@ func (n *Node) QueryRangeCache() *rangedir.RangeCache {
 
 // Status returns a snapshot of the node's current role, epoch, watermark, and endpoints.
 func (n *Node) Status() (NodeStatus, error) {
+	wanLanes := n.WANLanesEnabled()
 	if n.host == nil {
 		return NodeStatus{
 			NodeID:         n.cfg.NodeID,
@@ -1230,7 +1231,7 @@ func (n *Node) Status() (NodeStatus, error) {
 			MongoAddr:      n.MongoAddr(),
 			RaftAddr:       n.RaftAddr(),
 			P2PSnapshotURL: n.P2PSnapshotURL(),
-			WANLanes:       n.cfg.WANLanes,
+			WANLanes:       wanLanes,
 		}, nil
 	}
 	wm, err := n.host.Watermark()
@@ -1255,7 +1256,7 @@ func (n *Node) Status() (NodeStatus, error) {
 		MongoAddr:      n.MongoAddr(),
 		RaftAddr:       n.RaftAddr(),
 		P2PSnapshotURL: n.P2PSnapshotURL(),
-		WANLanes:       n.cfg.WANLanes,
+		WANLanes:       wanLanes,
 	}
 	if n.p2pRestoredWM != nil {
 		cp := *n.p2pRestoredWM

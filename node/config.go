@@ -600,8 +600,8 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 	if out.WANMaxBulkBytesPerSec > 0 && !out.WANLanes {
 		return NodeConfig{}, fmt.Errorf("%w: wan_max_bulk_bytes_per_sec (%d) requires wan_lanes=true", virtuallog.ErrInvalidConfig, out.WANMaxBulkBytesPerSec)
 	}
-	if out.WANLanes && (out.Mode != ModeSelfHosted || out.Role == RoleQueryOnly) {
-		return NodeConfig{}, fmt.Errorf("%w: wan_lanes requires mode=%s and non-query-only role (got mode=%s role=%s)", virtuallog.ErrInvalidConfig, ModeSelfHosted, out.Mode, out.Role)
+	if out.WANLanes && (out.Mode != ModeSelfHosted || out.Role == RoleQueryOnly || dynamicCP) {
+		return NodeConfig{}, fmt.Errorf("%w: wan_lanes requires static mode=%s with an embedded Raft TCP transport (got mode=%s role=%s dynamic_controlplane=%v)", virtuallog.ErrInvalidConfig, ModeSelfHosted, out.Mode, out.Role, dynamicCP)
 	}
 
 	if out.Role == RoleQueryOnly {

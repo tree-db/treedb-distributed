@@ -184,8 +184,8 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 			return node.NodeConfig{}, err
 		}
 		cfg.Mode = m
-	} else if cfg.Mode == "" {
-		if cfg.ControlPlaneURL != "" {
+	} else if strings.TrimSpace(string(cfg.Mode)) == "" {
+		if strings.TrimSpace(cfg.ControlPlaneURL) != "" {
 			cfg.Mode = node.ModeCloudHot
 		} else {
 			m, err := node.ParseMode(*modeFlag)
@@ -194,6 +194,12 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 			}
 			cfg.Mode = m
 		}
+	} else {
+		m, err := node.ParseMode(string(cfg.Mode))
+		if err != nil {
+			return node.NodeConfig{}, err
+		}
+		cfg.Mode = m
 	}
 	if setFlags["node-id"] {
 		rawID := strings.TrimSpace(*nodeIDFlag)
@@ -213,13 +219,15 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 	if setFlags["epoch"] || cfg.Epoch == 0 {
 		cfg.Epoch = *epoch
 	}
-	if setFlags["role"] || cfg.Role == "" {
-		r, err := node.ParseRole(*roleFlag)
-		if err != nil {
-			return node.NodeConfig{}, err
-		}
-		cfg.Role = r
+	roleRaw := string(cfg.Role)
+	if setFlags["role"] || strings.TrimSpace(roleRaw) == "" {
+		roleRaw = *roleFlag
 	}
+	r, err := node.ParseRole(roleRaw)
+	if err != nil {
+		return node.NodeConfig{}, err
+	}
+	cfg.Role = r
 	if setFlags["query-database"] {
 		cfg.QueryDatabase = *queryDatabase
 	}
@@ -401,8 +409,9 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 	if cfg.WANMaxBulkBytesPerSec > 0 && !cfg.WANLanes {
 		return node.NodeConfig{}, fmt.Errorf("%w: -wan-max-bulk-bps (%d) requires -wan-lanes=true", virtuallog.ErrInvalidConfig, cfg.WANMaxBulkBytesPerSec)
 	}
-	if cfg.WANLanes && (cfg.Mode != node.ModeSelfHosted || cfg.Role == node.RoleQueryOnly) {
-		return node.NodeConfig{}, fmt.Errorf("%w: -wan-lanes requires -mode=%s and non-query-only role (got mode=%s role=%s)", virtuallog.ErrInvalidConfig, node.ModeSelfHosted, cfg.Mode, cfg.Role)
+	dynamicCP := strings.TrimSpace(cfg.ControlPlaneURL) != "" && strings.TrimSpace(cfg.PartitionID) == ""
+	if cfg.WANLanes && (cfg.Mode != node.ModeSelfHosted || cfg.Role == node.RoleQueryOnly || dynamicCP) {
+		return node.NodeConfig{}, fmt.Errorf("%w: -wan-lanes requires static -mode=%s with an embedded Raft TCP transport (got mode=%s role=%s dynamic_controlplane=%v)", virtuallog.ErrInvalidConfig, node.ModeSelfHosted, cfg.Mode, cfg.Role, dynamicCP)
 	}
 	if strings.TrimSpace(cfg.QueryDatabase) != "" && cfg.QueryPerRangePrefix {
 		return node.NodeConfig{}, fmt.Errorf("%w: -query-database cannot be combined with -query-per-range-prefix", virtuallog.ErrInvalidConfig)

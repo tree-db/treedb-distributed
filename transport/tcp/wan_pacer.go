@@ -165,6 +165,44 @@ func (p *BulkPacer) ChunkSize() int {
 	return p.chunkBytes
 }
 
+// PacedSliceSize returns the largest write slice <= ChunkSize() whose pacing
+// wait at the current effective rate fits within targetInterval (clamped to
+// [1, ChunkSize()]). At normal rates where ChunkSize() takes <= targetInterval
+// (or when pacing is disabled), it returns ChunkSize() unchanged.
+func (p *BulkPacer) PacedSliceSize(targetInterval time.Duration) int {
+	maxChunk := p.ChunkSize()
+	if p == nil || targetInterval <= 0 {
+		return maxChunk
+	}
+	effRate := p.EffectiveBytesPerSec()
+	if effRate <= 0 {
+		return maxChunk
+	}
+	sec := targetInterval.Seconds()
+	if sec <= 0 {
+		return 1
+	}
+	if float64(effRate)*sec >= float64(maxChunk) {
+		return maxChunk
+	}
+	sz := int(float64(effRate) * sec)
+	if sz < 1 {
+		sz = 1
+	}
+	return sz
+}
+
+func pacingTargetInterval(writeTimeout time.Duration) time.Duration {
+	target := time.Second
+	if writeTimeout > 0 && writeTimeout/4 < target {
+		target = writeTimeout / 4
+	}
+	if target < 10*time.Millisecond {
+		target = 10 * time.Millisecond
+	}
+	return target
+}
+
 func (p *BulkPacer) effectiveBytesPerSecLocked() int64 {
 	if p.maxBytesPerSec <= 0 {
 		return 0

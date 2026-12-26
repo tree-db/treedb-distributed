@@ -180,6 +180,18 @@ func TestNodeConfig_WANLanesValidationAndJSON(t *testing.T) {
 					WANLanes:    true,
 				},
 			},
+			{
+				name: "wan_lanes_dynamic_controlplane_selfhosted",
+				cfg: NodeConfig{
+					Mode:               ModeSelfHosted,
+					ControlPlaneURL:    "http://127.0.0.1:9090",
+					ControlPlaneNodeID: "node-1",
+					PartitionID:        "",
+					Role:               virtuallog.RolePrimary,
+					DataDir:            baseDir,
+					WANLanes:           true,
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -205,8 +217,9 @@ func TestNodeConfig_WANLanesValidationAndJSON(t *testing.T) {
 		}
 		defer func() { _ = ln.Close() }()
 
-		// Synthetic host==nil Node verifies the n.host == nil branch of Node.Status().
-		hostless := &Node{
+		// Synthetic host==nil Node with raftTransport==nil must report WANLanes==false
+		// even if cfg.WANLanes is true, so status never overreports inactive WAN lanes.
+		hostlessNoTransport := &Node{
 			cfg: NodeConfig{
 				NodeID:      7,
 				OwnerID:     "node-7",
@@ -217,11 +230,45 @@ func TestNodeConfig_WANLanesValidationAndJSON(t *testing.T) {
 			},
 			httpLn: ln,
 		}
-		if !hostless.WANLanesEnabled() {
-			t.Fatalf("hostless WANLanesEnabled() = false, want true")
+		if hostlessNoTransport.WANLanesEnabled() {
+			t.Fatalf("hostless nil raftTransport WANLanesEnabled() = true, want false")
 		}
-		if st := hostless.TransportStats(); st != (tcp.TCPTransportStats{}) {
+		if st := hostlessNoTransport.TransportStats(); st != (tcp.TCPTransportStats{}) {
 			t.Fatalf("hostless nil raftTransport TransportStats() = %+v, want zero", st)
+		}
+		nsOff, err := hostlessNoTransport.Status()
+		if err != nil {
+			t.Fatalf("hostless nil raftTransport Status(): %v", err)
+		}
+		if nsOff.WANLanes {
+			t.Fatalf("hostless nil raftTransport Status().WANLanes = true, want false")
+		}
+
+		// Synthetic host==nil Node with an active WAN-enabled raftTransport verifies
+		// the n.host == nil branch of Node.Status() populates WANLanes=true.
+		wanTr, err := tcp.NewTCPTransport(tcp.TCPConfig{
+			ListenAddr:     "127.0.0.1:0",
+			EnableWANLanes: true,
+		})
+		if err != nil {
+			t.Fatalf("NewTCPTransport: %v", err)
+		}
+		defer func() { _ = wanTr.Close() }()
+
+		hostless := &Node{
+			cfg: NodeConfig{
+				NodeID:      7,
+				OwnerID:     "node-7",
+				Mode:        ModeSelfHosted,
+				Role:        virtuallog.RolePrimary,
+				PartitionID: "p0",
+				WANLanes:    true,
+			},
+			httpLn:        ln,
+			raftTransport: wanTr,
+		}
+		if !hostless.WANLanesEnabled() {
+			t.Fatalf("hostless active transport WANLanesEnabled() = false, want true")
 		}
 		ns, err := hostless.Status()
 		if err != nil {
@@ -370,6 +417,19 @@ func TestTreeDBNodeCLI_WANLanesFlagsAndJSONPrecedence(t *testing.T) {
 		if err := os.WriteFile(jsonCfgPath, []byte(jsonRaw), 0o600); err != nil {
 			t.Fatalf("write json config: %v", err)
 		}
+		paddedQOPath := filepath.Join(jsonDir, "padded-query-only.json")
+		paddedQORaw := fmt.Sprintf(`{
+			"mode": " SelfHosted ",
+			"role": " Query-Only ",
+			"node_id": 1,
+			"partition_id": "p0",
+			"data_dir": %q,
+			"s3": {"fs_dir": %q},
+			"wan_lanes": true
+		}`, filepath.ToSlash(filepath.Join(jsonDir, "qo-data")), filepath.ToSlash(s3Dir))
+		if err := os.WriteFile(paddedQOPath, []byte(paddedQORaw), 0o600); err != nil {
+			t.Fatalf("write padded query-only json config: %v", err)
+		}
 
 		cases := []struct {
 			name string
@@ -394,6 +454,14 @@ func TestTreeDBNodeCLI_WANLanesFlagsAndJSONPrecedence(t *testing.T) {
 			{
 				name: "query_only_with_wan_lanes",
 				args: []string{"-mode=selfhosted", "-role=query-only", "-node-id=1", "-data-dir=" + t.TempDir(), "-s3-fs-dir=" + s3Dir, "-wan-lanes=true"},
+			},
+			{
+				name: "dynamic_controlplane_selfhosted_with_wan_lanes",
+				args: []string{"-mode=selfhosted", "-controlplane-url=http://127.0.0.1:9090", "-node-id=node-1", "-data-dir=" + t.TempDir(), "-wan-lanes=true"},
+			},
+			{
+				name: "padded_json_query_only_with_wan_lanes",
+				args: []string{"-config=" + paddedQOPath},
 			},
 			{
 				name: "cli_disables_wan_lanes_leaving_json_bulk_bps_unpaired",
@@ -484,6 +552,29 @@ func TestTreeDBNodeCLI_WANLanesFlagsAndJSONPrecedence(t *testing.T) {
 			"-wan-lanes=true",
 			"-wan-max-bulk-bps=4194304",
 		}, addrs3[0], true)
+
+		// 4. Mixed-case, whitespace-padded JSON mode & role without CLI overrides
+		//    must normalize before WAN-lanes validation and report wan_lanes=true.
+		addrs4 := reserveLoopbackAddrs(t, 2)
+		dir4 := t.TempDir()
+		cfgFile4 := filepath.Join(dir4, "node-padded.json")
+		raw4 := fmt.Sprintf(`{
+			"mode": " SelfHosted ",
+			"role": " Primary ",
+			"node_id": 1,
+			"partition_id": "p0",
+			"data_dir": %q,
+			"http_addr": %q,
+			"raft_addr": %q,
+			"disable_p2p_snapshot": true,
+			"disable_wal_sync": true,
+			"wan_lanes": true,
+			"wan_max_bulk_bytes_per_sec": 4194304
+		}`, filepath.ToSlash(filepath.Join(dir4, "data")), addrs4[0], addrs4[1])
+		if err := os.WriteFile(cfgFile4, []byte(raw4), 0o600); err != nil {
+			t.Fatalf("write cfgFile4: %v", err)
+		}
+		runAndCheckStatus("cli-json-padded-mode-role", []string{"-config=" + cfgFile4}, addrs4[0], true)
 	})
 }
 
