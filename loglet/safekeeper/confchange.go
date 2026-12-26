@@ -990,6 +990,151 @@ func (l *Loglet) convergeStalePeerRouteLocked(localNodeID, nodeID uint64, pu Pee
 	}
 }
 
+// syncRecoveredPeerRoutes hydrates remote peer routes on node startup / restart
+// using the recovered Raft applied index so a lagging replica's WAL or static
+// seed addresses never overwrite newer authoritative routes or resurrect peers
+// removed at a higher Raft index.
+func (l *Loglet) syncRecoveredPeerRoutes(
+	localNodeID uint64,
+	recoveredIdx uint64,
+	confState *raftpb.ConfState,
+	memberAddrs map[uint64]string,
+	pu PeerUpdater,
+	isScoped bool,
+) {
+	l.peerRouteMu.Lock()
+	defer l.peerRouteMu.Unlock()
+
+	delete(l.cleanedRouteNodes, localNodeID)
+	if l.committedRoutes == nil {
+		l.committedRoutes = make(map[uint64]string)
+	}
+	if l.committedRouteIndex == nil {
+		l.committedRouteIndex = make(map[uint64]uint64)
+	}
+	var applied map[uint64]string
+	if pu != nil {
+		applied = l.appliedRoutesForNodeLocked(localNodeID)
+	}
+
+	synced := make(map[uint64]struct{}, len(memberAddrs))
+	for _, id := range slices.Sorted(maps.Keys(memberAddrs)) {
+		addr := memberAddrs[id]
+		if id == localNodeID {
+			continue
+		}
+		synced[id] = struct{}{}
+		l.clearPendingSeedRouteLocked(localNodeID, id)
+		if committedIdx := l.committedRouteIndex[id]; committedIdx > 0 && recoveredIdx < committedIdx {
+			l.convergeStalePeerRouteLocked(localNodeID, id, pu, isScoped)
+			continue
+		}
+		if addr == "" {
+			if pu != nil {
+				applied[id] = addr
+			}
+			continue
+		}
+		if recoveredIdx > 0 {
+			l.committedRouteIndex[id] = recoveredIdx
+		}
+		l.committedRoutes[id] = addr
+		delete(l.provisionalRoutes, id)
+		if pu != nil {
+			if err := pu.AddPeer(id, addr); err == nil {
+				applied[id] = addr
+				l.recordScopedPeerLocked(localNodeID, id, pu, isScoped)
+			} else {
+				l.peerRouteRetryPending.Store(true)
+			}
+		}
+	}
+
+	for _, id := range slices.Sorted(maps.Keys(l.seedPeerAddrs)) {
+		addr := l.seedPeerAddrs[id]
+		if id == localNodeID || addr == "" {
+			continue
+		}
+		if _, ok := synced[id]; ok {
+			continue
+		}
+		inCS := isMemberInConfState(confState, id)
+		if !l.join && !inCS {
+			continue
+		}
+		// Seed addresses are static config fallbacks (index 0) and must never
+		// overwrite consensus-indexed routes or removal tombstones.
+		if l.committedRouteIndex[id] > 0 {
+			l.clearPendingSeedRouteLocked(localNodeID, id)
+			l.convergeStalePeerRouteLocked(localNodeID, id, pu, isScoped)
+			continue
+		}
+		if inCS {
+			l.committedRoutes[id] = addr
+		}
+		if pu != nil {
+			if err := pu.AddPeer(id, addr); err == nil {
+				l.recordScopedPeerLocked(localNodeID, id, pu, isScoped)
+				if inCS {
+					applied[id] = addr
+				}
+			} else if inCS {
+				l.peerRouteRetryPending.Store(true)
+			} else {
+				if l.pendingSeedRoutes == nil {
+					l.pendingSeedRoutes = make(map[uint64]map[uint64]string)
+				}
+				if l.pendingSeedRoutes[localNodeID] == nil {
+					l.pendingSeedRoutes[localNodeID] = make(map[uint64]string)
+				}
+				l.pendingSeedRoutes[localNodeID][id] = addr
+				l.peerRouteRetryPending.Store(true)
+			}
+		}
+	}
+
+	// If this replica recovered a strictly newer committed ConfState in which a
+	// previously recorded peer is no longer a member, advance its removal
+	// tombstone and clear its route.
+	if recoveredIdx > 0 && (len(confState.GetVoters()) > 0 || len(confState.GetLearners()) > 0) {
+		for _, id := range slices.Sorted(maps.Keys(l.committedRoutes)) {
+			if id == localNodeID || isMemberInConfState(confState, id) {
+				continue
+			}
+			if recoveredIdx <= l.committedRouteIndex[id] {
+				continue
+			}
+			l.committedRouteIndex[id] = recoveredIdx
+			delete(l.committedRoutes, id)
+			l.clearPendingSeedRouteLocked(localNodeID, id)
+			if _, hasProv := l.provisionalRoutes[id]; hasProv {
+				continue
+			}
+			if pu == nil {
+				if applied != nil {
+					delete(applied, id)
+				}
+				continue
+			}
+			if err := pu.RemovePeer(id); err == nil {
+				delete(applied, id)
+				if isScoped {
+					l.clearScopedPeerLocked(localNodeID, id)
+				}
+			} else {
+				if _, ok := applied[id]; !ok {
+					applied[id] = ""
+				}
+				l.peerRouteRetryPending.Store(true)
+			}
+		}
+	}
+
+	if l.allUpdatersConvergedLocked() {
+		l.peerRouteRetryPending.Store(false)
+	}
+}
+
 func (l *Loglet) reconcileCommittedPeerRoutes(selfNodeID uint64, pu PeerUpdater, isScoped bool) {
 	if pu == nil || !l.peerRouteRetryPending.Load() {
 		return

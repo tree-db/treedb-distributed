@@ -1111,3 +1111,327 @@ func TestSafekeeper_ConfChange_OutOfOrderReplicaCommitIndexDoesNotClobberRoute(t
 		}
 	})
 }
+
+func TestSafekeeper_ConfChange_LaggingRestartPreservesAuthoritativeRoutesAndTombstones(t *testing.T) {
+	waitApplied := func(t *testing.T, sk *Loglet, nodeID, wantIdx uint64) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			sk.nodesMu.RLock()
+			b := sk.nodes[nodeID]
+			sk.nodesMu.RUnlock()
+			if b != nil && b.appliedIndex.Load() >= wantIdx {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for node %d appliedIndex >= %d", nodeID, wantIdx)
+	}
+
+	t.Run("restart_lagging_wal_old_addr_preserves_newer_route_and_index", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		pu := newMockPeerUpdater()
+		tr := NewMemoryTransport(901)
+		baseDir := t.TempDir()
+		sk, err := NewClusterLoglet(Config{
+			PartitionID:   "cc-restart-lag-addr",
+			Epoch:         1,
+			NodeIDs:       []uint64{1, 2, 3},
+			PeerAddrs:     map[uint64]string{1: "127.0.0.1:65001", 2: "127.0.0.1:65002", 3: "127.0.0.1:65003"},
+			PeerUpdater:   pu,
+			Transport:     tr,
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			WALFactory: func(id uint64) WALStore {
+				w, err := OpenDiskWALStore(filepath.Join(baseDir, fmt.Sprintf("node-%d", id)), DiskWALOptions{DisableSync: true})
+				if err != nil {
+					t.Fatalf("OpenDiskWALStore(%d): %v", id, err)
+				}
+				return w
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet: %v", err)
+		}
+		defer func() { _ = sk.Close() }()
+
+		leadID, err := sk.WaitLeader(ctx)
+		if err != nil {
+			t.Fatalf("WaitLeader: %v", err)
+		}
+		lagID := uint64(1)
+		if lagID == leadID {
+			lagID = 2
+		}
+
+		const (
+			peerID = uint64(4)
+			addrA  = "127.0.0.1:65104"
+			addrB  = "127.0.0.1:65204"
+		)
+
+		// Commit AddLearner(4, addrA) and ensure lagID durably applies it to WAL.
+		if err := sk.AddLearner(ctx, peerID, addrA); err != nil {
+			t.Fatalf("AddLearner(addrA): %v", err)
+		}
+		sk.peerRouteMu.Lock()
+		idxA := sk.committedRouteIndex[peerID]
+		sk.peerRouteMu.Unlock()
+		if idxA == 0 {
+			t.Fatalf("expected non-zero committedRouteIndex[%d] after AddLearner(addrA)", peerID)
+		}
+		waitApplied(t, sk, lagID, idxA)
+
+		// Freeze lagID's WAL at idxA (containing addrA).
+		if err := sk.KillNode(lagID); err != nil {
+			t.Fatalf("KillNode(%d): %v", lagID, err)
+		}
+
+		// Remaining 2-node quorum updates peer 4 to addrB at idxB > idxA.
+		if err := sk.AddLearner(ctx, peerID, addrB); err != nil {
+			t.Fatalf("AddLearner(addrB): %v", err)
+		}
+		sk.peerRouteMu.Lock()
+		idxB := sk.committedRouteIndex[peerID]
+		gotRouteBefore := sk.committedRoutes[peerID]
+		sk.peerRouteMu.Unlock()
+		if idxB <= idxA || gotRouteBefore != addrB {
+			t.Fatalf("before restart: route=%q idx=%d (idxA=%d), want (%q, >%d)", gotRouteBefore, idxB, idxA, addrB, idxA)
+		}
+
+		// Simulate a replica having installed an even higher snapshot (e.g. index idxB+10)
+		// carrying addrB: lagging restart MUST keep addrB and idxB+10 intact so
+		// live catch-up of idxB never leaves a stale address paired with the newer index.
+		snapIdx := idxB + 10
+		sk.peerRouteMu.Lock()
+		sk.committedRouteIndex[peerID] = snapIdx
+		sk.peerRouteMu.Unlock()
+
+		// Restart lagID: its WAL holds stale addrA@idxA < snapIdx.
+		if err := sk.RestartNode(lagID); err != nil {
+			t.Fatalf("RestartNode(%d): %v", lagID, err)
+		}
+		sk.peerRouteMu.Lock()
+		gotRouteAfter := sk.committedRoutes[peerID]
+		gotIdxAfter := sk.committedRouteIndex[peerID]
+		sk.peerRouteMu.Unlock()
+		if gotRouteAfter != addrB {
+			t.Fatalf("lagging RestartNode downgraded committedRoutes[%d] = %q, want %q", peerID, gotRouteAfter, addrB)
+		}
+		if gotIdxAfter != snapIdx {
+			t.Fatalf("lagging RestartNode changed committedRouteIndex[%d] = %d, want %d", peerID, gotIdxAfter, snapIdx)
+		}
+		if gotPU, ok := pu.get(peerID); !ok || gotPU != addrB {
+			t.Fatalf("lagging RestartNode clobbered PeerUpdater route for peer %d: got (%q, %v), want (%q, true)", peerID, gotPU, ok, addrB)
+		}
+
+		// Wait for lagID to catch up via live Raft replication and re-verify addrB survives.
+		waitApplied(t, sk, lagID, idxB)
+		if gotPU, ok := pu.get(peerID); !ok || gotPU != addrB {
+			t.Fatalf("after catch-up: PeerUpdater route for peer %d = (%q, %v), want (%q, true)", peerID, gotPU, ok, addrB)
+		}
+	})
+
+	t.Run("restart_lagging_wal_and_seed_preserve_removal_tombstones", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		pu := newMockPeerUpdater()
+		tr := NewMemoryTransport(902)
+		baseDir := t.TempDir()
+		sk, err := NewClusterLoglet(Config{
+			PartitionID: "cc-restart-lag-tombstone",
+			Epoch:       1,
+			NodeIDs:     []uint64{1, 2, 3, 4},
+			PeerAddrs: map[uint64]string{
+				1: "127.0.0.1:65301",
+				2: "127.0.0.1:65302",
+				3: "127.0.0.1:65303",
+				4: "127.0.0.1:65304",
+			},
+			PeerUpdater:   pu,
+			Transport:     tr,
+			TickInterval:  10 * time.Millisecond,
+			ElectionTick:  8,
+			HeartbeatTick: 1,
+			WALFactory: func(id uint64) WALStore {
+				w, err := OpenDiskWALStore(filepath.Join(baseDir, fmt.Sprintf("node-%d", id)), DiskWALOptions{DisableSync: true})
+				if err != nil {
+					t.Fatalf("OpenDiskWALStore(%d): %v", id, err)
+				}
+				return w
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClusterLoglet: %v", err)
+		}
+		defer func() { _ = sk.Close() }()
+
+		leadID, err := sk.WaitLeader(ctx)
+		if err != nil {
+			t.Fatalf("WaitLeader: %v", err)
+		}
+		var followers []uint64
+		for _, id := range []uint64{1, 2, 3, 4} {
+			if id != leadID {
+				followers = append(followers, id)
+			}
+		}
+		lagID := followers[0]
+		seedRemovedID := followers[1]
+		const learnerID = uint64(5)
+		const learnerAddr = "127.0.0.1:65305"
+
+		// Add learner 5 and wait for lagID to apply it to WAL.
+		if err := sk.AddLearner(ctx, learnerID, learnerAddr); err != nil {
+			t.Fatalf("AddLearner(5): %v", err)
+		}
+		sk.peerRouteMu.Lock()
+		idxAdd := sk.committedRouteIndex[learnerID]
+		sk.peerRouteMu.Unlock()
+		waitApplied(t, sk, lagID, idxAdd)
+
+		// Freeze lagID's WAL while it still has learner 5 (in memberAddrs) and
+		// seedRemovedID (in confState + seedPeerAddrs).
+		if err := sk.KillNode(lagID); err != nil {
+			t.Fatalf("KillNode(%d): %v", lagID, err)
+		}
+
+		// Remaining 3-of-4 quorum removes both learner 5 and seed-only voter seedRemovedID.
+		if err := sk.RemoveNode(ctx, learnerID); err != nil {
+			t.Fatalf("RemoveNode(%d): %v", learnerID, err)
+		}
+		if err := sk.RemoveNode(ctx, seedRemovedID); err != nil {
+			t.Fatalf("RemoveNode(%d): %v", seedRemovedID, err)
+		}
+		sk.peerRouteMu.Lock()
+		remLearnerIdx := sk.committedRouteIndex[learnerID]
+		remSeedIdx := sk.committedRouteIndex[seedRemovedID]
+		sk.peerRouteMu.Unlock()
+		if remLearnerIdx <= idxAdd {
+			t.Fatalf("expected committedRouteIndex[%d] (%d) > idxAdd (%d)", learnerID, remLearnerIdx, idxAdd)
+		}
+		if remSeedIdx == 0 {
+			t.Fatalf("expected non-zero committedRouteIndex[%d] after RemoveNode", seedRemovedID)
+		}
+		if _, ok := pu.get(learnerID); ok {
+			t.Fatalf("expected learner %d removed from PeerUpdater before restart", learnerID)
+		}
+		if _, ok := pu.get(seedRemovedID); ok {
+			t.Fatalf("expected seed peer %d removed from PeerUpdater before restart", seedRemovedID)
+		}
+
+		// Restart lagID: neither WAL memberAddrs nor seedPeerAddrs may resurrect
+		// the removed peers or overwrite their tombstones.
+		if err := sk.RestartNode(lagID); err != nil {
+			t.Fatalf("RestartNode(%d): %v", lagID, err)
+		}
+		sk.peerRouteMu.Lock()
+		_, hasLearnerRoute := sk.committedRoutes[learnerID]
+		_, hasSeedRoute := sk.committedRoutes[seedRemovedID]
+		gotLearnerIdx := sk.committedRouteIndex[learnerID]
+		gotSeedIdx := sk.committedRouteIndex[seedRemovedID]
+		sk.peerRouteMu.Unlock()
+		if hasLearnerRoute {
+			t.Fatalf("lagging RestartNode resurrected committedRoutes[%d]", learnerID)
+		}
+		if hasSeedRoute {
+			t.Fatalf("lagging RestartNode resurrected committedRoutes[%d] from seedPeerAddrs", seedRemovedID)
+		}
+		if gotLearnerIdx != remLearnerIdx || gotSeedIdx != remSeedIdx {
+			t.Fatalf("tombstone indices regressed: learner %d->%d, seed %d->%d",
+				remLearnerIdx, gotLearnerIdx, remSeedIdx, gotSeedIdx)
+		}
+		if got, ok := pu.get(learnerID); ok {
+			t.Fatalf("lagging RestartNode resurrected learner %d on PeerUpdater: %q", learnerID, got)
+		}
+		if got, ok := pu.get(seedRemovedID); ok {
+			t.Fatalf("lagging RestartNode resurrected seed peer %d on PeerUpdater: %q", seedRemovedID, got)
+		}
+
+		// Wait for lagID to catch up and re-verify both stay removed.
+		waitApplied(t, sk, lagID, remSeedIdx)
+		if got, ok := pu.get(learnerID); ok {
+			t.Fatalf("after catch-up: learner %d resurrected on PeerUpdater: %q", learnerID, got)
+		}
+		if got, ok := pu.get(seedRemovedID); ok {
+			t.Fatalf("after catch-up: seed peer %d resurrected on PeerUpdater: %q", seedRemovedID, got)
+		}
+	})
+
+	t.Run("scoped_updater_sync_recovered_and_newer_departed_tombstone", func(t *testing.T) {
+		u2 := newMockPeerUpdater()
+		const (
+			addrA    = "127.0.0.1:65404"
+			addrB    = "127.0.0.1:65504"
+			provAddr = "127.0.0.1:65605"
+		)
+		l := &Loglet{
+			seedPeerAddrs: map[uint64]string{
+				3: "127.0.0.1:65403",
+			},
+			committedRoutes: map[uint64]string{
+				4: addrB, // newer authoritative route at index 20
+				6: "127.0.0.1:65406",
+			},
+			committedRouteIndex: map[uint64]uint64{
+				3: 18, // removal tombstone for seed peer 3 at index 18
+				4: 20, // newer route for peer 4 at index 20
+				5: 19, // removal tombstone for peer 5 (with active provisional route below)
+				6: 10, // older route for peer 6 at index 10 (departed in restarted WAL at index 15)
+			},
+			appliedRoutesByNode:  map[uint64]map[uint64]string{},
+			scopedUpdaters:       make(map[uint64]PeerUpdater),
+			scopedInstalledPeers: make(map[uint64]map[uint64]struct{}),
+			cleanedRouteNodes:    make(map[uint64]struct{}),
+			provisionalRoutes: map[uint64]provisionalPeerRoute{
+				5: {opID: 99, addr: provAddr},
+			},
+		}
+		_ = u2.AddPeer(3, "127.0.0.1:65403")
+		_ = u2.AddPeer(5, provAddr)
+		_ = u2.AddPeer(6, "127.0.0.1:65406")
+
+		// Replica 2 restarts with recoveredIdx=15:
+		// - peer 4 has stale addrA (15 < 20) -> scoped u2 must converge to addrB
+		// - peer 5 has stale addr (15 < 19) -> removal tombstone, but provisionalRoutes[5] must be preserved!
+		// - seed peer 3 is in confState, but tombstone at 18 > 0 -> scoped u2 must remove peer 3
+		// - peer 6 is NOT in confState at recoveredIdx=15 (> 10) -> must advance tombstone and remove peer 6!
+		l.syncRecoveredPeerRoutes(
+			2,
+			15,
+			&raftpb.ConfState{Voters: []uint64{1, 2, 3, 4, 5}},
+			map[uint64]string{4: addrA, 5: "127.0.0.1:65405"},
+			u2,
+			true,
+		)
+
+		if got, ok := l.committedRoutes[4]; !ok || got != addrB || l.committedRouteIndex[4] != 20 {
+			t.Fatalf("peer 4 authoritative state clobbered: route=(%q, %v) idx=%d", got, ok, l.committedRouteIndex[4])
+		}
+		if got, ok := u2.get(4); !ok || got != addrB {
+			t.Fatalf("scoped u2 did not converge peer 4 to authoritative %q: got (%q, %v)", addrB, got, ok)
+		}
+		if _, ok := l.committedRoutes[3]; ok {
+			t.Fatalf("seed peer 3 tombstone was resurrected")
+		}
+		if got, ok := u2.get(3); ok {
+			t.Fatalf("scoped u2 did not remove tombstoned seed peer 3: got %q", got)
+		}
+		if prov, ok := l.provisionalRoutes[5]; !ok || prov.addr != provAddr {
+			t.Fatalf("active provisionalRoutes[5] clobbered: got (%+v, %v)", prov, ok)
+		}
+		if got, ok := u2.get(5); !ok || got != provAddr {
+			t.Fatalf("scoped u2 clobbered provisional route for peer 5: got (%q, %v)", got, ok)
+		}
+		if _, ok := l.committedRoutes[6]; ok || l.committedRouteIndex[6] != 15 {
+			t.Fatalf("departed peer 6 not tombstoned at recoveredIdx 15: hasRoute=%v idx=%d", ok, l.committedRouteIndex[6])
+		}
+		if got, ok := u2.get(6); ok {
+			t.Fatalf("scoped u2 did not remove departed peer 6: got %q", got)
+		}
+	})
+}

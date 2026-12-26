@@ -2931,64 +2931,7 @@ func (l *Loglet) startNodeLocked(ctx context.Context, nodeID uint64, wal WALStor
 	// Sync known remote peer addresses (consensus addresses taking precedence
 	// over local seed fallback addresses) into PeerUpdater on startup / restart.
 	if !g.evicted {
-		l.peerRouteMu.Lock()
-		delete(l.cleanedRouteNodes, nodeID)
-		var applied map[uint64]string
-		if nodePeerUpdater != nil {
-			applied = l.appliedRoutesForNodeLocked(nodeID)
-		}
-		synced := make(map[uint64]struct{})
-		for id, addr := range g.memberAddrs {
-			if id == nodeID {
-				continue
-			}
-			l.committedRoutes[id] = addr
-			if nodePeerUpdater != nil {
-				if addr == "" {
-					applied[id] = addr
-				} else if err := nodePeerUpdater.AddPeer(id, addr); err == nil {
-					applied[id] = addr
-					l.recordScopedPeerLocked(nodeID, id, nodePeerUpdater, nodePeerUpdaterScoped)
-				} else {
-					l.peerRouteRetryPending.Store(true)
-				}
-			}
-			synced[id] = struct{}{}
-		}
-		for id, addr := range l.seedPeerAddrs {
-			if id == nodeID || addr == "" {
-				continue
-			}
-			if _, ok := synced[id]; ok {
-				continue
-			}
-			if l.join || isMemberInConfState(g.confState, id) {
-				inCS := isMemberInConfState(g.confState, id)
-				if inCS {
-					l.committedRoutes[id] = addr
-				}
-				if nodePeerUpdater != nil {
-					if err := nodePeerUpdater.AddPeer(id, addr); err == nil {
-						l.recordScopedPeerLocked(nodeID, id, nodePeerUpdater, nodePeerUpdaterScoped)
-						if inCS {
-							applied[id] = addr
-						}
-					} else if inCS {
-						l.peerRouteRetryPending.Store(true)
-					} else {
-						if l.pendingSeedRoutes == nil {
-							l.pendingSeedRoutes = make(map[uint64]map[uint64]string)
-						}
-						if l.pendingSeedRoutes[nodeID] == nil {
-							l.pendingSeedRoutes[nodeID] = make(map[uint64]string)
-						}
-						l.pendingSeedRoutes[nodeID][id] = addr
-						l.peerRouteRetryPending.Store(true)
-					}
-				}
-			}
-		}
-		l.peerRouteMu.Unlock()
+		l.syncRecoveredPeerRoutes(nodeID, g.appliedIndex, g.confState, g.memberAddrs, nodePeerUpdater, nodePeerUpdaterScoped)
 	}
 
 	binding := &skNodeBinding{
