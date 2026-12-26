@@ -2414,4 +2414,25 @@ func TestPGWire_DistributedSQLConnector_OrderByTypedColumns(t *testing.T) {
 	assertSlice("multi-col grp DESC, score ASC",
 		queryIDs(`SELECT id FROM sort_multi ORDER BY grp DESC, score ASC`),
 		[]string{"4", "5", "6", "3", "1", "2"})
+
+	// Unsupported trailing clauses after ORDER BY must fail closed (never silently discarded).
+	for _, badOrder := range []string{
+		`SELECT id FROM sort_multi ORDER BY id LIMIT 1`,
+		`SELECT id FROM sort_multi ORDER BY id ASC LIMIT 1`,
+		`SELECT id FROM sort_multi ORDER BY id NULLS FIRST`,
+	} {
+		_, qerr := db.QueryContext(ctx, badOrder)
+		assertDriverSQLState(t, qerr, pgwire.SQLStateSyntaxError, "unsupported trailing clause: "+badOrder)
+	}
+
+	// CLONE DATABASE must be rejected inside a read-write transaction block with SQLSTATE 25001.
+	rwTx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelSerializable})
+	if err != nil {
+		t.Fatalf("BeginTx RW for CLONE DATABASE check: %v", err)
+	}
+	_, cloneExecErr := rwTx.ExecContext(ctx, `CLONE DATABASE prod TO staging AS OF SYSTEM TIME '2026-01-01T00:00:00Z'`)
+	assertDriverSQLState(t, cloneExecErr, "25001", "CLONE DATABASE inside RW tx (Exec)")
+	_, cloneQueryErr := rwTx.QueryContext(ctx, `CLONE DATABASE prod TO staging AS OF SYSTEM TIME '2026-01-01T00:00:00Z'`)
+	assertDriverSQLState(t, cloneQueryErr, "25001", "CLONE DATABASE inside RW tx (Query)")
+	_ = rwTx.Rollback()
 }

@@ -762,17 +762,29 @@ func (f *promotionTestClockSource) NowUnixNano() (int64, int64, bool) {
 }
 
 type memTestLoglet struct {
-	mu          sync.Mutex
-	partitionID string
-	epoch       uint64
-	records     []virtuallog.Record
-	sealed      bool
-	closed      bool
+	mu           sync.Mutex
+	partitionID  string
+	epoch        uint64
+	term         atomic.Uint64
+	beforeAppend func()
+	records      []virtuallog.Record
+	sealed       bool
+	closed       bool
+}
+
+func (m *memTestLoglet) currentTerm() uint64 {
+	if t := m.term.Load(); t > 0 {
+		return t
+	}
+	return 1
 }
 
 func (m *memTestLoglet) Tier() virtuallog.Tier { return virtuallog.TierHotSafekeeper }
 func (m *memTestLoglet) Epoch() uint64         { return m.epoch }
 func (m *memTestLoglet) Append(_ context.Context, env replication.CommandEnvelope) (replication.Watermark, error) {
+	if m.beforeAppend != nil {
+		m.beforeAppend()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -782,7 +794,7 @@ func (m *memTestLoglet) Append(_ context.Context, env replication.CommandEnvelop
 		return replication.Watermark{}, virtuallog.ErrEpochSealed
 	}
 	idx := uint64(len(m.records) + 1)
-	wm := replication.Watermark{PartitionID: m.partitionID, Epoch: m.epoch, Index: idx, Term: 1}
+	wm := replication.Watermark{PartitionID: m.partitionID, Epoch: m.epoch, Index: idx, Term: m.currentTerm()}
 	m.records = append(m.records, virtuallog.Record{
 		Watermark:      wm,
 		IdempotencyKey: env.IdempotencyKey,
@@ -817,7 +829,7 @@ func (m *memTestLoglet) Seal(_ context.Context) (uint64, error) {
 func (m *memTestLoglet) Watermark(_ context.Context) (replication.Watermark, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return replication.Watermark{PartitionID: m.partitionID, Epoch: m.epoch, Index: uint64(len(m.records)), Term: 1}, nil
+	return replication.Watermark{PartitionID: m.partitionID, Epoch: m.epoch, Index: uint64(len(m.records)), Term: m.currentTerm()}, nil
 }
 func (m *memTestLoglet) LinearizableWatermark(ctx context.Context) (replication.Watermark, error) {
 	return m.Watermark(ctx)
@@ -902,7 +914,7 @@ func TestReplicatedTxnStore_PromotionFloorCoversClockUncertainty(t *testing.T) {
 
 	// Promote leader A while its physical clock still lags B by 150ms.
 	leaderTerm.Store(3)
-	if _, _, _, _, err := rsA.ensureLeaderReadyForWrite(ctx, hostA); err != nil {
+	if _, _, _, _, _, err := rsA.ensureLeaderReadyForWrite(ctx, hostA); err != nil {
 		t.Fatalf("ensureLeaderReadyForWrite A: %v", err)
 	}
 
@@ -943,7 +955,7 @@ func TestReplicatedTxnStore_PromotionFloorCoversClockUncertainty(t *testing.T) {
 	// Verify repeated rapid promotions do NOT compound +MaxOffset past PhysicalNow() + MaxOffset.
 	_, _ = clkA.Update(gotFloor)
 	leaderTerm.Store(5)
-	if _, _, _, _, err := rsA.ensureLeaderReadyForWrite(ctx, hostA); err != nil {
+	if _, _, _, _, _, err := rsA.ensureLeaderReadyForWrite(ctx, hostA); err != nil {
 		t.Fatalf("second ensureLeaderReadyForWrite A: %v", err)
 	}
 	gotFloor2 := rsA.ReadTSCacheLowWater(partID)
@@ -1151,5 +1163,234 @@ func TestReplicatedTxnStore_ExecuteScanSpanPagePagination(t *testing.T) {
 		if !bytes.Equal(paged[i].Key, full[i].Key) || !bytes.Equal(paged[i].Value, full[i].Value) {
 			t.Fatalf("entry %d mismatch: got (%q,%d) want (%q,%d)", i, paged[i].Key, len(paged[i].Value), full[i].Key, len(full[i].Value))
 		}
+	}
+}
+
+// TestReplicatedTxnStore_RaftTermChangeRejectsStaleCacheProposal verifies that:
+//  1. Apply deterministically rejects an envelope with ExpectedTerm=3 committed
+//     at env.Watermark.Term=5 without mutating KV state.
+//  2. When leadership moves A (term 3) -> B (serves read) -> A (term 5) AFTER
+//     ReadTSCache validation and BEFORE Raft commit, ExecuteStageIntentBatch
+//     and ExecuteCommitSingleRange re-prime ReadTSCache at term 5 and retry
+//     instead of committing a stale-validated write under the old term.
+func TestReplicatedTxnStore_RaftTermChangeRejectsStaleCacheProposal(t *testing.T) {
+	ctx := context.Background()
+	const maxOffset = 250 * time.Millisecond
+	baseWall := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC).UnixNano()
+
+	src := &promotionTestClockSource{uncertaintyNano: int64(maxOffset)}
+	src.wallNano.Store(baseWall)
+	clk, err := hlc.NewClock(hlc.Config{Source: src, MaxOffset: maxOffset})
+	if err != nil {
+		t.Fatalf("NewClock: %v", err)
+	}
+
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-term-fence")))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const partID = "range-1"
+	bounds := replication.RangeBounds{}
+	var liveTerm atomic.Uint64
+	liveTerm.Store(3)
+
+	rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB:    db,
+		Clock: clk,
+		BoundsForPartition: func(pid string) (replication.RangeBounds, bool) {
+			return bounds, pid == partID
+		},
+		IsLocalLeader: func(pid string) (bool, uint64) {
+			return pid == partID, liveTerm.Load()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore: %v", err)
+	}
+
+	// 1. Direct Apply test: ExpectedTerm=3 committed at Watermark.Term=5 MUST
+	//    return ErrLeaderTermChanged without mutating MVCC or intents.
+	ts0 := hlc.Timestamp{WallTime: baseWall + int64(maxOffset) + int64(time.Millisecond)}
+	directKey := []byte("term/direct")
+	directPayload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
+		Op:           ReplicatedOpCommitSingleRange,
+		NowTS:        ts0,
+		ExpectedTerm: 3,
+		Txn:          &TxnRecord{ID: TxnID{0xE1}, AnchorKey: directKey, Isolation: IsolationSerializable, ReadTS: ts0, CommitTS: ts0},
+		Intents:      []WriteIntent{{TxnID: TxnID{0xE1}, AnchorKey: directKey, Key: directKey, Value: []byte("must-not-commit"), Op: IntentPut}},
+	})
+	if err != nil {
+		t.Fatalf("encode direct cmd: %v", err)
+	}
+	resp, err := rs.Apply(nil, replication.CommandEnvelope{
+		Watermark: replication.Watermark{PartitionID: partID, Epoch: 1, Index: 1, Term: 5},
+		Payload:   directPayload,
+	})
+	if err != nil {
+		t.Fatalf("Apply mismatched term returned fatal error: %v", err)
+	}
+	out, err := decodeReplicatedOutcome(resp)
+	if err != nil || !errors.Is(DecodeTxnError(out.Err), ErrLeaderTermChanged) {
+		t.Fatalf("Apply mismatched term outcome = (%+v, %v), want ErrLeaderTermChanged", out, err)
+	}
+	if _, found, rerr := rs.IntentStore().ReadKey(ctx, &TxnRecord{ReadTS: nextMVCCSafeTimestamp(ts0)}, directKey); rerr != nil || found {
+		t.Fatalf("mismatched term mutated KV state: found=%v err=%v", found, rerr)
+	}
+
+	// 2. Live PartitionHost test: prime A at term 3, then inject a simulated
+	//    A (term 3) -> B (reads at baseWall+400ms) -> A (term 5) transition
+	//    RIGHT before Raft Append! ExecuteStageIntentBatch must NOT commit at
+	//    old CommitTS; it must catch ErrLeaderTermChanged, re-prime ReadTSCache
+	//    at term 5 (advancing floor past B's read), and return CommitTSBumpedError!
+	var flipped atomic.Bool
+	loglet := &memTestLoglet{partitionID: partID, epoch: 1}
+	loglet.term.Store(3)
+	loglet.beforeAppend = func() {
+		if flipped.CompareAndSwap(false, true) {
+			// Advance physical clock by 100ms and Raft term 3 -> 5 right before Append.
+			src.wallNano.Store(baseWall + int64(100*time.Millisecond))
+			loglet.term.Store(5)
+			liveTerm.Store(5)
+		}
+	}
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "node-a",
+		SharedDB:    db,
+		RangeBounds: &bounds,
+		Loglet:      loglet,
+		ApplyFunc:   rs.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	if _, _, _, _, _, err := rs.ensureLeaderReadyForWrite(ctx, host); err != nil {
+		t.Fatalf("initial prime term 3: %v", err)
+	}
+	floorTerm3 := rs.ReadTSCacheLowWater(partID)
+	staleCommitTS := nextMVCCSafeTimestamp(floorTerm3) // valid at term 3, stale after term 5 re-prime!
+	stageKey := []byte("term/stage")
+	stageID := TxnID{0xE2}
+	_, stageErr := rs.ExecuteStageIntentBatch(ctx, host, nil, &TxnRecord{
+		ID:            stageID,
+		AnchorKey:     stageKey,
+		State:         TxnStaging,
+		Isolation:     IsolationSerializable,
+		Epoch:         1,
+		ReadTS:        staleCommitTS,
+		CommitTS:      staleCommitTS,
+		LastHeartbeat: staleCommitTS,
+		Participants:  [][]byte{stageKey},
+	}, []WriteIntent{{TxnID: stageID, AnchorKey: stageKey, Key: stageKey, Value: []byte("v"), Op: IntentPut}}, true)
+
+	var bumpErr *CommitTSBumpedError
+	if !errors.As(stageErr, &bumpErr) {
+		t.Fatalf("ExecuteStageIntentBatch across term 3->5 flip: expected CommitTSBumpedError after re-priming term 5, got %v", stageErr)
+	}
+	floorTerm5 := rs.ReadTSCacheLowWater(partID)
+	if !staleCommitTS.Less(floorTerm5) || !staleCommitTS.Less(bumpErr.MinCommitTS) {
+		t.Fatalf("expected term-5 re-primed floor (%s) and MinCommitTS (%s) > staleCommitTS (%s)", floorTerm5, bumpErr.MinCommitTS, staleCommitTS)
+	}
+}
+
+// TestReplicatedTxnStore_CommitSingleRangeTimestampBumpRetryDoesNotReplayCachedBump
+// verifies that when a 1PC commit with remote reads hits CommitTSBumpedError
+// inside Apply (caching the bump under the first proposal's idempotency key),
+// retrying ExecuteCommitSingleRange with the SAME TxnID and Epoch but the
+// bumped CommitTS uses a distinct idempotency key and commits cleanly.
+func TestReplicatedTxnStore_CommitSingleRangeTimestampBumpRetryDoesNotReplayCachedBump(t *testing.T) {
+	ctx := context.Background()
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-1pc-bump")))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const partID = "range-1"
+	bounds := replication.RangeBounds{}
+	rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB: db,
+		BoundsForPartition: func(pid string) (replication.RangeBounds, bool) {
+			return bounds, pid == partID
+		},
+		IsLocalLeader: func(pid string) (bool, uint64) {
+			return pid == partID, 1
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore: %v", err)
+	}
+
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "node-1",
+		SharedDB:    db,
+		RangeBounds: &bounds,
+		Loglet:      &memTestLoglet{partitionID: partID, epoch: 1},
+		ApplyFunc:   rs.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	// Seed key k1 at an MVCC timestamp > initial ReadTSCache floor, then have
+	// txn2 start at ReadTS == seedTS (same timestamp, no conflict with ReadTSCache!)
+	// and attempt 1PC with hasRemoteReads=true. Inside Apply, MVCC equal-TS
+	// raises effCommitTS > readTS and returns CommitTSBumpedError (cached in
+	// StateApplier's idempotency table!).
+	if _, _, _, _, _, err := rs.ensureLeaderReadyForWrite(ctx, host); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+	key := []byte("bump/k1")
+	seedTS := nextMVCCSafeTimestamp(rs.ReadTSCacheLowWater(partID))
+	seedID := TxnID{0xF1}
+	committedSeedTS, err := rs.ExecuteCommitSingleRange(ctx, host, nil, &TxnRecord{
+		ID: seedID, AnchorKey: key, Isolation: IsolationSerializable, ReadTS: seedTS, CommitTS: seedTS,
+	}, []WriteIntent{{TxnID: seedID, AnchorKey: key, Key: key, Value: []byte("v1"), Op: IntentPut}}, nil, nil, false)
+	if err != nil {
+		t.Fatalf("seed commit: %v", err)
+	}
+
+	txn2ID := TxnID{0xF2}
+	rec2 := &TxnRecord{
+		ID:           txn2ID,
+		AnchorKey:    key,
+		Isolation:    IsolationSerializable,
+		Epoch:        1,
+		ReadTS:       committedSeedTS,
+		CommitTS:     committedSeedTS,
+		Participants: [][]byte{[]byte("remote/read-key")},
+	}
+	writes2 := []WriteIntent{{TxnID: txn2ID, AnchorKey: key, Key: key, Value: []byte("v2"), Op: IntentPut}}
+
+	// Attempt 1: Apply sees latest.Timestamp == commitMVCC, raises effCommitTS,
+	// and returns CommitTSBumpedError because hasRemoteReads=true.
+	_, err = rs.ExecuteCommitSingleRange(ctx, host, nil, rec2, writes2, nil, nil, true)
+	var bumpErr *CommitTSBumpedError
+	if !errors.As(err, &bumpErr) {
+		t.Fatalf("attempt 1 expected CommitTSBumpedError, got %v", err)
+	}
+
+	// Attempt 2: CoordinatorTx refreshes remote reads (updating CommitTS AND
+	// LastHeartbeat to bumpErr.MinCommitTS without changing Epoch!) and retries.
+	// Must NOT replay the cached CommitTSBumpedError from Attempt 1!
+	rec2Retry := rec2.Clone()
+	rec2Retry.CommitTS = bumpErr.MinCommitTS
+	rec2Retry.LastHeartbeat = bumpErr.MinCommitTS
+	gotTS, err := rs.ExecuteCommitSingleRange(ctx, host, nil, &rec2Retry, writes2, nil, nil, true)
+	if err != nil {
+		t.Fatalf("attempt 2 after CommitTS bump failed (replayed cached bump?): %v", err)
+	}
+	if gotTS != bumpErr.MinCommitTS {
+		t.Fatalf("attempt 2 CommitTS = %s, want %s", gotTS, bumpErr.MinCommitTS)
+	}
+	val, found, err := rs.IntentStore().ReadKey(ctx, &TxnRecord{ReadTS: nextMVCCSafeTimestamp(gotTS)}, key)
+	if err != nil || !found || string(val) != "v2" {
+		t.Fatalf("read after attempt 2 = (%q, %v, %v), want (v2, true, nil)", val, found, err)
 	}
 }

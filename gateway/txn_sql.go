@@ -432,8 +432,14 @@ func (c *distributedSQLConn) resolveDurableSchema(ctx context.Context, target, _
 }
 
 func (c *distributedSQLConn) execCloneDatabaseDDL(ctx context.Context, query string, args []driver.NamedValue) error {
-	if c.activeTx != nil && c.activeTx.readOnly {
-		return tdbsql.ErrReadOnlyTransaction
+	if c.activeTx != nil {
+		if c.activeTx.readOnly {
+			return tdbsql.ErrReadOnlyTransaction
+		}
+		return &tdbsql.SQLStateError{
+			Code:    sqlStateActiveSQLTransaction,
+			Message: "CLONE DATABASE cannot run inside a transaction block",
+		}
 	}
 	if len(args) > 0 {
 		return &tdbsql.SQLStateError{

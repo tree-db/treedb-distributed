@@ -58,6 +58,13 @@ var replicatedTxnMagic = [4]byte{'T', 'X', 'N', 0x01}
 // RangeEpochMismatchError hint generation.
 var ErrOutOfRangeBounds = fmt.Errorf("txn: %w", replication.ErrOutOfRangeBounds)
 
+// ErrLeaderTermChanged indicates a write proposal validated against a range
+// primary's volatile ReadTSCache at ExpectedTerm was committed by Raft in a
+// different consensus term (e.g. after an A -> B -> A re-election). Apply
+// rejects it deterministically without mutating KV state so the primary
+// re-primes its ReadTSCache for the new term and retries.
+var ErrLeaderTermChanged = errors.New("txn: leader Raft term changed before commit")
+
 // ReplicatedTxnOp identifies the deterministic IntentStore mutation carried in
 // a Raft command envelope.
 type ReplicatedTxnOp uint8
@@ -93,6 +100,7 @@ type ReplicatedTxnCommand struct {
 	Key           []byte          `json:"key,omitempty"`
 	AnchorKey     []byte          `json:"anchor_key,omitempty"`
 	ExpectedEpoch uint32          `json:"expected_epoch,omitempty"`
+	ExpectedTerm  uint64          `json:"expected_term,omitempty"`
 	TTL           time.Duration   `json:"ttl,omitempty"`
 	FenceMissing  bool            `json:"fence_missing,omitempty"`
 }
@@ -108,21 +116,22 @@ type EncodedTxnError struct {
 }
 
 const (
-	errKindSerialization   = "serialization"
-	errKindWriteTooOld     = "write_too_old"
-	errKindReadRestart     = "read_restart"
-	errKindTxnAborted      = "txn_aborted"
-	errKindTxnWounded      = "txn_wounded"
-	errKindIntentConflict  = "intent_conflict"
-	errKindIntentPrevented = "intent_prevented"
-	errKindTxnNotFound     = "txn_not_found"
-	errKindInvalidRecord   = "invalid_record"
-	errKindInvalidConfig   = "invalid_config"
-	errKindCommitTSBumped  = "commit_ts_bumped"
-	errKindUncertaintyBump = "uncertainty_bump"
-	errKindRangeSplit      = "range_split"
-	errKindOutOfRange      = "out_of_range"
-	errKindGeneric         = "generic"
+	errKindSerialization     = "serialization"
+	errKindWriteTooOld       = "write_too_old"
+	errKindReadRestart       = "read_restart"
+	errKindTxnAborted        = "txn_aborted"
+	errKindTxnWounded        = "txn_wounded"
+	errKindIntentConflict    = "intent_conflict"
+	errKindIntentPrevented   = "intent_prevented"
+	errKindTxnNotFound       = "txn_not_found"
+	errKindInvalidRecord     = "invalid_record"
+	errKindInvalidConfig     = "invalid_config"
+	errKindCommitTSBumped    = "commit_ts_bumped"
+	errKindUncertaintyBump   = "uncertainty_bump"
+	errKindRangeSplit        = "range_split"
+	errKindOutOfRange        = "out_of_range"
+	errKindLeaderTermChanged = "leader_term_changed"
+	errKindGeneric           = "generic"
 )
 
 // EncodeTxnError converts a Go error into a lossless wire representation.
@@ -183,6 +192,8 @@ func classifyBaseTxnErr(err error) string {
 		return errKindRangeSplit
 	case errors.Is(err, ErrOutOfRangeBounds), errors.Is(err, replication.ErrOutOfRangeBounds):
 		return errKindOutOfRange
+	case errors.Is(err, ErrLeaderTermChanged):
+		return errKindLeaderTermChanged
 	case errors.Is(err, ErrInvalidRecord):
 		return errKindInvalidRecord
 	case errors.Is(err, ErrInvalidConfig):
@@ -214,6 +225,8 @@ func baseErrFromKind(kind, msg string) error {
 		return ErrRangeSplit
 	case errKindOutOfRange:
 		return ErrOutOfRangeBounds
+	case errKindLeaderTermChanged:
+		return ErrLeaderTermChanged
 	case errKindInvalidRecord:
 		if msg != "" {
 			return fmt.Errorf("%w: %s", ErrInvalidRecord, msg)
@@ -670,6 +683,22 @@ func (rs *ReplicatedTxnStore) Apply(_ treedb.Batch, env replication.CommandEnvel
 		}
 	}
 
+	// Deterministic Raft-term fence: if a ReadTSCache-validated write proposal
+	// (StageIntentBatch / CommitSingleRange) committed in a different Raft term
+	// than the term under which the primary validated its volatile ReadTSCache,
+	// reject deterministically without mutating KV state so the primary
+	// re-primes its ReadTSCache floor for the new term and retries.
+	if cmd.ExpectedTerm > 0 && env.Watermark.Term > 0 && env.Watermark.Term != cmd.ExpectedTerm {
+		if cmd.Op == ReplicatedOpCommitSingleRange && cmd.Txn != nil && !cmd.Txn.ID.IsZero() {
+			if prevTS, found, lerr := rs.lookupCommitted1PC(env.Watermark.PartitionID, cmd.Txn.ID); lerr != nil {
+				return nil, lerr
+			} else if found {
+				return encodeReplicatedOutcome(ReplicatedTxnOutcome{CommitTS: prevTS})
+			}
+		}
+		return encodeReplicatedOutcome(ReplicatedTxnOutcome{Err: EncodeTxnError(ErrLeaderTermChanged)})
+	}
+
 	rs.observeDeterministicTimestamps(&cmd)
 
 	var out ReplicatedTxnOutcome
@@ -725,6 +754,7 @@ func isDeterministicTxnErr(err error) bool {
 		errors.Is(err, ErrReadRestart) ||
 		errors.Is(err, ErrIntentConflict) ||
 		errors.Is(err, ErrIntentPrevented) ||
+		errors.Is(err, ErrLeaderTermChanged) ||
 		errors.Is(err, hlc.ErrInvalidTimestamp)
 }
 
@@ -1465,15 +1495,15 @@ func (rs *ReplicatedTxnStore) applyPushTxnRecord(cmd *ReplicatedTxnCommand) (Rep
 // to the range's linearizable Raft watermark, and conservatively raises the
 // range's ReadTSCache floor whenever the range is opened or promoted to a new
 // Raft term.
-func (rs *ReplicatedTxnStore) ensureLinearizableLeader(ctx context.Context, host *virtuallog.PartitionHost) (*ReadTSCache, replication.RangeBounds, bool, error) {
+func (rs *ReplicatedTxnStore) ensureLinearizableLeader(ctx context.Context, host *virtuallog.PartitionHost) (*ReadTSCache, replication.RangeBounds, bool, uint64, error) {
 	if host == nil {
-		return nil, replication.RangeBounds{}, false, virtuallog.ErrNoActiveLoglet
+		return nil, replication.RangeBounds{}, false, 0, virtuallog.ErrNoActiveLoglet
 	}
 	if host.Role() != virtuallog.RolePrimary {
-		return nil, replication.RangeBounds{}, false, virtuallog.ErrReadOnlyReplica
+		return nil, replication.RangeBounds{}, false, 0, virtuallog.ErrReadOnlyReplica
 	}
 	if host.IsRetired() {
-		return nil, replication.RangeBounds{}, false, ErrOutOfRangeBounds
+		return nil, replication.RangeBounds{}, false, 0, ErrOutOfRangeBounds
 	}
 
 	partID := hostPartitionID(host)
@@ -1481,7 +1511,7 @@ func (rs *ReplicatedTxnStore) ensureLinearizableLeader(ctx context.Context, host
 	if rs.isLocalLeader != nil {
 		isLead, t := rs.isLocalLeader(partID)
 		if !isLead {
-			return nil, replication.RangeBounds{}, false, virtuallog.ErrNotLeader
+			return nil, replication.RangeBounds{}, false, 0, virtuallog.ErrNotLeader
 		}
 		term = t
 	}
@@ -1499,13 +1529,13 @@ func (rs *ReplicatedTxnStore) ensureLinearizableLeader(ctx context.Context, host
 		return nil
 	})
 	if err != nil {
-		return nil, replication.RangeBounds{}, false, err
+		return nil, replication.RangeBounds{}, false, 0, err
 	}
 
 	if rs.isLocalLeader != nil {
 		isLead, t := rs.isLocalLeader(partID)
 		if !isLead {
-			return nil, replication.RangeBounds{}, false, virtuallog.ErrNotLeader
+			return nil, replication.RangeBounds{}, false, 0, virtuallog.ErrNotLeader
 		}
 		if t > term {
 			term = t
@@ -1523,28 +1553,29 @@ func (rs *ReplicatedTxnStore) ensureLinearizableLeader(ctx context.Context, host
 
 	bounds, hasBounds := host.RangeBounds()
 	cache := rs.primePrimaryCache(partID, epoch, term)
-	return cache, bounds, hasBounds, nil
+	return cache, bounds, hasBounds, term, nil
 }
 
 // ensureLeaderReadyForWrite ensures a newly opened or newly promoted range
 // primary has replayed all prior-term committed entries and raised its
-// ReadTSCache low-water floor BEFORE serving writes.
-func (rs *ReplicatedTxnStore) ensureLeaderReadyForWrite(ctx context.Context, host *virtuallog.PartitionHost) (*ReadTSCache, replication.RangeBounds, bool, uint64, error) {
+// ReadTSCache low-water floor BEFORE serving writes, returning the validated
+// live Raft term so write proposals can fence against mid-flight re-elections.
+func (rs *ReplicatedTxnStore) ensureLeaderReadyForWrite(ctx context.Context, host *virtuallog.PartitionHost) (*ReadTSCache, replication.RangeBounds, bool, uint64, uint64, error) {
 	if host == nil {
-		return nil, replication.RangeBounds{}, false, 0, virtuallog.ErrNoActiveLoglet
+		return nil, replication.RangeBounds{}, false, 0, 0, virtuallog.ErrNoActiveLoglet
 	}
 	if host.Role() != virtuallog.RolePrimary {
-		return nil, replication.RangeBounds{}, false, 0, virtuallog.ErrReadOnlyReplica
+		return nil, replication.RangeBounds{}, false, 0, 0, virtuallog.ErrReadOnlyReplica
 	}
 	if host.IsRetired() {
-		return nil, replication.RangeBounds{}, false, 0, ErrOutOfRangeBounds
+		return nil, replication.RangeBounds{}, false, 0, 0, ErrOutOfRangeBounds
 	}
 	partID := hostPartitionID(host)
 	var term uint64
 	if rs.isLocalLeader != nil {
 		isLead, t := rs.isLocalLeader(partID)
 		if !isLead {
-			return nil, replication.RangeBounds{}, false, 0, virtuallog.ErrNotLeader
+			return nil, replication.RangeBounds{}, false, 0, 0, virtuallog.ErrNotLeader
 		}
 		term = t
 	}
@@ -1556,18 +1587,22 @@ func (rs *ReplicatedTxnStore) ensureLeaderReadyForWrite(ctx context.Context, hos
 	entry := rs.getOrCreateCacheEntry(partID)
 	rs.cacheMu.Lock()
 	needsPrime := !entry.primed || term > entry.lastLeaderTerm || epoch > entry.lastLeaderEpoch
+	primedTerm := entry.lastLeaderTerm
 	rs.cacheMu.Unlock()
 
 	if needsPrime {
-		cache, bounds, hasBounds, err := rs.ensureLinearizableLeader(ctx, host)
+		cache, bounds, hasBounds, verifiedTerm, err := rs.ensureLinearizableLeader(ctx, host)
 		if err != nil {
-			return nil, replication.RangeBounds{}, false, 0, err
+			return nil, replication.RangeBounds{}, false, 0, 0, err
 		}
-		return cache, bounds, hasBounds, host.RangeEpoch(), nil
+		return cache, bounds, hasBounds, host.RangeEpoch(), verifiedTerm, nil
 	}
 
+	if primedTerm > term {
+		term = primedTerm
+	}
 	bounds, hasBounds := host.RangeBounds()
-	return entry.cache, bounds, hasBounds, host.RangeEpoch(), nil
+	return entry.cache, bounds, hasBounds, host.RangeEpoch(), term, nil
 }
 
 // ReadTSCacheLowWater returns the current conservative ReadTSCache low-water
@@ -1828,7 +1863,7 @@ func (rs *ReplicatedTxnStore) ExecuteReadKey(
 		if ctx != nil && ctx.Err() != nil {
 			return nil, false, hlc.Timestamp{}, ctx.Err()
 		}
-		cache, bounds, hasBounds, err := rs.ensureLinearizableLeader(ctx, host)
+		cache, bounds, hasBounds, _, err := rs.ensureLinearizableLeader(ctx, host)
 		if err != nil {
 			return nil, false, hlc.Timestamp{}, err
 		}
@@ -2006,7 +2041,7 @@ func (rs *ReplicatedTxnStore) ExecuteScanSpanPage(
 		if ctx != nil && ctx.Err() != nil {
 			return nil, nil, false, ctx.Err()
 		}
-		cache, bounds, hasBounds, err := rs.ensureLinearizableLeader(ctx, host)
+		cache, bounds, hasBounds, _, err := rs.ensureLinearizableLeader(ctx, host)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -2232,7 +2267,7 @@ func (rs *ReplicatedTxnStore) ExecuteRefreshReadSpans(
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
-		cache, bounds, hasBounds, err := rs.ensureLinearizableLeader(ctx, host)
+		cache, bounds, hasBounds, _, err := rs.ensureLinearizableLeader(ctx, host)
 		if err != nil {
 			return err
 		}
@@ -2348,11 +2383,12 @@ func (rs *ReplicatedTxnStore) ExecuteStageIntentBatch(
 	}
 	latchKeys := buildLatchKeys(stageAnchor, txnRec.AnchorKey, txnRec.ID, norm)
 
+	partID := hostPartitionID(host)
 	for {
 		if ctx != nil && ctx.Err() != nil {
 			return hlc.Timestamp{}, ctx.Err()
 		}
-		cache, bounds, hasBounds, rangeEpoch, err := rs.ensureLeaderReadyForWrite(ctx, host)
+		_, bounds, hasBounds, _, _, err := rs.ensureLeaderReadyForWrite(ctx, host)
 		if err != nil {
 			return hlc.Timestamp{}, err
 		}
@@ -2370,6 +2406,27 @@ func (rs *ReplicatedTxnStore) ExecuteStageIntentBatch(
 		guard, err := rs.store.latches.AcquirePoints(ctx, latchKeys, true)
 		if err != nil {
 			return hlc.Timestamp{}, err
+		}
+
+		// Re-verify live Raft term & ReadTSCache priming AFTER acquiring write
+		// latches so any leadership transition during latch wait is caught, and
+		// fence the Raft proposal with ExpectedTerm=validatedTerm.
+		cache, curBounds, curHasBounds, rangeEpoch, validatedTerm, err := rs.ensureLeaderReadyForWrite(ctx, host)
+		if err != nil {
+			guard.Release()
+			return hlc.Timestamp{}, err
+		}
+		if curHasBounds {
+			for i := range norm {
+				if !curBounds.ContainsKey(norm[i].Key) {
+					guard.Release()
+					return hlc.Timestamp{}, ErrOutOfRangeBounds
+				}
+			}
+			if stageAnchor && len(txnRec.AnchorKey) > 0 && !curBounds.ContainsKey(txnRec.AnchorKey) {
+				guard.Release()
+				return hlc.Timestamp{}, ErrOutOfRangeBounds
+			}
 		}
 
 		// Enforce volatile ReadTSCache strictly under exclusive write latch BEFORE
@@ -2392,11 +2449,12 @@ func (rs *ReplicatedTxnStore) ExecuteStageIntentBatch(
 		txnCopy.ReadTS = readTS
 		txnCopy.CommitTS = commitTS
 		payload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
-			Op:          ReplicatedOpStageIntentBatch,
-			NowTS:       rs.clock.Now(),
-			Txn:         &txnCopy,
-			Intents:     norm,
-			StageAnchor: stageAnchor,
+			Op:           ReplicatedOpStageIntentBatch,
+			NowTS:        rs.clock.Now(),
+			Txn:          &txnCopy,
+			Intents:      norm,
+			StageAnchor:  stageAnchor,
+			ExpectedTerm: validatedTerm,
 		})
 		if err != nil {
 			guard.Release()
@@ -2432,7 +2490,12 @@ func (rs *ReplicatedTxnStore) ExecuteStageIntentBatch(
 		}
 		guard.Release()
 		if outcome.Err != nil {
-			return hlc.Timestamp{}, DecodeTxnError(outcome.Err)
+			decErr := DecodeTxnError(outcome.Err)
+			if errors.Is(decErr, ErrLeaderTermChanged) {
+				rs.MarkNotLeader(partID)
+				continue
+			}
+			return hlc.Timestamp{}, decErr
 		}
 		return outcome.CommitTS, nil
 	}
@@ -2496,7 +2559,7 @@ func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
 		if ctx != nil && ctx.Err() != nil {
 			return hlc.Timestamp{}, ctx.Err()
 		}
-		cache, bounds, hasBounds, rangeEpoch, err := rs.ensureLeaderReadyForWrite(ctx, host)
+		_, bounds, hasBounds, _, _, err := rs.ensureLeaderReadyForWrite(ctx, host)
 		if err != nil {
 			return hlc.Timestamp{}, err
 		}
@@ -2526,6 +2589,35 @@ func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
 		}
 		if err != nil {
 			return hlc.Timestamp{}, err
+		}
+
+		// Re-verify live Raft term & ReadTSCache priming AFTER acquiring write
+		// latches so any leadership transition during latch wait is caught, and
+		// fence the Raft proposal with ExpectedTerm=validatedTerm.
+		cache, curBounds, curHasBounds, rangeEpoch, validatedTerm, err := rs.ensureLeaderReadyForWrite(ctx, host)
+		if err != nil {
+			guard.Release()
+			return hlc.Timestamp{}, err
+		}
+		if curHasBounds {
+			for i := range norm {
+				if !curBounds.ContainsKey(norm[i].Key) {
+					guard.Release()
+					return hlc.Timestamp{}, ErrOutOfRangeBounds
+				}
+			}
+			for _, rk := range localReadKeys {
+				if !curBounds.ContainsKey(rk) {
+					guard.Release()
+					return hlc.Timestamp{}, ErrOutOfRangeBounds
+				}
+			}
+			for _, sp := range localReadSpans {
+				if !checkSpanWithinBounds(curBounds, sp.Start, sp.End) {
+					guard.Release()
+					return hlc.Timestamp{}, ErrOutOfRangeBounds
+				}
+			}
 		}
 
 		// Fast-path idempotency check for lost-reply / post-failover retries:
@@ -2580,13 +2672,20 @@ func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
 			ReadKeys:      localReadKeys,
 			ReadSpans:     localReadSpans,
 			HasRemoteRead: hasRemoteReads,
+			ExpectedTerm:  validatedTerm,
 		})
 		if err != nil {
 			guard.Release()
 			return hlc.Timestamp{}, err
 		}
 
-		idemKey := fmt.Sprintf("txn:commit1p:%s:e%d:c%d", txnRec.ID.String(), txnRec.Epoch, conflictRetry)
+		// Include input commitTS and validatedTerm in the proposal idempotency
+		// key so identical lost-reply HTTP retries deduplicate cleanly while
+		// CommitTSBumpedError retries (higher req.CommitTS) and post-term-change
+		// retries (higher validatedTerm) execute freshly instead of replaying a
+		// cached bump/term-change error.
+		idemKey := fmt.Sprintf("txn:commit1p:%s:e%d:ts%d.%d:t%d:c%d",
+			txnRec.ID.String(), txnRec.Epoch, commitTS.WallTime, commitTS.Logical, validatedTerm, conflictRetry)
 		res, perr := host.ProposeWithRangeCheck(ctx, rangeEpoch, norm[0].Key, idemKey, payload, nil)
 		if perr != nil {
 			guard.Release()
@@ -2625,7 +2724,12 @@ func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
 		}
 		guard.Release()
 		if outcome.Err != nil {
-			return hlc.Timestamp{}, DecodeTxnError(outcome.Err)
+			decErr := DecodeTxnError(outcome.Err)
+			if errors.Is(decErr, ErrLeaderTermChanged) {
+				rs.MarkNotLeader(partID)
+				continue
+			}
+			return hlc.Timestamp{}, decErr
 		}
 		return outcome.CommitTS, nil
 	}
@@ -2647,7 +2751,7 @@ func (rs *ReplicatedTxnStore) ExecuteResolveIntentBatch(
 	if len(keys) == 0 {
 		return nil
 	}
-	_, bounds, hasBounds, rangeEpoch, err := rs.ensureLeaderReadyForWrite(ctx, host)
+	_, bounds, hasBounds, rangeEpoch, _, err := rs.ensureLeaderReadyForWrite(ctx, host)
 	if err != nil {
 		return err
 	}
@@ -2695,7 +2799,7 @@ func (rs *ReplicatedTxnStore) ExecuteProbeOrPreventIntent(
 	if txnID.IsZero() || len(key) == 0 {
 		return 0, fmt.Errorf("%w: probe requires txnID and key", ErrInvalidRecord)
 	}
-	_, bounds, hasBounds, rangeEpoch, err := rs.ensureLeaderReadyForWrite(ctx, host)
+	_, bounds, hasBounds, rangeEpoch, _, err := rs.ensureLeaderReadyForWrite(ctx, host)
 	if err != nil {
 		return 0, err
 	}
@@ -2743,7 +2847,7 @@ func (rs *ReplicatedTxnStore) ExecuteFinalizeStagingRecord(
 	if txnID.IsZero() || len(anchorKey) == 0 || !state.IsTerminal() {
 		return TxnRecord{}, fmt.Errorf("%w: finalize requires anchor, txnID, terminal state", ErrInvalidRecord)
 	}
-	_, bounds, hasBounds, rangeEpoch, err := rs.ensureLeaderReadyForWrite(ctx, host)
+	_, bounds, hasBounds, rangeEpoch, _, err := rs.ensureLeaderReadyForWrite(ctx, host)
 	if err != nil {
 		return TxnRecord{}, err
 	}
@@ -2796,7 +2900,7 @@ func (rs *ReplicatedTxnStore) ExecutePushTxnRecord(
 	if txnID.IsZero() {
 		return TxnRecord{}, fmt.Errorf("%w: zero target txnID", ErrInvalidRecord)
 	}
-	_, bounds, hasBounds, rangeEpoch, err := rs.ensureLeaderReadyForWrite(ctx, host)
+	_, bounds, hasBounds, rangeEpoch, _, err := rs.ensureLeaderReadyForWrite(ctx, host)
 	if err != nil {
 		return TxnRecord{}, err
 	}
