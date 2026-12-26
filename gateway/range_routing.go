@@ -416,9 +416,6 @@ func isRetryableRangeErr(err error) bool {
 func extractNativeRoutingKeyFromEntry(entry []byte) ([]byte, bool) {
 	if inspected, err := nativewire.InspectClusterCommandEntryV1(entry); err == nil {
 		if inspected.Collection != "" {
-			if inspected.IdempotencyKey != "" {
-				return []byte(inspected.Collection + "/" + inspected.IdempotencyKey), true
-			}
 			return []byte(inspected.Collection), true
 		}
 		if inspected.IdempotencyKey != "" {
@@ -573,31 +570,91 @@ func (rr *RangeRouter) CoordinateRead(ctx context.Context, req nativewire.Cluste
 	default:
 		return nativewire.ClusterReadResult{}, fmt.Errorf("%w: unsupported consistency policy %d", virtuallog.ErrInvalidConfig, req.Policy)
 	}
-	key := []byte(req.CommandName)
-	if len(key) == 0 {
-		key = []byte("default")
-	}
-	desc, err := rr.ReadKey(ctx, key, readOpts, nil)
-	if err != nil {
-		return nativewire.ClusterReadResult{}, err
-	}
-	var appliedIdx uint64
-	leaderNode := rr.provider.NodeID()
-	if host := rr.provider.LocalHost(desc.PartitionID()); host != nil {
-		appliedIdx = host.AppliedIndex()
-		if host.Role() != virtuallog.RolePrimary {
-			if hint, _ := host.LeaderHint(); hint != "" {
-				leaderNode = hint
+	// nativewire.ClusterReadRequest carries no collection/routing key, so fence
+	// ALL active ranges to ensure no acknowledged write in any range WAL is missed.
+	var lastErr error
+	for attempt := 0; attempt <= rr.maxEpochRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nativewire.ClusterReadResult{}, err
+		}
+		ranges := rr.cache.Snapshot()
+		if len(ranges) == 0 {
+			if err := rr.cache.Refresh(ctx); err != nil {
+				return nativewire.ClusterReadResult{}, err
+			}
+			ranges = rr.cache.Snapshot()
+			if len(ranges) == 0 {
+				return nativewire.ClusterReadResult{}, fmt.Errorf("%w: no active ranges in catalog", virtuallog.ErrNoActiveLoglet)
 			}
 		}
+
+		var (
+			retry      bool
+			minApplied uint64
+			hasApplied bool
+			leaderNode = rr.provider.NodeID()
+		)
+		for _, desc := range ranges {
+			host := rr.provider.LocalHost(desc.PartitionID())
+			if host == nil {
+				lastErr = fmt.Errorf("%w: range %s not mounted locally", virtuallog.ErrNoActiveLoglet, desc.PartitionID())
+				retry = true
+				break
+			}
+			if host.IsRetired() || host.RangeEpoch() != desc.RangeEpoch {
+				lastErr = virtuallog.ErrRangeEpochMismatch
+				retry = true
+				break
+			}
+			var rangeApplied uint64
+			err := host.Read(ctx, readOpts, func(_ *treedb.DB) error {
+				if host.IsRetired() {
+					return virtuallog.ErrRangeRetired
+				}
+				if host.RangeEpoch() != desc.RangeEpoch {
+					return virtuallog.ErrRangeEpochMismatch
+				}
+				if ap := host.Applier(); ap != nil {
+					if wm, werr := ap.AppliedWatermark(desc.PartitionID()); werr == nil {
+						rangeApplied = wm.Index
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				lastErr = err
+				if rr.ApplyMismatchError(desc, err) || isRetryableRangeErr(err) {
+					retry = true
+					break
+				}
+				return nativewire.ClusterReadResult{}, err
+			}
+			if !hasApplied || rangeApplied < minApplied {
+				minApplied = rangeApplied
+				hasApplied = true
+			}
+			if len(ranges) == 1 && host.Role() != virtuallog.RolePrimary {
+				if hint, _ := host.LeaderHint(); hint != "" {
+					leaderNode = hint
+				}
+			}
+		}
+		if retry {
+			_ = rr.cache.Refresh(ctx)
+			continue
+		}
+		return nativewire.ClusterReadResult{
+			ActualConsistency: actual,
+			ServingNode:       rr.provider.NodeID(),
+			LeaderNode:        leaderNode,
+			AppliedIndex:      minApplied,
+			HasAppliedIndex:   hasApplied && len(ranges) == 1,
+		}, nil
 	}
-	return nativewire.ClusterReadResult{
-		ActualConsistency: actual,
-		ServingNode:       rr.provider.NodeID(),
-		LeaderNode:        leaderNode,
-		AppliedIndex:      appliedIdx,
-		HasAppliedIndex:   true,
-	}, nil
+	if lastErr == nil {
+		lastErr = virtuallog.ErrRangeEpochMismatch
+	}
+	return nativewire.ClusterReadResult{}, lastErr
 }
 
 // CatalogVersion returns the router's monotonic catalog version for mongo_gateway.
