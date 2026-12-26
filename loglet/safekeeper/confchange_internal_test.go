@@ -2419,6 +2419,45 @@ func TestSafekeeper_ConfChange_ProvisionalRollbackRespectsTombstoneAndInvalidate
 			t.Fatalf("partial rollback did not invalidate unscopedUpdaterState on tr1")
 		}
 	})
+
+	t.Run("failed_seed_restore_during_rollback_retries_via_pending_seed_routes", func(t *testing.T) {
+		pu := newMockPeerUpdater()
+		_ = pu.AddPeer(peerID, seedAddr)
+
+		l := &Loglet{
+			localNodeID:         1,
+			peerUpdater:         pu,
+			seedPeerAddrs:       map[uint64]string{peerID: seedAddr},
+			committedRoutes:     make(map[uint64]string),
+			committedRouteIndex: make(map[uint64]uint64),
+			appliedRoutesByNode: make(map[uint64]map[uint64]string),
+			cleanedRouteNodes:   make(map[uint64]struct{}),
+			provisionalRoutes:   make(map[uint64]provisionalPeerRoute),
+		}
+
+		added, err := l.beginProvisionalPeerRoute(70, peerID, provAddr)
+		if err != nil || !added {
+			t.Fatalf("beginProvisionalPeerRoute(70): added=%v err=%v", added, err)
+		}
+		pu.mu.Lock()
+		pu.failNextAdd[peerID] = 1
+		pu.mu.Unlock()
+		l.rollbackProvisionalPeerRoute(70, peerID)
+		if !l.peerRouteRetryPending.Load() {
+			t.Fatalf("expected peerRouteRetryPending=true after failed seed restore during rollback")
+		}
+		if got, ok := pu.get(peerID); !ok || got != provAddr {
+			t.Fatalf("expected pu to still hold %q after failed seed restore, got (%q, %v)", provAddr, got, ok)
+		}
+
+		l.reconcileCommittedPeerRoutes(1, pu, false)
+		if got, ok := pu.get(peerID); !ok || got != seedAddr {
+			t.Fatalf("reconcileCommittedPeerRoutes did not retry pending seed restore %q: got (%q, %v)", seedAddr, got, ok)
+		}
+		if l.peerRouteRetryPending.Load() {
+			t.Fatalf("expected peerRouteRetryPending=false after pending seed restore succeeded")
+		}
+	})
 }
 
 func TestSafekeeper_ConfChange_SeedRouteFencedAcrossReverseRecoveryOrderings(t *testing.T) {

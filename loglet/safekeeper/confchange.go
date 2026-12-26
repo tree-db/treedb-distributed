@@ -793,6 +793,7 @@ func (l *Loglet) beginProvisionalPeerRoute(opID uint64, nodeID uint64, addr stri
 						l.recordScopedPeerLocked(prev.nodeID, nodeID, prev.updater, prev.isScoped)
 					} else {
 						rollbackErr = true
+						l.recordPendingSeedRouteLocked(prev.nodeID, nodeID, seedAddr)
 					}
 					continue
 				}
@@ -864,6 +865,7 @@ func (l *Loglet) rollbackProvisionalPeerRoute(opID uint64, nodeID uint64) {
 				l.recordScopedPeerLocked(b.nodeID, nodeID, b.updater, b.isScoped)
 			} else {
 				rollbackErr = true
+				l.recordPendingSeedRouteLocked(b.nodeID, nodeID, seedAddr)
 			}
 			continue
 		}
@@ -895,6 +897,22 @@ func (l *Loglet) clearPendingSeedRouteLocked(localNodeID, remoteNodeID uint64) {
 			delete(l.pendingSeedRoutes, localNodeID)
 		}
 	}
+}
+
+func (l *Loglet) recordPendingSeedRouteLocked(localNodeID, remoteNodeID uint64, addr string) {
+	if addr == "" || remoteNodeID == 0 {
+		return
+	}
+	if _, cleaned := l.cleanedRouteNodes[localNodeID]; cleaned {
+		return
+	}
+	if l.pendingSeedRoutes == nil {
+		l.pendingSeedRoutes = make(map[uint64]map[uint64]string)
+	}
+	if l.pendingSeedRoutes[localNodeID] == nil {
+		l.pendingSeedRoutes[localNodeID] = make(map[uint64]string)
+	}
+	l.pendingSeedRoutes[localNodeID][remoteNodeID] = addr
 }
 
 func (l *Loglet) commitPeerRouteAdd(localNodeID, nodeID uint64, addr string, pu PeerUpdater, isScoped bool) {
