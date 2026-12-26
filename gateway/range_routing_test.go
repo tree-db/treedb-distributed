@@ -1360,4 +1360,24 @@ func TestRangeRouter_CoordinateRead_FencesAllActiveRanges(t *testing.T) {
 	if res.HasAppliedIndex {
 		t.Fatalf("expected HasAppliedIndex=false across multiple ranges, got %+v", res)
 	}
+
+	// 3. Incomplete (left-only ["", "m")) cache snapshot MUST NOT succeed;
+	//    CoordinateRead refreshes to restore full coverage (or fails closed).
+	if err := cache.ReplaceAll([]rangedir.RangeDescriptor{initDesc}); err != nil {
+		t.Fatalf("cache.ReplaceAll(initDesc): %v", err)
+	}
+	if !cache.EvictAndApplyHint(initDesc, leftDesc) || len(cache.Snapshot()) != 1 {
+		t.Fatalf("expected left-only cache snapshot, got %+v", cache.Snapshot())
+	}
+	r1Loglet.calls.Store(0)
+	r2Loglet.calls.Store(0)
+	if _, err := rr.CoordinateRead(ctx, nativewire.ClusterReadRequest{
+		Policy:      nativewire.ConsistencyLinearizable,
+		CommandName: "a",
+	}); err != nil {
+		t.Fatalf("CoordinateRead after left-only snapshot refresh: %v", err)
+	}
+	if r1Loglet.calls.Load() != 1 || r2Loglet.calls.Load() != 1 {
+		t.Fatalf("expected refresh to restore full coverage before fencing, got r1=%d r2=%d", r1Loglet.calls.Load(), r2Loglet.calls.Load())
+	}
 }

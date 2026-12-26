@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	stdsql "database/sql"
 	"database/sql/driver"
@@ -289,7 +290,9 @@ func (rr *RangeRouter) SubmitKey(
 		if isRetryableRangeErr(err) || isRetryableForwardError(err) {
 			sawSplitRefresh = true
 			_ = rr.cache.Refresh(ctx)
-			if errors.Is(err, errNoPrimaryCandidates) {
+			nextDesc, ok := rr.cache.Lookup(key)
+			sameTarget := ok && nextDesc.RangeID == desc.RangeID && nextDesc.RangeEpoch == desc.RangeEpoch
+			if sameTarget || errors.Is(err, errNoPrimaryCandidates) {
 				if serr := sleepWithWorld(ctx, rr.world, retryBackoff(attempt)); serr != nil {
 					return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, serr
 				}
@@ -542,6 +545,18 @@ func (rr *RangeRouter) ClusterRoute(ctx context.Context, req nativewire.ClusterR
 	}, nil
 }
 
+func hasCompleteKeyspaceCoverage(ranges []rangedir.RangeDescriptor) bool {
+	if len(ranges) == 0 || len(ranges[0].StartKey) != 0 {
+		return false
+	}
+	for i := 0; i < len(ranges)-1; i++ {
+		if len(ranges[i].EndKey) == 0 || !bytes.Equal(ranges[i].EndKey, ranges[i+1].StartKey) {
+			return false
+		}
+	}
+	return len(ranges[len(ranges)-1].EndKey) == 0
+}
+
 // CoordinateRead implements nativewire.ClusterReadCoordinator using RangeCache.
 func (rr *RangeRouter) CoordinateRead(ctx context.Context, req nativewire.ClusterReadRequest) (nativewire.ClusterReadResult, error) {
 	if ctx == nil {
@@ -586,6 +601,13 @@ func (rr *RangeRouter) CoordinateRead(ctx context.Context, req nativewire.Cluste
 			if len(ranges) == 0 {
 				return nativewire.ClusterReadResult{}, fmt.Errorf("%w: no active ranges in catalog", virtuallog.ErrNoActiveLoglet)
 			}
+		}
+		if !hasCompleteKeyspaceCoverage(ranges) {
+			lastErr = virtuallog.ErrRangeEpochMismatch
+			if err := rr.cache.Refresh(ctx); err != nil {
+				return nativewire.ClusterReadResult{}, err
+			}
+			continue
 		}
 
 		var (

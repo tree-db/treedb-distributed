@@ -499,8 +499,27 @@ func (n *Node) handleV1Health(w http.ResponseWriter, r *http.Request) {
 	}
 	n.partsMu.RUnlock()
 
-	if n.cfg.MultiRange && n.rangeMgr != nil && partsCount == 0 {
-		partsCount = n.rangeMgr.RangeCount()
+	if n.cfg.MultiRange {
+		if len(n.cfg.NodeIDs) > 0 {
+			nodesCount = len(n.cfg.NodeIDs)
+		} else if len(n.cfg.Peers) > 0 {
+			nodesCount = len(n.cfg.Peers)
+		}
+		if n.rangeDir != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			if snap, _, err := n.rangeDir.Snapshot(ctx); err == nil && len(snap) > 0 {
+				partsCount = len(snap)
+			}
+			cancel()
+		}
+		if partsCount == 0 && n.rangeCache != nil {
+			if snap := n.rangeCache.Snapshot(); len(snap) > 0 {
+				partsCount = len(snap)
+			}
+		}
+		if partsCount == 0 && n.rangeMgr != nil {
+			partsCount = n.rangeMgr.RangeCount()
+		}
 	}
 
 	if len(leaders) == 0 {
