@@ -276,10 +276,32 @@ func runSafekeeperClusterDST(
 		nodeIDs := []uint64{1, 2, 3}
 		tr := newDSTClusterTransport(h.World(), h.Seed(), dropPct, dupPct, maxDelay)
 
+		type clusterAppendOut struct {
+			wm  replication.Watermark
+			err error
+		}
+		type clusterReadOut struct {
+			recs []virtuallog.Record
+			err  error
+		}
+		type clusterRPCReq struct {
+			isRead   bool
+			env      replication.CommandEnvelope
+			from     uint64
+			limit    int
+			timeout  time.Duration
+			cancelCh dst.Chan[struct{}]
+			appendCh dst.Chan[clusterAppendOut]
+			readCh   dst.Chan[clusterReadOut]
+		}
+		type clusterHostIncarnation struct {
+			reqCh dst.Chan[clusterRPCReq]
+		}
+
 		var (
 			mu           sync.Mutex
 			shuttingDown bool
-			nodes        = make(map[uint64]*Loglet, nodeCnt)
+			nodes        = make(map[uint64]*clusterHostIncarnation, nodeCnt)
 			acked        = make(map[uint64]clusterAckedRec)
 			seenEntries  = make(map[uint64]clusterAckedRec)
 			restarts     = make(map[uint64]int)
@@ -366,6 +388,7 @@ func runSafekeeperClusterDST(
 			hosts[nodeID] = h.Host(fmt.Sprintf("sk%d", nodeID), func(w *dst.World) {
 				tr.setWorld(nodeID, w)
 				mu.Lock()
+				nodes[nodeID] = nil
 				if shuttingDown {
 					mu.Unlock()
 					return
@@ -382,21 +405,151 @@ func runSafekeeperClusterDST(
 					return
 				}
 
+				reqCh := dst.MakeChan[clusterRPCReq](w, 0)
 				mu.Lock()
 				if shuttingDown {
 					mu.Unlock()
 					_ = lg.Close()
 					return
 				}
-				nodes[nodeID] = lg
+				nodes[nodeID] = &clusterHostIncarnation{reqCh: reqCh}
 				mu.Unlock()
 
-				dst.Select2(w,
-					dst.OnRecv(stopAll, nil),
-					dst.OnRecv(lg.closedCh, nil),
-				)
+				// Serve client Append/ReadRange RPCs on this incarnation's own World
+				// via unbuffered reqCh. Dead prior incarnations have no receiver on
+				// their reqCh, preventing stale-incarnation Loglet access or dead-World
+				// timer calls across host.power-loss and reboot windows.
+				for {
+					var (
+						req    clusterRPCReq
+						gotReq bool
+						stop   bool
+					)
+					dst.Select3(w,
+						dst.OnRecv(stopAll, func(struct{}, bool) { stop = true }),
+						dst.OnRecv(lg.closedCh, func(struct{}, bool) { stop = true }),
+						dst.OnRecv(reqCh, func(v clusterRPCReq, ok bool) {
+							if ok {
+								req = v
+								gotReq = true
+							}
+						}),
+					)
+					if stop {
+						break
+					}
+					if !gotReq {
+						continue
+					}
+					hctx, hcancel := dst.WithTimeout(w, context.Background(), req.timeout)
+					rpcDone := dst.MakeChan[struct{}](w, 0)
+					w.Go(func() {
+						dst.Select3(w,
+							dst.OnRecv(req.cancelCh, func(struct{}, bool) { hcancel() }),
+							dst.OnRecv(stopAll, func(struct{}, bool) { hcancel() }),
+							dst.OnRecv(rpcDone, func(struct{}, bool) {}),
+						)
+					})
+					if req.isRead {
+						recs, rerr := lg.ReadRange(hctx, req.from, req.limit)
+						rpcDone.Close()
+						hcancel()
+						req.readCh.TrySend(clusterReadOut{recs: recs, err: rerr})
+					} else {
+						wm, aerr := lg.Append(hctx, req.env)
+						rpcDone.Close()
+						hcancel()
+						req.appendCh.TrySend(clusterAppendOut{wm: wm, err: aerr})
+					}
+				}
 				_ = lg.Close()
 			})
+		}
+
+		appendOnHost := func(callerW *dst.World, inc *clusterHostIncarnation, timeout time.Duration, env replication.CommandEnvelope) (replication.Watermark, error) {
+			if inc == nil {
+				return replication.Watermark{}, context.Canceled
+			}
+			replyCh := dst.MakeChan[clusterAppendOut](callerW, 1)
+			cancelCh := dst.MakeChan[struct{}](callerW, 0)
+			defer cancelCh.Close()
+			callerCtx, callerCancel := dst.WithTimeout(callerW, context.Background(), timeout)
+			defer callerCancel()
+			req := clusterRPCReq{
+				env:      env,
+				timeout:  timeout,
+				cancelCh: cancelCh,
+				appendCh: replyCh,
+			}
+			sent := false
+			dst.Select2(callerW,
+				dst.OnSend(inc.reqCh, req, func() { sent = true }),
+				dst.OnRecv(dst.Done(callerCtx), func(struct{}, bool) {}),
+			)
+			if !sent {
+				return replication.Watermark{}, callerCtx.Err()
+			}
+			var (
+				out clusterAppendOut
+				got bool
+			)
+			dst.Select2(callerW,
+				dst.OnRecv(replyCh, func(v clusterAppendOut, ok bool) {
+					if ok {
+						out = v
+						got = true
+					}
+				}),
+				dst.OnRecv(dst.Done(callerCtx), func(struct{}, bool) {}),
+			)
+			if !got {
+				return replication.Watermark{}, callerCtx.Err()
+			}
+			return out.wm, out.err
+		}
+
+		readRangeOnHost := func(callerW *dst.World, inc *clusterHostIncarnation, timeout time.Duration, from uint64, limit int) ([]virtuallog.Record, error) {
+			if inc == nil {
+				return nil, context.Canceled
+			}
+			replyCh := dst.MakeChan[clusterReadOut](callerW, 1)
+			cancelCh := dst.MakeChan[struct{}](callerW, 0)
+			defer cancelCh.Close()
+			callerCtx, callerCancel := dst.WithTimeout(callerW, context.Background(), timeout)
+			defer callerCancel()
+			req := clusterRPCReq{
+				isRead:   true,
+				from:     from,
+				limit:    limit,
+				timeout:  timeout,
+				cancelCh: cancelCh,
+				readCh:   replyCh,
+			}
+			sent := false
+			dst.Select2(callerW,
+				dst.OnSend(inc.reqCh, req, func() { sent = true }),
+				dst.OnRecv(dst.Done(callerCtx), func(struct{}, bool) {}),
+			)
+			if !sent {
+				return nil, callerCtx.Err()
+			}
+			var (
+				out clusterReadOut
+				got bool
+			)
+			dst.Select2(callerW,
+				dst.OnRecv(replyCh, func(v clusterReadOut, ok bool) {
+					if ok {
+						out = v
+						got = true
+					}
+				}),
+				dst.OnRecv(dst.Done(callerCtx), func(struct{}, bool) {}),
+			)
+			if !got {
+				return nil, callerCtx.Err()
+			}
+			return out.recs, out.err
 		}
 
 		h.Go(func(w *dst.World) {
@@ -427,21 +580,19 @@ func runSafekeeperClusterDST(
 					}
 				}
 				var targetID uint64
-				var lg *Loglet
+				var inc *clusterHostIncarnation
 				if len(liveIDs) > 0 {
 					targetID = liveIDs[rng.IntN(len(liveIDs))]
-					lg = nodes[targetID]
+					inc = nodes[targetID]
 				}
 				mu.Unlock()
-				if lg != nil && !hosts[targetID].Dead() {
+				if inc != nil && !hosts[targetID].Dead() {
 					payload := makeClusterPayload(seq)
 					seq++
-					ctx, cancel := dst.WithTimeout(w, context.Background(), 150*time.Millisecond)
-					wm, err := lg.Append(ctx, replication.CommandEnvelope{
+					wm, err := appendOnHost(w, inc, 150*time.Millisecond, replication.CommandEnvelope{
 						Watermark: replication.Watermark{PartitionID: partID, Epoch: epoch},
 						Payload:   payload,
 					})
-					cancel()
 					if err == nil {
 						if err := recordAcked(wm.Index, wm.Term, payload); err != nil {
 							h.Fail(err)
@@ -454,13 +605,11 @@ func runSafekeeperClusterDST(
 				if i%3 == 2 {
 					mu.Lock()
 					readID := nodeIDs[rng.IntN(len(nodeIDs))]
-					rlg := nodes[readID]
+					rinc := nodes[readID]
 					from := compactedTo + 1
 					mu.Unlock()
-					if rlg != nil && !hosts[readID].Dead() {
-						ctx, cancel := dst.WithTimeout(w, context.Background(), 100*time.Millisecond)
-						recs, err := rlg.ReadRange(ctx, from, 128)
-						cancel()
+					if rinc != nil && !hosts[readID].Dead() {
+						recs, err := readRangeOnHost(w, rinc, 100*time.Millisecond, from, 128)
 						if err == nil {
 							if err := verifyEntries(readID, recs); err != nil {
 								h.Fail(err)
@@ -491,24 +640,22 @@ func runSafekeeperClusterDST(
 					}
 				}
 				var targetID uint64
-				var lg *Loglet
+				var inc *clusterHostIncarnation
 				if len(liveIDs) > 0 {
 					targetID = liveIDs[rng.IntN(len(liveIDs))]
-					lg = nodes[targetID]
+					inc = nodes[targetID]
 				}
 				mu.Unlock()
 				if done {
 					break
 				}
-				if lg != nil && !hosts[targetID].Dead() {
+				if inc != nil && !hosts[targetID].Dead() {
 					payload := makeClusterPayload(seq)
 					seq++
-					ctx, cancel := dst.WithTimeout(w, context.Background(), 150*time.Millisecond)
-					wm, err := lg.Append(ctx, replication.CommandEnvelope{
+					wm, err := appendOnHost(w, inc, 150*time.Millisecond, replication.CommandEnvelope{
 						Watermark: replication.Watermark{PartitionID: partID, Epoch: epoch},
 						Payload:   payload,
 					})
-					cancel()
 					if err == nil {
 						if err := recordAcked(wm.Index, wm.Term, payload); err != nil {
 							h.Fail(err)
@@ -530,11 +677,11 @@ func runSafekeeperClusterDST(
 			// on EIO and stayed unattached, so require live recovery when all
 			// nodes are currently healthy under strict power-loss sweeps.
 			mu.Lock()
-			var liveLG *Loglet
+			var liveInc *clusterHostIncarnation
 			liveID := uint64(0)
 			for _, id := range nodeIDs {
-				if lg := nodes[id]; lg != nil && !hosts[id].Dead() {
-					liveLG = lg
+				if inc := nodes[id]; inc != nil && !hosts[id].Dead() {
+					liveInc = inc
 					liveID = id
 					break
 				}
@@ -543,25 +690,21 @@ func runSafekeeperClusterDST(
 			mu.Unlock()
 
 			if !allowDiskErrors {
-				if liveLG == nil {
+				if liveInc == nil {
 					return fmt.Errorf("no live Loglet available after faults healed")
 				}
-				liveCtx, liveCancel := dst.WithTimeout(w, context.Background(), 2*time.Second)
 				livePayload := makeClusterPayload(888888)
-				liveWM, err := liveLG.Append(liveCtx, replication.CommandEnvelope{
+				liveWM, err := appendOnHost(w, liveInc, 2*time.Second, replication.CommandEnvelope{
 					Watermark: replication.Watermark{PartitionID: partID, Epoch: epoch},
 					Payload:   livePayload,
 				})
 				if err != nil {
-					liveCancel()
 					return fmt.Errorf("live recovery Append on existing node %d failed: %w", liveID, err)
 				}
 				if err := recordAcked(liveWM.Index, liveWM.Term, livePayload); err != nil {
-					liveCancel()
 					return err
 				}
-				recs, err := liveLG.ReadRange(liveCtx, liveWM.Index, 1)
-				liveCancel()
+				recs, err := readRangeOnHost(w, liveInc, 2*time.Second, liveWM.Index, 1)
 				if err != nil {
 					return fmt.Errorf("live recovery ReadRange on existing node %d failed: %w", liveID, err)
 				}
@@ -594,6 +737,9 @@ func runSafekeeperClusterDST(
 				}
 			}()
 			for _, id := range nodeIDs {
+				if hosts[id].Dead() {
+					hosts[id].PowerOn()
+				}
 				hw := hosts[id].World()
 				tr.setWorld(id, hw)
 				var (
