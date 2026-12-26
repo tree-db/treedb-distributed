@@ -1405,15 +1405,44 @@ func formatDriverArgValue(v driver.Value) string {
 	}
 }
 
+func unquoteSQLIdentifier(s string) string {
+	return unquoteDDLIdent(s)
+}
+
 func unquoteSQLScalar(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
 		return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
 	}
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		return s[1 : len(s)-1]
+		return strings.ReplaceAll(s[1:len(s)-1], `""`, `"`)
 	}
 	return s
+}
+
+func indexUnquotedByte(s string, target byte) int {
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c == target {
+			return i
+		}
+	}
+	return -1
 }
 
 func parseCreateTable(q string) (*sqlTableDef, bool, error) {
@@ -1715,24 +1744,24 @@ func parseInsert(q string, args []driver.NamedValue) (table string, cols []strin
 		return "", nil, nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "INSERT missing VALUES"}
 	}
 	head := strings.TrimSpace(q[len("INSERT INTO"):valIdx])
-	if lp := strings.IndexByte(head, '('); lp >= 0 {
+	if lp := indexUnquotedByte(head, '('); lp >= 0 {
 		rp := strings.LastIndexByte(head, ')')
 		if rp <= lp {
 			return "", nil, nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed INSERT column list"}
 		}
-		table = strings.ToLower(unquoteSQLScalar(head[:lp]))
-		for _, c := range strings.Split(head[lp+1:rp], ",") {
-			cols = append(cols, strings.ToLower(unquoteSQLScalar(c)))
+		table = strings.ToLower(unquoteSQLIdentifier(head[:lp]))
+		for _, c := range splitTopLevelCommas(head[lp+1 : rp]) {
+			cols = append(cols, strings.ToLower(unquoteSQLIdentifier(c)))
 		}
 	} else {
-		table = strings.ToLower(unquoteSQLScalar(head))
+		table = strings.ToLower(unquoteSQLIdentifier(head))
 	}
 	vpart := strings.TrimSpace(q[valIdx+len(" VALUES"):])
 	lp, rp := strings.IndexByte(vpart, '('), strings.LastIndexByte(vpart, ')')
 	if lp < 0 || rp <= lp {
 		return "", nil, nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed INSERT VALUES"}
 	}
-	for _, v := range splitSQLComma(vpart[lp+1 : rp]) {
+	for _, v := range splitTopLevelCommas(vpart[lp+1 : rp]) {
 		rv, rerr := resolveSQLScalarExpr(v, args)
 		if rerr != nil {
 			return "", nil, nil, rerr
@@ -1751,7 +1780,7 @@ func parseUpdate(q string, args []driver.NamedValue) (table string, sets map[str
 	if setIdx < 0 || setIdx <= len("UPDATE ") {
 		return "", nil, "", "", false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "UPDATE missing table name or SET clause"}
 	}
-	table = strings.ToLower(unquoteSQLScalar(q[len("UPDATE "):setIdx]))
+	table = strings.ToLower(unquoteSQLIdentifier(q[len("UPDATE "):setIdx]))
 	if table == "" {
 		return "", nil, "", "", false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "UPDATE missing table name"}
 	}
@@ -1770,7 +1799,7 @@ func parseUpdate(q string, args []driver.NamedValue) (table string, sets map[str
 		whereVal, whereIsNull = wsv.val, wsv.isNull
 	}
 	sets = make(map[string]sqlScalarValue)
-	for _, assign := range splitSQLComma(setPart) {
+	for _, assign := range splitTopLevelCommas(setPart) {
 		k, v, perr := parseSimpleEqScalar(assign, args)
 		if perr != nil {
 			return "", nil, "", "", false, perr
@@ -1786,7 +1815,7 @@ func parseDelete(q string, args []driver.NamedValue) (table, whereCol, whereVal 
 	rest := strings.TrimSpace(q[len("DELETE FROM"):])
 	upper := strings.ToUpper(rest)
 	if wIdx := strings.Index(upper, " WHERE "); wIdx >= 0 {
-		table = strings.ToLower(unquoteSQLScalar(rest[:wIdx]))
+		table = strings.ToLower(unquoteSQLIdentifier(rest[:wIdx]))
 		var wsv sqlScalarValue
 		whereCol, wsv, err = parseSimpleEqScalar(rest[wIdx+len(" WHERE "):], args)
 		if err != nil {
@@ -1794,7 +1823,7 @@ func parseDelete(q string, args []driver.NamedValue) (table, whereCol, whereVal 
 		}
 		whereVal, whereIsNull = wsv.val, wsv.isNull
 	} else {
-		table = strings.ToLower(unquoteSQLScalar(rest))
+		table = strings.ToLower(unquoteSQLIdentifier(rest))
 	}
 	return table, whereCol, whereVal, whereIsNull, nil
 }
@@ -1853,12 +1882,12 @@ func parseSelectQuery(q string, args []driver.NamedValue) (parsedSelect, error) 
 		out.cols = []string{val}
 		return out, nil
 	}
-	for _, c := range strings.Split(work[:fromIdx], ",") {
-		out.cols = append(out.cols, strings.ToLower(unquoteSQLScalar(c)))
+	for _, c := range splitTopLevelCommas(work[:fromIdx]) {
+		out.cols = append(out.cols, strings.ToLower(unquoteSQLIdentifier(c)))
 	}
 	rest := strings.TrimSpace(work[fromIdx+len(" FROM "):])
 	if wIdx := strings.Index(strings.ToUpper(rest), " WHERE "); wIdx >= 0 {
-		out.table = strings.ToLower(unquoteSQLScalar(rest[:wIdx]))
+		out.table = strings.ToLower(unquoteSQLIdentifier(rest[:wIdx]))
 		var wsv sqlScalarValue
 		var werr error
 		out.whereCol, wsv, werr = parseSimpleEqScalar(rest[wIdx+len(" WHERE "):], args)
@@ -1867,7 +1896,7 @@ func parseSelectQuery(q string, args []driver.NamedValue) (parsedSelect, error) 
 		}
 		out.whereVal, out.whereIsNull = wsv.val, wsv.isNull
 	} else {
-		out.table = strings.ToLower(unquoteSQLScalar(rest))
+		out.table = strings.ToLower(unquoteSQLIdentifier(rest))
 	}
 	return out, nil
 }
@@ -1887,7 +1916,7 @@ func parseAsOfTimestamp(raw string) (hlc.Timestamp, error) {
 }
 
 func parseSimpleEqScalar(expr string, args []driver.NamedValue) (string, sqlScalarValue, error) {
-	eq := strings.IndexByte(expr, '=')
+	eq := indexUnquotedByte(expr, '=')
 	if eq < 0 {
 		return "", sqlScalarValue{}, nil
 	}
@@ -1895,23 +1924,5 @@ func parseSimpleEqScalar(expr string, args []driver.NamedValue) (string, sqlScal
 	if err != nil {
 		return "", sqlScalarValue{}, err
 	}
-	return unquoteSQLScalar(expr[:eq]), val, nil
-}
-
-func splitSQLComma(s string) []string {
-	var parts []string
-	inQuote := false
-	start := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\'' {
-			inQuote = !inQuote
-		} else if s[i] == ',' && !inQuote {
-			parts = append(parts, strings.TrimSpace(s[start:i]))
-			start = i + 1
-		}
-	}
-	if start <= len(s) {
-		parts = append(parts, strings.TrimSpace(s[start:]))
-	}
-	return parts
+	return unquoteSQLIdentifier(expr[:eq]), val, nil
 }

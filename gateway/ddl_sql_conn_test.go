@@ -2147,4 +2147,69 @@ func TestPGWire_DistributedSQLConnector_NullWhereCompositePKTypedUniqueAndSchema
 	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_ns_shared ON other_schema.ns_c (email)`); err != nil {
 		t.Fatalf("CREATE UNIQUE INDEX in different schema: %v", err)
 	}
+
+	// 5. Escaped double-quote identifiers (`"a""b"`) decode identically across
+	// CREATE TABLE, CREATE UNIQUE INDEX, INSERT, UPDATE, DELETE, and SELECT.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE esc_col_t (id TEXT PRIMARY KEY, "a""b" TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE esc_col_t: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_esc_ab ON esc_col_t ("a""b")`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX idx_esc_ab: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO esc_col_t (id, "a""b") VALUES ('1', 'x')`); err != nil {
+		t.Fatalf("INSERT esc_col_t 1: %v", err)
+	}
+	_, dupEscErr := db.ExecContext(ctx, `INSERT INTO esc_col_t (id, "a""b") VALUES ('2', 'x')`)
+	assertDriverSQLState(t, dupEscErr, pgwire.SQLStateUniqueViolation, `duplicate INSERT on escaped column "a""b"`)
+
+	var gotID, gotVal string
+	if err := db.QueryRowContext(ctx, `SELECT id, "a""b" FROM esc_col_t WHERE "a""b" = 'x'`).Scan(&gotID, &gotVal); err != nil {
+		t.Fatalf("SELECT explicit escaped column: %v", err)
+	}
+	if gotID != "1" || gotVal != "x" {
+		t.Fatalf("SELECT explicit escaped column = (%q, %q), want (1, x)", gotID, gotVal)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE esc_col_t SET "a""b" = 'y' WHERE id = '1'`); err != nil {
+		t.Fatalf("UPDATE esc_col_t: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT id, "a""b" FROM esc_col_t WHERE "a""b" = 'y'`).Scan(&gotID, &gotVal); err != nil {
+		t.Fatalf("SELECT after UPDATE: %v", err)
+	}
+	if gotID != "1" || gotVal != "y" {
+		t.Fatalf("SELECT after UPDATE = (%q, %q), want (1, y)", gotID, gotVal)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT * FROM esc_col_t`).Scan(&gotID, &gotVal); err != nil {
+		t.Fatalf("SELECT * from esc_col_t: %v", err)
+	}
+	if gotID != "1" || gotVal != "y" {
+		t.Fatalf("SELECT * from esc_col_t = (%q, %q), want (1, y)", gotID, gotVal)
+	}
+	// Old index value 'x' was cleared on UPDATE; new value 'y' is enforced.
+	if _, err := db.ExecContext(ctx, `INSERT INTO esc_col_t (id, "a""b") VALUES ('2', 'x')`); err != nil {
+		t.Fatalf("INSERT freed 'x' after UPDATE: %v", err)
+	}
+	_, dupUpdatedEscErr := db.ExecContext(ctx, `INSERT INTO esc_col_t (id, "a""b") VALUES ('3', 'y')`)
+	assertDriverSQLState(t, dupUpdatedEscErr, pgwire.SQLStateUniqueViolation, `duplicate INSERT on updated "a""b"='y'`)
+
+	// Escaped double-quote column as primary key (UPDATE/DELETE WHERE "a""b" = ...).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE esc_pk_t ("a""b" TEXT PRIMARY KEY, val TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE esc_pk_t: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO esc_pk_t ("a""b", val) VALUES ('k1', 'v1')`); err != nil {
+		t.Fatalf("INSERT esc_pk_t: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE esc_pk_t SET val = 'v2' WHERE "a""b" = 'k1'`); err != nil {
+		t.Fatalf("UPDATE esc_pk_t by escaped PK: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT "a""b", val FROM esc_pk_t WHERE "a""b" = 'k1'`).Scan(&gotID, &gotVal); err != nil {
+		t.Fatalf("SELECT esc_pk_t: %v", err)
+	}
+	if gotID != "k1" || gotVal != "v2" {
+		t.Fatalf("SELECT esc_pk_t = (%q, %q), want (k1, v2)", gotID, gotVal)
+	}
+	if res, err := db.ExecContext(ctx, `DELETE FROM esc_pk_t WHERE "a""b" = 'k1'`); err != nil {
+		t.Fatalf("DELETE esc_pk_t: %v", err)
+	} else if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("DELETE esc_pk_t affected %d rows, want 1", n)
+	}
 }

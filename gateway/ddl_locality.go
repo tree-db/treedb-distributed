@@ -456,6 +456,11 @@ func tokenizeLocalityDDL(s string) ([]string, error) {
 		if quote != 0 {
 			cur.WriteByte(c)
 			if c == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					cur.WriteByte(quote)
+					i++
+					continue
+				}
 				quote = 0
 			}
 			continue
@@ -488,7 +493,7 @@ func unquoteDDLIdent(s string) string {
 		return ""
 	}
 	// Split on unquoted '.' so schema-qualified quoted identifiers like
-	// `"shop"."orders"` unquote cleanly per segment.
+	// `"shop"."orders"` or `"shop"."a""b"` unquote cleanly per segment.
 	var segs []string
 	var cur strings.Builder
 	var quote byte
@@ -497,6 +502,11 @@ func unquoteDDLIdent(s string) string {
 		if quote != 0 {
 			cur.WriteByte(c)
 			if c == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					cur.WriteByte(quote)
+					i++
+					continue
+				}
 				quote = 0
 			}
 			continue
@@ -518,8 +528,10 @@ func unquoteDDLIdent(s string) string {
 	out := make([]string, len(segs))
 	for i, seg := range segs {
 		seg = strings.TrimSpace(seg)
-		if len(seg) >= 2 && ((seg[0] == '\'' && seg[len(seg)-1] == '\'') || (seg[0] == '"' && seg[len(seg)-1] == '"')) {
-			seg = seg[1 : len(seg)-1]
+		if len(seg) >= 2 && seg[0] == '\'' && seg[len(seg)-1] == '\'' {
+			seg = strings.ReplaceAll(seg[1:len(seg)-1], "''", "'")
+		} else if len(seg) >= 2 && seg[0] == '"' && seg[len(seg)-1] == '"' {
+			seg = strings.ReplaceAll(seg[1:len(seg)-1], `""`, `"`)
 		}
 		if seg == "" {
 			return ""
