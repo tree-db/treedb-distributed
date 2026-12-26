@@ -1474,6 +1474,385 @@ func TestShardedDaemon_FollowerKVWriteForwardsViaTypedEndpoint(t *testing.T) {
 	}
 }
 
+func TestShardedDaemon_LaggingReplicaRestartAfterMergeDrainsRightRange(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	ports := reserveLoopbackAddrs(t, 9)
+	httpAddrs := []string{ports[0], ports[1], ports[2]}
+	raftAddrs := []string{ports[3], ports[4], ports[5]}
+	streamAddrs := []string{ports[6], ports[7], ports[8]}
+
+	peers := map[uint64]string{
+		1: raftAddrs[0],
+		2: raftAddrs[1],
+		3: raftAddrs[2],
+	}
+	peerStreamAddrs := map[uint64]string{
+		1: streamAddrs[0],
+		2: streamAddrs[1],
+		3: streamAddrs[2],
+	}
+	peerHTTPAddrs := map[uint64]string{
+		1: "http://" + httpAddrs[0],
+		2: "http://" + httpAddrs[1],
+		3: "http://" + httpAddrs[2],
+	}
+
+	rootDir := t.TempDir()
+	dataDirs := []string{
+		filepath.Join(rootDir, "n1"),
+		filepath.Join(rootDir, "n2"),
+		filepath.Join(rootDir, "n3"),
+	}
+	mkCfg := func(i int) NodeConfig {
+		return NodeConfig{
+			Mode:            ModeSelfHosted,
+			NodeID:          uint64(i + 1),
+			DataDir:         dataDirs[i],
+			MultiRange:      true,
+			HTTPAddr:        httpAddrs[i],
+			RaftAddr:        raftAddrs[i],
+			P2PStreamAddr:   streamAddrs[i],
+			Peers:           peers,
+			PeerStreamAddrs: peerStreamAddrs,
+			PeerHTTPAddrs:   peerHTTPAddrs,
+			TickInterval:    10 * time.Millisecond,
+			ElectionTick:    8,
+			HeartbeatTick:   1,
+			PollInterval:    15 * time.Millisecond,
+			DisableWALSync:  true,
+		}
+	}
+
+	nodes := make([]*Node, 3)
+	for i := 0; i < 3; i++ {
+		n, err := NewNode(ctx, mkCfg(i))
+		if err != nil {
+			for j := 0; j < i; j++ {
+				_ = nodes[j].Close(context.Background())
+			}
+			t.Fatalf("NewNode(%d): %v", i+1, err)
+		}
+		nodes[i] = n
+	}
+	defer func() {
+		for _, n := range nodes {
+			if n != nil {
+				_ = n.Close(context.Background())
+			}
+		}
+	}()
+
+	waitAllRangeCount := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			ok := true
+			for _, n := range nodes {
+				if st, err := n.Status(); err != nil || st.RangeCount != want {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for all 3 nodes to reach RangeCount=%d", want)
+	}
+	waitAllRangeCount(1)
+
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	putKV := func(baseURL, key, val string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, baseURL+"/kv/"+key, strings.NewReader(val))
+		if err != nil {
+			t.Fatalf("build PUT %s: %v", key, err)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT %s: %v", key, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT %s status=%d body=%s", key, resp.StatusCode, string(body))
+		}
+	}
+
+	// Split range 1 at "kv/m" and wait for all 3 nodes to persist range-1 & range-2 at epoch 2.
+	putKV(nodes[0].HTTPURL(), "a-pre", "va")
+	putKV(nodes[0].HTTPURL(), "z-pre", "vz")
+	resp, err := httpClient.Post(nodes[0].HTTPURL()+"/v1/ranges/split", "application/json", strings.NewReader(`{"range_id":1,"split_key":"kv/m"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/ranges/split: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("split status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	waitAllRangeCount(2)
+
+	var leaderNode, donorNode *Node
+	laggingIdx := -1
+	for i, n := range nodes {
+		if n.MetaRaftStore().IsLeader() {
+			leaderNode = n
+		} else if donorNode == nil {
+			donorNode = n
+		} else {
+			laggingIdx = i
+		}
+	}
+	if leaderNode == nil || donorNode == nil || laggingIdx < 0 {
+		t.Fatalf("failed to partition 3 nodes into leader/donor/lagging")
+	}
+
+	// Pause donorNode's reconciler so donorNode retains range-2's Raft log
+	// until the restarted lagging node has drained it.
+	donorNode.stopRangeReconciler()
+
+	// Shut down laggingNode completely BEFORE committing right-range writes and merge.
+	if err := nodes[laggingIdx].Close(ctx); err != nil {
+		t.Fatalf("close lagging node %d: %v", laggingIdx+1, err)
+	}
+	nodes[laggingIdx] = nil
+
+	// Commit 5 writes into range-2 across the 2/3 quorum {leaderNode, donorNode}.
+	missedKeys := make(map[string]string, 5)
+	for i := 1; i <= 5; i++ {
+		k := fmt.Sprintf("z-restart-%02d", i)
+		v := fmt.Sprintf("val-restart-%02d", i)
+		missedKeys[k] = v
+		putKV(leaderNode.HTTPURL(), k, v)
+	}
+
+	// Commit merge (range 1 + range 2 -> range 1 epoch 3) on leaderNode so _meta
+	// advances to [range-1 ["", +inf) epoch 3] and removes range-2 before restart.
+	mergeResp, err := httpClient.Post(leaderNode.HTTPURL()+"/v1/ranges/merge", "application/json", strings.NewReader(`{"left_range_id":1,"right_range_id":2}`))
+	if err != nil {
+		t.Fatalf("POST /v1/ranges/merge: %v", err)
+	}
+	mergeRaw, _ := io.ReadAll(mergeResp.Body)
+	_ = mergeResp.Body.Close()
+	if mergeResp.StatusCode != http.StatusOK {
+		t.Fatalf("merge status=%d body=%s", mergeResp.StatusCode, string(mergeRaw))
+	}
+
+	// Restart the lagging node from disk: Phase C MUST mount range-1 using its
+	// persisted pre-merge LocalRangeMeta (epoch 2, ["", "kv/m")), drain range-2's
+	// missed WAL entries into SharedDB, and replay MergeBarrier to reach epoch 3!
+	restarted, err := NewNode(ctx, mkCfg(laggingIdx))
+	if err != nil {
+		t.Fatalf("restart lagging node %d: %v", laggingIdx+1, err)
+	}
+	nodes[laggingIdx] = restarted
+
+	convergeDeadline := time.Now().Add(25 * time.Second)
+	for time.Now().Before(convergeDeadline) {
+		h1 := restarted.RangeManager().Host(1)
+		if h1 != nil && h1.RangeEpoch() == 3 && restarted.RangeManager().RangeCount() == 1 {
+			b, ok := h1.RangeBounds()
+			if ok && len(b.StartKey) == 0 && len(b.EndKey) == 0 {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	h1 := restarted.RangeManager().Host(1)
+	if h1 == nil || h1.RangeEpoch() != 3 || restarted.RangeManager().RangeCount() != 1 {
+		var ep uint64
+		if h1 != nil {
+			ep = h1.RangeEpoch()
+		}
+		t.Fatalf("restarted lagging node did not converge to merged range-1 epoch 3: host1=%v epoch=%d rangeCount=%d",
+			h1 != nil, ep, restarted.RangeManager().RangeCount())
+	}
+
+	// Verify ALL 5 pre-merge right-range keys were drained directly into restarted's SharedDB!
+	for k, want := range missedKeys {
+		rawVal, gerr := restarted.RangeManager().DB().Get(makeKVDBKey(k))
+		if gerr != nil || string(rawVal) != want {
+			t.Fatalf("restarted SharedDB.Get(%q): got=%q err=%v want=%q", k, string(rawVal), gerr, want)
+		}
+		getResp, herr := httpClient.Get(restarted.HTTPURL() + "/kv/" + k + "?consistency=linearizable")
+		if herr != nil {
+			t.Fatalf("restarted GET %s: %v", k, herr)
+		}
+		got, _ := io.ReadAll(getResp.Body)
+		_ = getResp.Body.Close()
+		if getResp.StatusCode != http.StatusOK || string(got) != want {
+			t.Fatalf("restarted GET %s: status=%d got=%q want=%q", k, getResp.StatusCode, string(got), want)
+		}
+	}
+
+	// Also converge donorNode cleanly.
+	donorDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(donorDeadline) {
+		if err := donorNode.reconcileRangesOnce(ctx); err == nil && donorNode.RangeManager().RangeCount() == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if donorNode.RangeManager().RangeCount() != 1 {
+		t.Fatalf("donorNode rangeCount=%d want 1", donorNode.RangeManager().RangeCount())
+	}
+}
+
+func TestShardedDaemon_MultiFollowerKVForwardSkipsReadOnlyCandidate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	ports := reserveLoopbackAddrs(t, 9)
+	httpAddrs := []string{ports[0], ports[1], ports[2]}
+	raftAddrs := []string{ports[3], ports[4], ports[5]}
+	streamAddrs := []string{ports[6], ports[7], ports[8]}
+
+	peers := map[uint64]string{
+		1: raftAddrs[0],
+		2: raftAddrs[1],
+		3: raftAddrs[2],
+	}
+	peerStreamAddrs := map[uint64]string{
+		1: streamAddrs[0],
+		2: streamAddrs[1],
+		3: streamAddrs[2],
+	}
+	peerHTTPAddrs := map[uint64]string{
+		1: "http://" + httpAddrs[0],
+		2: "http://" + httpAddrs[1],
+		3: "http://" + httpAddrs[2],
+	}
+
+	// Node 1 (first in Voters and default LeaseholderNodeID=1) and Node 2 are
+	// RoleFollower (returning HTTP 409 read_only_replica on /v1/ranges/kv-submit),
+	// while Node 3 is RolePrimary. Forwarding from Node 2 MUST skip Node 1's 409
+	// read_only_replica rather than aborting as a stale epoch and succeed on Node 3!
+	roles := []virtuallog.Role{virtuallog.RoleFollower, virtuallog.RoleFollower, virtuallog.RolePrimary}
+	nodes := make([]*Node, 3)
+	for i := 0; i < 3; i++ {
+		id := uint64(i + 1)
+		n, err := NewNode(ctx, NodeConfig{
+			Mode:            ModeSelfHosted,
+			Role:            roles[i],
+			NodeID:          id,
+			DataDir:         filepath.Join(t.TempDir(), fmt.Sprintf("n%d", id)),
+			MultiRange:      true,
+			HTTPAddr:        httpAddrs[i],
+			RaftAddr:        raftAddrs[i],
+			P2PStreamAddr:   streamAddrs[i],
+			Peers:           peers,
+			PeerStreamAddrs: peerStreamAddrs,
+			PeerHTTPAddrs:   peerHTTPAddrs,
+			TickInterval:    10 * time.Millisecond,
+			ElectionTick:    8,
+			HeartbeatTick:   1,
+			PollInterval:    15 * time.Millisecond,
+			DisableWALSync:  true,
+		})
+		if err != nil {
+			for j := 0; j < i; j++ {
+				_ = nodes[j].Close(context.Background())
+			}
+			t.Fatalf("NewNode(%d): %v", id, err)
+		}
+		nodes[i] = n
+	}
+	defer func() {
+		for _, n := range nodes {
+			if n != nil {
+				_ = n.Close(context.Background())
+			}
+		}
+	}()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		ok := true
+		for _, n := range nodes {
+			if st, err := n.Status(); err != nil || st.RangeCount != 1 {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if nodes[0].RangeManager().Host(1).Role() != virtuallog.RoleFollower ||
+		nodes[1].RangeManager().Host(1).Role() != virtuallog.RoleFollower ||
+		nodes[2].RangeManager().Host(1).Role() != virtuallog.RolePrimary {
+		t.Fatalf("unexpected range 1 roles: n1=%v n2=%v n3=%v",
+			nodes[0].RangeManager().Host(1).Role(),
+			nodes[1].RangeManager().Host(1).Role(),
+			nodes[2].RangeManager().Host(1).Role())
+	}
+
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	// PUT /kv/multi-fwd sent to RoleFollower node 2 -> candidate 1 (node 1) returns
+	// 409 read_only_replica -> MUST continue to candidate 2 (node 3, RolePrimary) and succeed!
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, nodes[1].HTTPURL()+"/kv/multi-fwd", strings.NewReader("multi-val"))
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("follower PUT /kv/multi-fwd: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("follower PUT /kv/multi-fwd status=%d body=%s", resp.StatusCode, string(body))
+	}
+
+	// Verify linearizable read on both follower node 2 and primary node 3.
+	for _, idx := range []int{1, 2} {
+		getResp, gerr := httpClient.Get(nodes[idx].HTTPURL() + "/kv/multi-fwd?consistency=linearizable")
+		if gerr != nil {
+			t.Fatalf("node %d GET /kv/multi-fwd: %v", idx+1, gerr)
+		}
+		got, _ := io.ReadAll(getResp.Body)
+		_ = getResp.Body.Close()
+		if getResp.StatusCode != http.StatusOK || string(got) != "multi-val" {
+			t.Fatalf("node %d GET /kv/multi-fwd: status=%d got=%q want multi-val", idx+1, getResp.StatusCode, string(got))
+		}
+	}
+
+	// POST /v1/kv/write on follower node 2 also skips read-only node 1 and succeeds on node 3!
+	v1Resp, err := httpClient.Post(nodes[1].HTTPURL()+"/v1/kv/write", "application/json", strings.NewReader(`{"key":"multi-v1","value":"multi-v1-val"}`))
+	if err != nil {
+		t.Fatalf("follower POST /v1/kv/write: %v", err)
+	}
+	v1Body, _ := io.ReadAll(v1Resp.Body)
+	_ = v1Resp.Body.Close()
+	if v1Resp.StatusCode != http.StatusOK {
+		t.Fatalf("follower POST /v1/kv/write status=%d body=%s", v1Resp.StatusCode, string(v1Body))
+	}
+
+	// DELETE /kv/multi-fwd on follower node 2 skips read-only node 1 and succeeds on node 3!
+	delReq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, nodes[1].HTTPURL()+"/kv/multi-fwd", nil)
+	delResp, err := httpClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("follower DELETE /kv/multi-fwd: %v", err)
+	}
+	delBody, _ := io.ReadAll(delResp.Body)
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("follower DELETE /kv/multi-fwd status=%d body=%s", delResp.StatusCode, string(delBody))
+	}
+
+	getDelResp, err := httpClient.Get(nodes[2].HTTPURL() + "/kv/multi-fwd?consistency=linearizable")
+	if err != nil {
+		t.Fatalf("primary GET deleted /kv/multi-fwd: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, getDelResp.Body)
+	_ = getDelResp.Body.Close()
+	if getDelResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("primary GET deleted /kv/multi-fwd: status=%d want 404", getDelResp.StatusCode)
+	}
+}
+
 // --- Minimal pgwire & mongo wire helpers for sharded daemon E2E tests ---
 
 type nodePGClient struct {

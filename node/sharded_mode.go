@@ -32,11 +32,12 @@ import (
 )
 
 const (
-	headerRangeAdminHop      = "X-TreeDB-Range-Admin-Hop"
-	headerRangeKVHop         = "X-TreeDB-Range-KV-Hop"
-	defaultReconcilePassWait = 2 * time.Second
-	errCodeConflict          = "conflict"
-	errCodeNotImplemented    = "not_implemented"
+	headerRangeAdminHop       = "X-TreeDB-Range-Admin-Hop"
+	headerRangeKVHop          = "X-TreeDB-Range-KV-Hop"
+	defaultReconcilePassWait  = 2 * time.Second
+	errCodeConflict           = "conflict"
+	errCodeRangeEpochMismatch = "range_epoch_mismatch"
+	errCodeNotImplemented     = "not_implemented"
 )
 
 type rangesListResponse struct {
@@ -516,6 +517,11 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 	}
 
 	// Phase C: Mount any newly appearing active ranges where this node is a replica.
+	// If persisted LocalRangeMeta shows this node is behind desc.RangeEpoch
+	// (e.g., restarted after a merge or split published to _meta before this
+	// replica replayed the barrier), mount using the persisted (Bounds, Epoch)
+	// so OpenPartitionHost / SyncOnce replays the barrier in order and drains
+	// any retired merge source before adopting desc.RangeEpoch.
 	// Mount multiple missing ranges concurrently so multi-node restarts with >1
 	// range never stall waiting on mismatched mount ordering across peers.
 	var toMount []rangedir.RangeDescriptor
@@ -528,16 +534,75 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 		}
 		toMount = append(toMount, desc)
 	}
-	if len(toMount) == 1 {
-		desc := toMount[0]
+	mountOne := func(desc rangedir.RangeDescriptor) error {
+		mountDesc := desc.Clone()
+		restoredOlderMeta := false
+		if meta, found, rerr := virtuallog.ReadLocalRangeMeta(n.rangeMgr.DB(), desc.PartitionID()); rerr == nil &&
+			found && !meta.Retired && meta.RangeEpoch > 0 && meta.RangeEpoch < desc.RangeEpoch {
+			mountDesc.StartKey = append([]byte(nil), meta.Bounds.StartKey...)
+			mountDesc.EndKey = append([]byte(nil), meta.Bounds.EndKey...)
+			mountDesc.RangeEpoch = meta.RangeEpoch
+			restoredOlderMeta = true
+		}
+
 		role := n.rangeMountRole(desc)
 		isLearner := slices.Contains(desc.Learners, n.cfg.NodeID)
-		if _, merr := n.rangeMgr.MountRange(ctx, MountRangeConfig{
-			Descriptor:       desc,
+		mcfg := MountRangeConfig{
+			Descriptor:       mountDesc,
 			Role:             role,
 			AutoStartTailing: role == virtuallog.RoleFollower,
 			Join:             isLearner,
-		}); merr != nil {
+		}
+		host, merr := n.rangeMgr.MountRange(ctx, mcfg)
+		if merr != nil && errors.Is(merr, virtuallog.ErrRightRangeNotDrained) {
+			if drainErr := n.reopenAndDrainMissingMergeSource(ctx, desc, merr); drainErr == nil {
+				host, merr = n.rangeMgr.MountRange(ctx, mcfg)
+			}
+		}
+		if merr != nil {
+			return merr
+		}
+		if restoredOlderMeta && host != nil {
+			curBounds, hasBounds := host.RangeBounds()
+			needsSync := host.RangeEpoch() < desc.RangeEpoch || !hasBounds ||
+				!bytes.Equal(curBounds.StartKey, desc.StartKey) ||
+				!bytes.Equal(curBounds.EndKey, desc.EndKey)
+			if needsSync {
+				if _, syncErr := host.SyncOnce(ctx); syncErr != nil {
+					if errors.Is(syncErr, virtuallog.ErrRightRangeNotDrained) {
+						if drainErr := n.reopenAndDrainMissingMergeSource(ctx, desc, syncErr); drainErr == nil {
+							_, syncErr = host.SyncOnce(ctx)
+						}
+					}
+					if syncErr != nil {
+						return syncErr
+					}
+				}
+				curBounds, hasBounds = host.RangeBounds()
+			}
+			if host.RangeEpoch() > desc.RangeEpoch {
+				return nil
+			}
+			if host.RangeEpoch() >= desc.RangeEpoch && hasBounds &&
+				bytes.Equal(curBounds.StartKey, desc.StartKey) &&
+				bytes.Equal(curBounds.EndKey, desc.EndKey) {
+				if ps, ok := host.PendingSplitBarrier(); ok && desc.RangeEpoch >= ps.NextRangeEpoch {
+					_ = host.MarkSplitPublished(ctx, desc.RangeEpoch)
+				}
+				if pm, ok := host.PendingMergeBarrier(); ok && desc.RangeEpoch >= pm.NextRangeEpoch {
+					_ = host.MarkMergePublished(ctx, desc.RangeEpoch)
+				}
+				if uerr := n.rangeMgr.UpdateRangeBounds(desc.RangeID, desc.StartKey, desc.EndKey, desc.RangeEpoch); uerr != nil && !errors.Is(uerr, rangedir.ErrStaleRangeEpoch) {
+					return uerr
+				}
+			} else {
+				return fmt.Errorf("node: restored range %d barrier not yet applied locally (epoch=%d want=%d)", desc.RangeID, host.RangeEpoch(), desc.RangeEpoch)
+			}
+		}
+		return nil
+	}
+	if len(toMount) == 1 {
+		if merr := mountOne(toMount[0]); merr != nil {
 			recordErr(merr)
 		}
 	} else if len(toMount) > 1 {
@@ -547,17 +612,10 @@ func (n *Node) reconcileRangesOnce(ctx context.Context) error {
 		)
 		for _, desc := range toMount {
 			d := desc
-			role := n.rangeMountRole(d)
-			isLearner := slices.Contains(d.Learners, n.cfg.NodeID)
 			mountWG.Add(1)
 			go func() {
 				defer mountWG.Done()
-				if _, merr := n.rangeMgr.MountRange(ctx, MountRangeConfig{
-					Descriptor:       d,
-					Role:             role,
-					AutoStartTailing: role == virtuallog.RoleFollower,
-					Join:             isLearner,
-				}); merr != nil {
+				if merr := mountOne(d); merr != nil {
 					errMu.Lock()
 					recordErr(merr)
 					errMu.Unlock()
@@ -600,8 +658,22 @@ func (n *Node) reopenAndDrainMissingMergeSource(ctx context.Context, surviving r
 		return err
 	}
 	meta, found, err := virtuallog.ReadLocalRangeMeta(n.rangeMgr.DB(), partID)
-	if err != nil || !found {
+	if err != nil {
 		return drainErr
+	}
+	var bounds replication.RangeBounds
+	var rangeEpoch uint64
+	if found {
+		bounds = meta.Bounds.Clone()
+		rangeEpoch = meta.RangeEpoch
+	} else {
+		// Replica may have been offline across both split and merge so no
+		// LocalRangeMeta exists yet for the retired right range; its keys are
+		// strictly contained within the surviving merged bounds.
+		bounds = replication.RangeBounds{
+			StartKey: append([]byte(nil), surviving.StartKey...),
+			EndKey:   append([]byte(nil), surviving.EndKey...),
+		}
 	}
 	voters := append([]uint64(nil), surviving.Voters...)
 	if len(voters) == 0 {
@@ -626,13 +698,12 @@ func (n *Node) reopenAndDrainMissingMergeSource(ctx context.Context, surviving r
 	if err != nil {
 		return err
 	}
-	bounds := meta.Bounds.Clone()
 	tmpHost, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
 		PartitionID:            partID,
 		OwnerID:                n.cfg.OwnerID,
 		SharedDB:               n.rangeMgr.DB(),
 		RangeBounds:            &bounds,
-		RangeEpoch:             meta.RangeEpoch,
+		RangeEpoch:             rangeEpoch,
 		Loglet:                 &compactionBridgingLoglet{inner: skLoglet},
 		ApplyFuncFactory:       n.makeNodeApplyFunc,
 		CanBatchApply:          canBatchKVCommand,
@@ -1462,7 +1533,15 @@ func (n *Node) forwardMultiRangeKV(
 			}, outDesc, nil
 		}
 		if resp.StatusCode == http.StatusConflict {
-			return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, virtuallog.ErrRangeEpochMismatch
+			var apiErr apiErrorResponse
+			_ = json.Unmarshal(respBody, &apiErr)
+			if apiErr.Code == errCodeRangeEpochMismatch {
+				return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, virtuallog.ErrRangeEpochMismatch
+			}
+			// Read-only / non-primary / not-leader conflict on this peer:
+			// try the next candidate rather than aborting as a stale epoch.
+			lastErr = fmt.Errorf("forward range kv submit to %s: HTTP %d (%s): %s", baseURL, resp.StatusCode, apiErr.Code, strings.TrimSpace(string(respBody)))
+			continue
 		}
 		lastErr = fmt.Errorf("forward range kv submit to %s: HTTP %d: %s", baseURL, resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
@@ -1514,7 +1593,7 @@ func (n *Node) handleV1RangesKVSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.ExpectedEpoch > 0 && desc.RangeEpoch != req.ExpectedEpoch {
-		writeAPIError(w, http.StatusConflict, errCodeConflict, fmt.Sprintf("expected range epoch %d != actual %d", req.ExpectedEpoch, desc.RangeEpoch))
+		writeAPIError(w, http.StatusConflict, errCodeRangeEpochMismatch, fmt.Sprintf("expected range epoch %d != actual %d", req.ExpectedEpoch, desc.RangeEpoch))
 		return
 	}
 	host := n.rangeMgr.Host(desc.RangeID)
@@ -1536,8 +1615,11 @@ func (n *Node) handleV1RangesKVSubmit(w http.ResponseWriter, r *http.Request) {
 		if n.rangeRouter != nil {
 			n.rangeRouter.ApplyMismatchError(desc, err)
 		}
-		if errors.Is(err, virtuallog.ErrRangeEpochMismatch) || errors.Is(err, rangedir.ErrRangeEpochMismatch) {
-			writeAPIError(w, http.StatusConflict, errCodeConflict, err.Error())
+		if errors.Is(err, virtuallog.ErrRangeEpochMismatch) ||
+			errors.Is(err, rangedir.ErrRangeEpochMismatch) ||
+			errors.Is(err, virtuallog.ErrRangeRetired) ||
+			errors.Is(err, virtuallog.ErrPendingBarrierUnpublished) {
+			writeAPIError(w, http.StatusConflict, errCodeRangeEpochMismatch, err.Error())
 			return
 		}
 		writeMappedError(w, err)
