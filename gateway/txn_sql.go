@@ -16,6 +16,7 @@ import (
 	"treedb.dev/protocol/pgwire"
 	tdbsql "treedb.dev/sql"
 
+	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/hlc"
 	"github.com/tree-db/treedb-distributed/txn"
 )
@@ -36,9 +37,12 @@ func (d *DistributedSQLDriver) Open(string) (driver.Conn, error) {
 // DistributedSQLConnector backs pgwire.Server with multi-shard SSI / SI
 // transactions via txn.TxnCoordinator.
 type DistributedSQLConnector struct {
-	coord  *txn.TxnCoordinator
-	mu     sync.RWMutex
-	tables map[string]*sqlTableDef
+	coord         *txn.TxnCoordinator
+	mu            sync.RWMutex
+	tables        map[string]*sqlTableDef
+	uniqueIndexes map[string][]string
+	metadataStore controlplane.MetadataStore
+	schemaTracker *schemaConstraintTracker
 }
 
 // NewDistributedSQLConnector creates a database/sql/driver.Connector wired onto
@@ -48,9 +52,33 @@ func NewDistributedSQLConnector(coord *txn.TxnCoordinator) (*DistributedSQLConne
 		return nil, fmt.Errorf("%w: nil TxnCoordinator", txn.ErrInvalidConfig)
 	}
 	return &DistributedSQLConnector{
-		coord:  coord,
-		tables: make(map[string]*sqlTableDef),
+		coord:         coord,
+		tables:        make(map[string]*sqlTableDef),
+		uniqueIndexes: make(map[string][]string),
+		schemaTracker: newSchemaConstraintTracker(),
 	}, nil
+}
+
+// SetMetadataStore configures the control-plane MetadataStore used by
+// declarative SQL SET LOCALITY, ALTER DATABASE ... SURVIVE, and ASYNC
+// ACTIVE_ACTIVE CONFLICT POLICY DDL statements.
+func (c *DistributedSQLConnector) SetMetadataStore(store controlplane.MetadataStore) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.metadataStore = store
+	c.mu.Unlock()
+}
+
+func (c *DistributedSQLConnector) getMetadataStore() controlplane.MetadataStore {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	st := c.metadataStore
+	c.mu.RUnlock()
+	return st
 }
 
 // NewDistributedPGServer mounts a real PostgreSQL wire v3 server (pgwire.Server)
@@ -78,6 +106,20 @@ func (c *DistributedSQLConnector) Driver() driver.Driver { return &DistributedSQ
 func (c *DistributedSQLConnector) registerTable(def *sqlTableDef) {
 	c.mu.Lock()
 	c.tables[strings.ToLower(def.Name)] = def
+	c.mu.Unlock()
+}
+
+func (c *DistributedSQLConnector) registerUniqueIndex(tableName, indexName string) {
+	tbl := strings.ToLower(unquoteDDLIdent(tableName))
+	idx := strings.ToLower(unquoteDDLIdent(indexName))
+	if tbl == "" || idx == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.uniqueIndexes == nil {
+		c.uniqueIndexes = make(map[string][]string)
+	}
+	c.uniqueIndexes[tbl] = appendUniqueStrings(c.uniqueIndexes[tbl], idx)
 	c.mu.Unlock()
 }
 
@@ -211,19 +253,45 @@ func mapTxnErrToSQLState(err error) error {
 }
 
 func (c *distributedSQLConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	q := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(query), ";"))
+	inReadOnlyTx := c.activeTx != nil && c.activeTx.readOnly
+	inActiveTx := c.activeTx != nil
+	if handled, err := tryExecClusterPolicyDDL(ctx, c.connector.getMetadataStore(), c.connector.schemaTracker, inReadOnlyTx, inActiveTx, query, args); handled {
+		if err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+	}
+
+	q := strings.TrimSpace(strings.TrimSuffix(stripLeadingLocalityCommentsAndSpace(query), ";"))
 	if q == "" {
 		return driver.RowsAffected(0), nil
 	}
 	upper := strings.ToUpper(q)
+	leadTokens := scanLeadingDDLTokens(q, 3)
 
 	switch {
-	case strings.HasPrefix(upper, "CREATE TABLE"):
+	case len(leadTokens) >= 2 && strings.EqualFold(leadTokens[0], "CREATE") && strings.EqualFold(leadTokens[1], "TABLE"):
+		if inReadOnlyTx {
+			return nil, tdbsql.ErrReadOnlyTransaction
+		}
 		def, err := parseCreateTable(q)
 		if err != nil {
 			return nil, err
 		}
 		c.connector.registerTable(def)
+		c.connector.schemaTracker.RecordDDL(query)
+		return driver.RowsAffected(0), nil
+
+	case len(leadTokens) >= 3 && strings.EqualFold(leadTokens[0], "CREATE") && strings.EqualFold(leadTokens[1], "UNIQUE") && strings.EqualFold(leadTokens[2], "INDEX"):
+		if inReadOnlyTx {
+			return nil, tdbsql.ErrReadOnlyTransaction
+		}
+		tbl, idxName, ok := ExtractUniqueIndexFromCreateIndexSQL(query)
+		if !ok {
+			return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed CREATE UNIQUE INDEX statement"}
+		}
+		c.connector.registerUniqueIndex(tbl, idxName)
+		c.connector.schemaTracker.RecordUniqueIndex(tbl, idxName)
 		return driver.RowsAffected(0), nil
 
 	case strings.HasPrefix(upper, "INSERT INTO"):
@@ -259,7 +327,16 @@ func (c *distributedSQLConn) ExecContext(ctx context.Context, query string, args
 }
 
 func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	q := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(query), ";"))
+	inReadOnlyTx := c.activeTx != nil && c.activeTx.readOnly
+	inActiveTx := c.activeTx != nil
+	if handled, err := tryExecClusterPolicyDDL(ctx, c.connector.getMetadataStore(), c.connector.schemaTracker, inReadOnlyTx, inActiveTx, query, args); handled {
+		if err != nil {
+			return nil, err
+		}
+		return &distributedSQLRows{}, nil
+	}
+
+	q := strings.TrimSpace(strings.TrimSuffix(stripLeadingLocalityCommentsAndSpace(query), ";"))
 	upper := strings.ToUpper(q)
 	if !strings.HasPrefix(upper, "SELECT ") {
 		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateFeatureNotSupported, Message: "unsupported distributed SQL query: " + q}
@@ -624,27 +701,37 @@ func unquoteSQLScalar(s string) string {
 }
 
 func parseCreateTable(q string) (*sqlTableDef, error) {
-	openIdx := strings.IndexByte(q, '(')
-	closeIdx := strings.LastIndexByte(q, ')')
-	if openIdx < 0 || closeIdx <= openIdx {
+	sanitized := stripSQLCommentsAndLiterals(q)
+	openIdx, closeIdx, name := findCreateTableBody(sanitized)
+	if openIdx < 0 || closeIdx <= openIdx || name == "" {
 		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed CREATE TABLE"}
 	}
-	headerFields := strings.Fields(q[:openIdx])
-	if len(headerFields) < 3 {
-		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "missing table name"}
-	}
-	name := strings.ToLower(unquoteSQLScalar(headerFields[len(headerFields)-1]))
-	body := q[openIdx+1 : closeIdx]
+	body := sanitized[openIdx+1 : closeIdx]
 	var cols []string
 	var pk string
-	for _, part := range strings.Split(body, ",") {
-		fields := strings.Fields(strings.TrimSpace(part))
-		if len(fields) == 0 {
+	for _, part := range splitTopLevelCommas(body) {
+		clean := strings.TrimSpace(part)
+		if clean == "" {
 			continue
 		}
-		colName := strings.ToLower(unquoteSQLScalar(fields[0]))
+		if clean[0] != '"' {
+			lead := strings.ToUpper(leadingIdentWord(clean))
+			switch lead {
+			case "CONSTRAINT", "PRIMARY", "FOREIGN", "UNIQUE", "CHECK":
+				if pk == "" {
+					if tablePK := extractTablePrimaryKeyCol(clean); tablePK != "" {
+						pk = tablePK
+					}
+				}
+				continue
+			}
+		}
+		colName := extractLeadingColumnIdent(clean)
+		if colName == "" {
+			continue
+		}
 		cols = append(cols, colName)
-		if strings.Contains(strings.ToUpper(part), "PRIMARY KEY") && pk == "" {
+		if pk == "" && hasTokenSeq(sqlUpperWordTokens(clean), "PRIMARY", "KEY") {
 			pk = colName
 		}
 	}
@@ -655,6 +742,57 @@ func parseCreateTable(q string) (*sqlTableDef, error) {
 		pk = cols[0]
 	}
 	return &sqlTableDef{Name: name, Columns: cols, PKCol: pk}, nil
+}
+
+func leadingIdentWord(s string) string {
+	i := 0
+	for i < len(s) && isSQLIdentPart(s[i]) {
+		i++
+	}
+	return s[:i]
+}
+
+func extractLeadingColumnIdent(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if s[0] == '"' {
+		i := 1
+		for i < len(s) {
+			if s[i] == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i += 2
+					continue
+				}
+				return strings.ToLower(strings.ReplaceAll(s[1:i], `""`, `"`))
+			}
+			i++
+		}
+		return ""
+	}
+	i := 0
+	for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' && s[i] != '(' && s[i] != ',' {
+		i++
+	}
+	return strings.ToLower(unquoteDDLIdent(s[:i]))
+}
+
+func extractTablePrimaryKeyCol(clause string) string {
+	rawTokens, err := tokenizeLocalityDDL(clause)
+	if err != nil {
+		return ""
+	}
+	tokens := splitParenTokens(rawTokens)
+	for i := 0; i+3 < len(tokens); i++ {
+		if strings.EqualFold(tokens[i], "PRIMARY") &&
+			strings.EqualFold(tokens[i+1], "KEY") &&
+			tokens[i+2] == "(" {
+			colTok := strings.TrimSuffix(tokens[i+3], ",")
+			return strings.ToLower(unquoteDDLIdent(colTok))
+		}
+	}
+	return ""
 }
 
 func parseInsert(q string, args []driver.NamedValue) (table string, cols, vals []string, err error) {

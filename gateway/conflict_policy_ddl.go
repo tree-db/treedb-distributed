@@ -2,9 +2,12 @@ package gateway
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"treedb.dev/protocol/pgwire"
@@ -53,10 +56,32 @@ type CollectionConflictPolicyOptions struct {
 	Schema                       *TableSchemaConstraints
 }
 
+// IsAsyncConflictPolicyDDL reports whether ddl is a declarative SQL async
+// active-active conflict policy statement:
+//
+//	ALTER TABLE <ident> SET LOCALITY ASYNC ...
+//
+// Connectors MUST test IsAsyncConflictPolicyDDL before IsLocalityDDL because
+// both share the "ALTER TABLE <ident> SET LOCALITY" prefix.
+func IsAsyncConflictPolicyDDL(ddl string) bool {
+	s := stripLeadingLocalityCommentsAndSpace(ddl)
+	if len(s) < 6 || !strings.EqualFold(s[:5], "ALTER") || isSQLIdentPart(s[5]) {
+		return false
+	}
+	tokens := scanLeadingDDLTokens(s, 6)
+	return len(tokens) >= 6 &&
+		strings.EqualFold(tokens[0], "ALTER") &&
+		strings.EqualFold(tokens[1], "TABLE") &&
+		strings.EqualFold(tokens[3], "SET") &&
+		strings.EqualFold(tokens[4], "LOCALITY") &&
+		strings.EqualFold(tokens[5], "ASYNC")
+}
+
 // ParseAsyncConflictPolicyDDL parses:
 // ALTER TABLE <table> SET LOCALITY ASYNC ACTIVE_ACTIVE CONFLICT POLICY (LWW_ROW | LWW_FIELD | CRDT) [FORCE]
 func ParseAsyncConflictPolicyDDL(ddl string) (*AsyncConflictPolicy, error) {
-	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(ddl), ";"))
+	cleaned := stripLeadingLocalityCommentsAndSpace(ddl)
+	trimmed := strings.TrimSpace(strings.TrimSuffix(cleaned, ";"))
 	if trimmed == "" {
 		return nil, sqlSyntaxErr("empty async conflict policy DDL statement")
 	}
@@ -86,7 +111,7 @@ func ParseAsyncConflictPolicyDDL(ddl string) (*AsyncConflictPolicy, error) {
 	}
 	policy, err := asyncmm.ParseConflictPolicy(unquoteDDLIdent(tokens[idx]))
 	if err != nil {
-		return nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateInvalidParameter, Message: fmt.Sprintf("%v: %v", ErrInvalidConflictPolicy, err)}
+		return nil, wrapSQLState(pgwire.SQLStateInvalidParameter, fmt.Sprintf("%v: %v", ErrInvalidConflictPolicy, err), ErrInvalidConflictPolicy)
 	}
 	idx++
 	if hasOpen {
@@ -172,20 +197,283 @@ func ExtractTableConstraintsFromCreateSQL(createDDL string) TableSchemaConstrain
 	return out
 }
 
+// ExtractUniqueIndexFromCreateIndexSQL parses standalone unique secondary index
+// DDL of the form:
+//
+//	CREATE UNIQUE INDEX [CONCURRENTLY] [IF NOT EXISTS] <idx> ON [ONLY] [schema.]<table> [USING <method>] (...)
+//
+// returning the normalized lowercase table name, normalized lowercase index
+// name, and ok=true when matched.
+func ExtractUniqueIndexFromCreateIndexSQL(query string) (tableName, indexName string, ok bool) {
+	s := stripLeadingLocalityCommentsAndSpace(query)
+	if len(s) < 7 || !strings.EqualFold(s[:6], "CREATE") || isSQLIdentPart(s[6]) {
+		return "", "", false
+	}
+	sanitized := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(stripSQLCommentsAndLiterals(s)), ";"))
+	rawTokens, err := tokenizeLocalityDDL(sanitized)
+	if err != nil {
+		return "", "", false
+	}
+	tokens := splitParenTokens(rawTokens)
+	if len(tokens) < 6 ||
+		!strings.EqualFold(tokens[0], "CREATE") ||
+		!strings.EqualFold(tokens[1], "UNIQUE") ||
+		!strings.EqualFold(tokens[2], "INDEX") {
+		return "", "", false
+	}
+	idx := 3
+	if idx < len(tokens) && strings.EqualFold(tokens[idx], "CONCURRENTLY") {
+		idx++
+	}
+	if idx+2 < len(tokens) &&
+		strings.EqualFold(tokens[idx], "IF") &&
+		strings.EqualFold(tokens[idx+1], "NOT") &&
+		strings.EqualFold(tokens[idx+2], "EXISTS") {
+		idx += 3
+	}
+	if idx >= len(tokens) {
+		return "", "", false
+	}
+	// Optional unnamed index form: CREATE UNIQUE INDEX ON <table> (...)
+	unnamed := strings.EqualFold(tokens[idx], "ON")
+	if !unnamed {
+		indexName = strings.ToLower(unquoteDDLIdent(tokens[idx]))
+		if indexName == "" {
+			return "", "", false
+		}
+		idx++
+	}
+	if idx >= len(tokens) || !strings.EqualFold(tokens[idx], "ON") {
+		return "", "", false
+	}
+	idx++
+	if idx < len(tokens) && strings.EqualFold(tokens[idx], "ONLY") {
+		idx++
+	}
+	if idx >= len(tokens) {
+		return "", "", false
+	}
+	tableName = strings.ToLower(unquoteDDLIdent(tokens[idx]))
+	if tableName == "" {
+		return "", "", false
+	}
+	idx++
+	if idx+1 < len(tokens) && strings.EqualFold(tokens[idx], "USING") {
+		idx += 2
+	}
+	// Verify a balanced column/expression parenthesized list exists.
+	if idx >= len(tokens) || tokens[idx] != "(" {
+		return "", "", false
+	}
+	depth := 0
+	closed := false
+	for i := idx; i < len(tokens); i++ {
+		if tokens[i] == "(" {
+			depth++
+		} else if tokens[i] == ")" {
+			depth--
+			if depth == 0 {
+				closed = true
+				break
+			}
+		}
+	}
+	if !closed {
+		return "", "", false
+	}
+	if unnamed {
+		indexName = tableName + "_unique_idx"
+	}
+	return tableName, indexName, true
+}
+
+// schemaConstraintTracker maintains per-connector table relational invariants
+// discovered from successful CREATE TABLE and CREATE UNIQUE INDEX statements so
+// ApplyAsyncConflictPolicyDDL always receives a non-nil *TableSchemaConstraints.
+type schemaConstraintTracker struct {
+	mu     sync.RWMutex
+	tables map[string]*TableSchemaConstraints
+}
+
+func newSchemaConstraintTracker() *schemaConstraintTracker {
+	return &schemaConstraintTracker{
+		tables: make(map[string]*TableSchemaConstraints),
+	}
+}
+
+func (t *schemaConstraintTracker) RecordDDL(query string) {
+	if t == nil {
+		return
+	}
+	s := stripLeadingLocalityCommentsAndSpace(query)
+	if len(s) < 7 || !strings.EqualFold(s[:6], "CREATE") || isSQLIdentPart(s[6]) {
+		return
+	}
+	if tbl, idxName, ok := ExtractUniqueIndexFromCreateIndexSQL(s); ok {
+		t.RecordUniqueIndex(tbl, idxName)
+		return
+	}
+	constraints := ExtractTableConstraintsFromCreateSQL(s)
+	if constraints.TableName != "" {
+		t.MergeTableConstraints(constraints)
+	}
+}
+
+func (t *schemaConstraintTracker) MergeTableConstraints(c TableSchemaConstraints) {
+	if t == nil {
+		return
+	}
+	name := strings.ToLower(unquoteDDLIdent(c.TableName))
+	if name == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.tables == nil {
+		t.tables = make(map[string]*TableSchemaConstraints)
+	}
+	entry := t.tables[name]
+	if entry == nil {
+		entry = &TableSchemaConstraints{TableName: name}
+		t.tables[name] = entry
+	}
+	entry.ForeignKeys = appendUniqueStrings(entry.ForeignKeys, c.ForeignKeys...)
+	entry.UniqueSecondaryIndexes = appendUniqueStrings(entry.UniqueSecondaryIndexes, c.UniqueSecondaryIndexes...)
+	entry.StrictCheckConstraints = appendUniqueStrings(entry.StrictCheckConstraints, c.StrictCheckConstraints...)
+}
+
+func (t *schemaConstraintTracker) RecordUniqueIndex(tableName, indexName string) {
+	if t == nil {
+		return
+	}
+	tbl := strings.ToLower(unquoteDDLIdent(tableName))
+	idx := strings.ToLower(unquoteDDLIdent(indexName))
+	if tbl == "" || idx == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.tables == nil {
+		t.tables = make(map[string]*TableSchemaConstraints)
+	}
+	entry := t.tables[tbl]
+	if entry == nil {
+		entry = &TableSchemaConstraints{TableName: tbl}
+		t.tables[tbl] = entry
+	}
+	entry.UniqueSecondaryIndexes = appendUniqueStrings(entry.UniqueSecondaryIndexes, idx)
+}
+
+// Snapshot returns a non-nil deep copy of tracked constraints for tableName.
+// Even when no constraints are recorded (or t == nil), it returns an initialized
+// non-nil *TableSchemaConstraints so ValidateAsyncConflictPolicyGuardrails is
+// never skipped via a nil pointer.
+func (t *schemaConstraintTracker) Snapshot(tableName string) *TableSchemaConstraints {
+	norm := strings.ToLower(unquoteDDLIdent(tableName))
+	out := &TableSchemaConstraints{TableName: norm}
+	if t == nil || norm == "" {
+		return out
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	mergeEntry := func(key string) {
+		entry := t.tables[key]
+		if entry == nil {
+			return
+		}
+		out.ForeignKeys = appendUniqueStrings(out.ForeignKeys, entry.ForeignKeys...)
+		out.UniqueSecondaryIndexes = appendUniqueStrings(out.UniqueSecondaryIndexes, entry.UniqueSecondaryIndexes...)
+		out.StrictCheckConstraints = appendUniqueStrings(out.StrictCheckConstraints, entry.StrictCheckConstraints...)
+	}
+	mergeEntry(norm)
+	if !strings.Contains(norm, ".") {
+		mergeEntry("public." + norm)
+	} else if short, ok := strings.CutPrefix(norm, "public."); ok {
+		mergeEntry(short)
+	}
+	return out
+}
+
+func appendUniqueStrings(dst []string, items ...string) []string {
+	for _, it := range items {
+		if it == "" || slices.Contains(dst, it) {
+			continue
+		}
+		dst = append(dst, it)
+	}
+	return dst
+}
+
+// tryExecClusterPolicyDDL intercepts declarative SQL async conflict-policy DDL
+// and locality/survival DDL across all pgwire SQL connectors.
+// It always tests IsAsyncConflictPolicyDDL before IsLocalityDDL so ordinary
+// ALTER TABLE statements pass through untouched (handled=false).
+func tryExecClusterPolicyDDL(
+	ctx context.Context,
+	store controlplane.MetadataStore,
+	tracker *schemaConstraintTracker,
+	inReadOnlyTx bool,
+	inActiveTx bool,
+	query string,
+	args []driver.NamedValue,
+) (handled bool, err error) {
+	isAsync := IsAsyncConflictPolicyDDL(query)
+	isLocality := !isAsync && IsLocalityDDL(query)
+	if !isAsync && !isLocality {
+		return false, nil
+	}
+	if inReadOnlyTx {
+		return true, tdbsql.ErrReadOnlyTransaction
+	}
+	if inActiveTx {
+		return true, &tdbsql.SQLStateError{
+			Code:    sqlStateActiveSQLTransaction,
+			Message: "cannot run SET LOCALITY / CONFLICT POLICY inside a transaction block",
+		}
+	}
+	if len(args) > 0 {
+		return true, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: "parameterized SET LOCALITY / CONFLICT POLICY DDL is not supported",
+		}
+	}
+	if store == nil {
+		return true, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: "SET LOCALITY / CONFLICT POLICY DDL requires a configured MetadataStore",
+		}
+	}
+	if isAsync {
+		pol, perr := ParseAsyncConflictPolicyDDL(query)
+		if perr != nil {
+			return true, mapLocalityDDLError(perr)
+		}
+		schema := tracker.Snapshot(pol.Target)
+		_, aerr := ApplyAsyncConflictPolicyDDL(ctx, store, schema, query)
+		return true, mapLocalityDDLError(aerr)
+	}
+	_, aerr := ApplyLocalityDDL(ctx, store, query)
+	return true, mapLocalityDDLError(aerr)
+}
+
 // ApplyAsyncConflictPolicyDDL parses ddl, verifies schema/target match and
 // enforces fail-closed guardrails, and persists into _meta via CAS.
 func ApplyAsyncConflictPolicyDDL(ctx context.Context, store controlplane.MetadataStore, schema *TableSchemaConstraints, ddl string) (*AsyncConflictPolicy, error) {
 	pol, err := ParseAsyncConflictPolicyDDL(ddl)
 	if err != nil {
-		return nil, err
+		return nil, mapLocalityDDLError(err)
 	}
 	if err := validateSchemaTargetMatch(schema, pol.Target, ""); err != nil {
-		return nil, err
+		return nil, mapLocalityDDLError(err)
 	}
 	if err := ValidateAsyncConflictPolicyGuardrails(schema, pol.Forced); err != nil {
-		return nil, err
+		return nil, mapLocalityDDLError(err)
 	}
-	return persistAsyncConflictPolicyCAS(ctx, store, *pol)
+	saved, err := persistAsyncConflictPolicyCAS(ctx, store, *pol)
+	if err != nil {
+		return nil, mapLocalityDDLError(err)
+	}
+	return saved, nil
 }
 
 // ApplyCollectionConflictPolicy validates MongoDB/NativeWire conflict policy options and persists via CAS.

@@ -656,9 +656,11 @@ func (a *rangeSubmitterAdapter) SubmitCommandEntryWithPreCommitV1(
 }
 
 type rangeSQLConnector struct {
-	rr        *RangeRouter
-	local     driver.Connector
-	branchMgr *controlplane.PITRBranchManager
+	rr            *RangeRouter
+	local         driver.Connector
+	branchMgr     *controlplane.PITRBranchManager
+	metadataStore controlplane.MetadataStore
+	schemaTracker *schemaConstraintTracker
 }
 
 func (c *rangeSQLConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -666,16 +668,24 @@ func (c *rangeSQLConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &rangeSQLConn{rr: c.rr, local: localConn, branchMgr: c.branchMgr}, nil
+	return &rangeSQLConn{
+		rr:            c.rr,
+		local:         localConn,
+		branchMgr:     c.branchMgr,
+		metadataStore: c.metadataStore,
+		schemaTracker: c.schemaTracker,
+	}, nil
 }
 
 func (c *rangeSQLConnector) Driver() driver.Driver { return c.local.Driver() }
 
 type rangeSQLConn struct {
-	rr           *RangeRouter
-	local        driver.Conn
-	branchMgr    *controlplane.PITRBranchManager
-	inReadOnlyTx bool
+	rr            *RangeRouter
+	local         driver.Conn
+	branchMgr     *controlplane.PITRBranchManager
+	metadataStore controlplane.MetadataStore
+	schemaTracker *schemaConstraintTracker
+	inReadOnlyTx  bool
 }
 
 type rangeReadOnlySQLTx struct {
@@ -768,6 +778,12 @@ func (c *rangeSQLConn) ExecContext(ctx context.Context, query string, args []dri
 		}
 		return rangeSQLResult{rowsAffected: 0}, nil
 	}
+	if handled, err := tryExecClusterPolicyDDL(ctx, c.metadataStore, c.schemaTracker, c.inReadOnlyTx, false, query, args); handled {
+		if err != nil {
+			return nil, err
+		}
+		return rangeSQLResult{rowsAffected: 0}, nil
+	}
 	if !IsMutatingSQL(query) {
 		if isReadQuerySQL(query) {
 			var res driver.Result
@@ -794,12 +810,19 @@ func (c *rangeSQLConn) ExecContext(ctx context.Context, query string, args []dri
 	if err != nil {
 		return nil, err
 	}
+	c.schemaTracker.RecordDDL(query)
 	return rangeSQLResult{rowsAffected: applyRes.RowsAffected, lastInsertID: applyRes.LastInsertID}, nil
 }
 
 func (c *rangeSQLConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if IsCloneDatabaseDDL(query) {
 		if err := c.execCloneDatabaseDDL(ctx, query, args); err != nil {
+			return nil, err
+		}
+		return &rangeSQLRows{}, nil
+	}
+	if handled, err := tryExecClusterPolicyDDL(ctx, c.metadataStore, c.schemaTracker, c.inReadOnlyTx, false, query, args); handled {
+		if err != nil {
 			return nil, err
 		}
 		return &rangeSQLRows{}, nil
@@ -854,6 +877,7 @@ func (c *rangeSQLConn) QueryContext(ctx context.Context, query string, args []dr
 	if err != nil {
 		return nil, err
 	}
+	c.schemaTracker.RecordDDL(query)
 	return &rangeSQLRows{cols: applyRes.Columns, rows: applyRes.Rows}, nil
 }
 
@@ -1047,7 +1071,13 @@ func StartRangeProtocolServers(ctx context.Context, rr *RangeRouter, cfg Protoco
 			sqlOpts = append(sqlOpts, tdbsql.WithDefaultFormat(cfg.PGDefaultFormat))
 		}
 		localConn := tdbsql.NewConnector(mgr, sqlOpts...)
-		replDB := stdsql.OpenDB(&rangeSQLConnector{rr: rr, local: localConn, branchMgr: cfg.BranchManager})
+		replDB := stdsql.OpenDB(&rangeSQLConnector{
+			rr:            rr,
+			local:         localConn,
+			branchMgr:     cfg.BranchManager,
+			metadataStore: cfg.MetadataStore,
+			schemaTracker: newSchemaConstraintTracker(),
+		})
 		srv := pgwire.New(nil, pgwire.Config{
 			DefaultEngine: cfg.PGDefaultEngine,
 			DefaultFormat: cfg.PGDefaultFormat,
