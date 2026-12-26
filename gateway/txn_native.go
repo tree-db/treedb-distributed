@@ -45,12 +45,11 @@ type nativePreparedTxn struct {
 // with TrackReadSet OCC/SSI verification) and direct single-range 1-phase fast
 // path / multi-range 1-RTT Parallel Commit ExecuteBatch calls.
 type NativeTxnHandler struct {
-	coord        *txn.TxnCoordinator
-	routes       map[string]string
-	staticGroups map[string]bool
-	fallback     nativewire.ClusterSubmitter
-	lsnSeq       atomic.Uint64
-	isolation    txn.IsolationLevel
+	coord     *txn.TxnCoordinator
+	routes    map[string]string
+	fallback  nativewire.ClusterSubmitter
+	lsnSeq    atomic.Uint64
+	isolation txn.IsolationLevel
 
 	mu             sync.Mutex
 	active         map[string]*nativePreparedTxn
@@ -72,22 +71,15 @@ func NewNativeTxnHandler(coord *txn.TxnCoordinator, routes map[string]string) (*
 		return nil, fmt.Errorf("%w: nil TxnCoordinator", txn.ErrInvalidConfig)
 	}
 	cpRoutes := make(map[string]string, len(routes))
-	staticGroups := make(map[string]bool, len(routes))
 	for k, v := range routes {
-		tk := strings.TrimSpace(k)
-		tv := strings.TrimSpace(v)
-		cpRoutes[tk] = tv
-		if tv != "" {
-			staticGroups[tv] = true
-		}
+		cpRoutes[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
 	return &NativeTxnHandler{
-		coord:        coord,
-		routes:       cpRoutes,
-		staticGroups: staticGroups,
-		isolation:    txn.IsolationSerializable,
-		active:       make(map[string]*nativePreparedTxn),
-		completed:    make(map[string]bool),
+		coord:     coord,
+		routes:    cpRoutes,
+		isolation: txn.IsolationSerializable,
+		active:    make(map[string]*nativePreparedTxn),
+		completed: make(map[string]bool),
 	}, nil
 }
 
@@ -108,7 +100,7 @@ func nativeDocKey(groupID, collection string, docID []byte) []byte {
 }
 
 func (h *NativeTxnHandler) docKey(groupID, collection string, docID []byte) []byte {
-	if len(h.routes) == 0 || !h.staticGroups[groupID] {
+	if len(h.routes) == 0 {
 		prefix := "native/" + collection + "/"
 		out := make([]byte, len(prefix)+len(docID))
 		copy(out, prefix)

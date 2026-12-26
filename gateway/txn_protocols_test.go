@@ -857,4 +857,107 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 			t.Fatalf("AbortShardTransaction after DecisionAbort: %v", err)
 		}
 	})
+
+	t.Run("SQL_OrderByUnknownColumn_and_UnicodeQuotedIdentifiers", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, nil)
+		pgSrv, sqlDB, err := gateway.NewDistributedPGServer(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedPGServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() {
+			_ = pgSrv.Close()
+			_ = ln.Close()
+			_ = sqlDB.Close()
+		}()
+		go func() { _ = pgSrv.Serve(ln) }()
+
+		c := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c.Close() }()
+
+		if res := c.SimpleQuery(`CREATE TABLE ob_items (id TEXT PRIMARY KEY, name TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE ob_items: %v", res.err)
+		}
+		// Empty table must reject unknown ORDER BY column with SQLSTATE 42703.
+		emptyRes := c.SimpleQuery(`SELECT id FROM ob_items ORDER BY misspelled_col`)
+		if emptyRes.err == nil || !strings.Contains(emptyRes.err.Error(), "42703") {
+			t.Fatalf("expected 42703 on empty table ORDER BY unknown col, got: %+v", emptyRes)
+		}
+		// Single-row table must also reject unknown ORDER BY column with SQLSTATE 42703.
+		if res := c.SimpleQuery(`INSERT INTO ob_items (id, name) VALUES ('1', 'alpha')`); res.err != nil {
+			t.Fatalf("INSERT ob_items: %v", res.err)
+		}
+		oneRes := c.SimpleQuery(`SELECT id FROM ob_items ORDER BY misspelled_col`)
+		if oneRes.err == nil || !strings.Contains(oneRes.err.Error(), "42703") {
+			t.Fatalf("expected 42703 on single-row table ORDER BY unknown col, got: %+v", oneRes)
+		}
+
+		// Quoted identifiers containing length-changing Unicode chars ("tı", "straße").
+		for _, tbl := range []string{"tı", "straße"} {
+			createSQL := fmt.Sprintf(`CREATE TABLE "%s" (id TEXT PRIMARY KEY, v INT)`, tbl)
+			if res := c.SimpleQuery(createSQL); res.err != nil {
+				t.Fatalf("CREATE TABLE %q: %v", tbl, res.err)
+			}
+			for _, row := range []string{`('2', 20)`, `('1', 10)`} {
+				insSQL := fmt.Sprintf(`INSERT INTO "%s" (id, v) VALUES %s`, tbl, row)
+				if res := c.SimpleQuery(insSQL); res.err != nil {
+					t.Fatalf("INSERT %q %s: %v", tbl, row, res.err)
+				}
+			}
+			selRes := c.SimpleQuery(fmt.Sprintf(`SELECT id FROM "%s" ORDER BY id`, tbl))
+			if selRes.err != nil || len(selRes.rows) != 2 || selRes.rows[0][0] != "1" || selRes.rows[1][0] != "2" {
+				t.Fatalf("SELECT ORDER BY on %q = (%+v), want rows [1, 2]", tbl, selRes)
+			}
+			fuRes := c.SimpleQuery(fmt.Sprintf(`SELECT id FROM "%s" WHERE id = '1' FOR UPDATE`, tbl))
+			if fuRes.err != nil || len(fuRes.rows) != 1 || fuRes.rows[0][0] != "1" {
+				t.Fatalf("SELECT FOR UPDATE on %q = (%+v), want row [1]", tbl, fuRes)
+			}
+		}
+	})
+
+	t.Run("PartialStaticRoutes_PreserveLegacyGroupQualifiedKeys", func(t *testing.T) {
+		// Seed legacy group-qualified documents directly under the fallback shard ID "shard-0".
+		coord, _ := buildGatewayMultiShardCoordinator(t, [][]byte{
+			[]byte("mongo/shard-1/"),
+			[]byte("native/shard-1/"),
+		})
+		if err := coord.RunInTxn(ctx, txn.IsolationSerializable, func(tctx context.Context, tx *txn.CoordinatorTx) error {
+			if err := tx.Put([]byte("mongo/shard-0/unlisted/m1"), []byte(`{"legacy":"mongo"}`)); err != nil {
+				return err
+			}
+			return tx.Put([]byte("native/shard-0/unlisted/n1"), []byte(`{"legacy":"native"}`))
+		}); err != nil {
+			t.Fatalf("seed legacy docs: %v", err)
+		}
+
+		// Configure partial static route maps referencing ONLY "shard-1" (not "shard-0").
+		mongoAdapter, err := gateway.NewMongoMultiShardTxnAdapter(coord, map[string]string{
+			"other": "shard-1",
+		})
+		if err != nil {
+			t.Fatalf("NewMongoMultiShardTxnAdapter: %v", err)
+		}
+		mDoc, mOk, err := mongoAdapter.GetShardDocument(ctx, "shard-0", "unlisted", []byte("m1"))
+		if err != nil || !mOk || string(mDoc) != `{"legacy":"mongo"}` {
+			t.Fatalf("mongo partial static route GetShardDocument = (%q, %v, %v), want legacy doc", mDoc, mOk, err)
+		}
+		mScan, _, err := mongoAdapter.ScanShardDocuments(ctx, "shard-0", "unlisted", 10)
+		if err != nil || len(mScan) != 1 || string(mScan[0]) != `{"legacy":"mongo"}` {
+			t.Fatalf("mongo partial static route ScanShardDocuments = (%q, %v), want 1 legacy doc", mScan, err)
+		}
+
+		nativeHandler, err := gateway.NewNativeTxnHandler(coord, map[string]string{
+			"other": "shard-1",
+		})
+		if err != nil {
+			t.Fatalf("NewNativeTxnHandler: %v", err)
+		}
+		nDoc, nOk, err := nativeHandler.GetShardDocument(ctx, "shard-0", "unlisted", []byte("n1"))
+		if err != nil || !nOk || string(nDoc) != `{"legacy":"native"}` {
+			t.Fatalf("native partial static route GetShardDocument = (%q, %v, %v), want legacy doc", nDoc, nOk, err)
+		}
+	})
 }

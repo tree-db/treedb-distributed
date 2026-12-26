@@ -43,12 +43,11 @@ type preparedMultiTxn struct {
 // (`lsid`/`txnNumber`/`startTransaction`/`commitTransaction`/`abortTransaction`)
 // with automatic `TransientTransactionError` conflict mapping.
 type MongoMultiShardTxnAdapter struct {
-	coord        *txn.TxnCoordinator
-	routes       map[string]string // collection (or db.collection) -> shard/group ID
-	staticGroups map[string]bool   // static route values configured in routes
-	fallback     nativewire.ClusterSubmitter
-	lsnSeq       atomic.Uint64
-	isolation    txn.IsolationLevel
+	coord     *txn.TxnCoordinator
+	routes    map[string]string // collection (or db.collection) -> shard/group ID
+	fallback  nativewire.ClusterSubmitter
+	lsnSeq    atomic.Uint64
+	isolation txn.IsolationLevel
 
 	mu             sync.Mutex
 	active         map[string]*preparedMultiTxn
@@ -71,22 +70,15 @@ func NewMongoMultiShardTxnAdapter(coord *txn.TxnCoordinator, routes map[string]s
 		return nil, fmt.Errorf("%w: nil TxnCoordinator", txn.ErrInvalidConfig)
 	}
 	cpRoutes := make(map[string]string, len(routes))
-	staticGroups := make(map[string]bool, len(routes))
 	for k, v := range routes {
-		tk := strings.TrimSpace(k)
-		tv := strings.TrimSpace(v)
-		cpRoutes[tk] = tv
-		if tv != "" {
-			staticGroups[tv] = true
-		}
+		cpRoutes[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
 	return &MongoMultiShardTxnAdapter{
-		coord:        coord,
-		routes:       cpRoutes,
-		staticGroups: staticGroups,
-		isolation:    txn.IsolationSerializable,
-		active:       make(map[string]*preparedMultiTxn),
-		completed:    make(map[string]bool),
+		coord:     coord,
+		routes:    cpRoutes,
+		isolation: txn.IsolationSerializable,
+		active:    make(map[string]*preparedMultiTxn),
+		completed: make(map[string]bool),
 	}, nil
 }
 
@@ -164,7 +156,7 @@ func (a *MongoMultiShardTxnAdapter) ResolveRouteGroup(ctx context.Context, dbNam
 }
 
 func (a *MongoMultiShardTxnAdapter) docKey(groupID, collection string, docID []byte) []byte {
-	if len(a.routes) == 0 || !a.staticGroups[groupID] {
+	if len(a.routes) == 0 {
 		prefix := "mongo/" + collection + "/"
 		out := make([]byte, len(prefix)+len(docID))
 		copy(out, prefix)
@@ -175,7 +167,7 @@ func (a *MongoMultiShardTxnAdapter) docKey(groupID, collection string, docID []b
 }
 
 func (a *MongoMultiShardTxnAdapter) collPrefix(groupID, collection string) []byte {
-	if len(a.routes) == 0 || !a.staticGroups[groupID] {
+	if len(a.routes) == 0 {
 		return []byte("mongo/" + collection + "/")
 	}
 	return mongoCollectionPrefix(groupID, collection)

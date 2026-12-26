@@ -42,6 +42,8 @@ const (
 
 	replicatedTxnAppliedRecordLen = 1 + 8 + 8 + 16 + hlc.EncodedBytesLen
 	replicatedTxnAppliedVersionV1 = byte(1)
+
+	replicatedTxn1PCRecordLen = 1 + hlc.EncodedBytesLen
 )
 
 // replicatedTxnMagic tags Raft command envelopes carrying deterministic
@@ -962,28 +964,57 @@ func encodeSingleRange1PCRingSlotKey(partitionID string, slot uint64) []byte {
 	return out
 }
 
-func (rs *ReplicatedTxnStore) lookupCommitted1PC(partitionID string, txnID TxnID) (hlc.Timestamp, bool, error) {
+type singleRange1PCState uint8
+
+const (
+	singleRange1PCNone      singleRange1PCState = 0
+	singleRange1PCPending   singleRange1PCState = 1
+	singleRange1PCCommitted singleRange1PCState = 2
+)
+
+func encodeSingleRange1PCVal(state singleRange1PCState, commitTS hlc.Timestamp) []byte {
+	buf := make([]byte, 0, replicatedTxn1PCRecordLen)
+	buf = append(buf, byte(state))
+	return commitTS.AppendBytes(buf)
+}
+
+func (rs *ReplicatedTxnStore) lookup1PC(partitionID string, txnID TxnID) (hlc.Timestamp, singleRange1PCState, error) {
 	if partitionID == "" || txnID.IsZero() {
-		return hlc.Timestamp{}, false, nil
+		return hlc.Timestamp{}, singleRange1PCNone, nil
 	}
 	raw, err := rs.store.db.Get(encodeSingleRange1PCKey(partitionID, txnID))
 	if err != nil {
 		if errors.Is(err, treedb.ErrKeyNotFound) {
-			return hlc.Timestamp{}, false, nil
+			return hlc.Timestamp{}, singleRange1PCNone, nil
 		}
-		return hlc.Timestamp{}, false, err
+		return hlc.Timestamp{}, singleRange1PCNone, err
 	}
 	if len(raw) == 0 {
-		return hlc.Timestamp{}, false, nil
+		return hlc.Timestamp{}, singleRange1PCNone, nil
 	}
-	ts, derr := hlc.DecodeBytes(raw)
+	if len(raw) != replicatedTxn1PCRecordLen {
+		return hlc.Timestamp{}, singleRange1PCNone, fmt.Errorf("%w: single-range 1PC marker len %d", ErrInvalidRecord, len(raw))
+	}
+	st := singleRange1PCState(raw[0])
+	if st != singleRange1PCPending && st != singleRange1PCCommitted {
+		return hlc.Timestamp{}, singleRange1PCNone, fmt.Errorf("%w: single-range 1PC marker state %d", ErrInvalidRecord, raw[0])
+	}
+	ts, derr := hlc.DecodeBytes(raw[1:])
 	if derr != nil {
-		return hlc.Timestamp{}, false, derr
+		return hlc.Timestamp{}, singleRange1PCNone, derr
+	}
+	return ts, st, nil
+}
+
+func (rs *ReplicatedTxnStore) lookupCommitted1PC(partitionID string, txnID TxnID) (hlc.Timestamp, bool, error) {
+	ts, st, err := rs.lookup1PC(partitionID, txnID)
+	if err != nil || st != singleRange1PCCommitted {
+		return hlc.Timestamp{}, false, err
 	}
 	return ts, true, nil
 }
 
-func (rs *ReplicatedTxnStore) persistCommitted1PC(partitionID string, txnID TxnID, commitTS hlc.Timestamp, markerKey, markerVal []byte) error {
+func (rs *ReplicatedTxnStore) persist1PCPending(partitionID string, txnID TxnID, commitTS hlc.Timestamp, markerKey, markerVal []byte) error {
 	ops := make([]intentKVOp, 0, 5)
 	if len(markerKey) > 0 {
 		ops = append(ops, intentKVOp{key: markerKey, val: markerVal})
@@ -1016,9 +1047,8 @@ func (rs *ReplicatedTxnStore) persistCommitted1PC(partitionID string, txnID TxnI
 		}
 		nextSeqBuf := make([]byte, 8)
 		binary.BigEndian.PutUint64(nextSeqBuf, seq+1)
-		tsBuf := commitTS.AppendBytes(make([]byte, 0, hlc.EncodedBytesLen))
 		ops = append(ops,
-			intentKVOp{key: encodeSingleRange1PCKey(partitionID, txnID), val: tsBuf},
+			intentKVOp{key: encodeSingleRange1PCKey(partitionID, txnID), val: encodeSingleRange1PCVal(singleRange1PCPending, commitTS)},
 			intentKVOp{key: slotKey, val: append([]byte(nil), txnID[:]...)},
 			intentKVOp{key: seqKey, val: nextSeqBuf},
 		)
@@ -1027,6 +1057,15 @@ func (rs *ReplicatedTxnStore) persistCommitted1PC(partitionID string, txnID TxnI
 		return nil
 	}
 	return rs.store.writeRawOps(ops)
+}
+
+func (rs *ReplicatedTxnStore) mark1PCCommitted(partitionID string, txnID TxnID, commitTS hlc.Timestamp) error {
+	if partitionID == "" || txnID.IsZero() {
+		return nil
+	}
+	return rs.store.writeRawOps([]intentKVOp{
+		{key: encodeSingleRange1PCKey(partitionID, txnID), val: encodeSingleRange1PCVal(singleRange1PCCommitted, commitTS)},
+	})
 }
 
 func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, cmd *ReplicatedTxnCommand) (ReplicatedTxnOutcome, error) {
@@ -1059,9 +1098,9 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 	// whose HTTP reply was lost before leader failover, or before a crash prior
 	// to watermark commit), finish MVCC idempotently at the exact original
 	// CommitTS and return it without conflicting with its own committed writes.
-	if prevTS, found, lerr := rs.lookupCommitted1PC(wm.PartitionID, txnRec.ID); lerr != nil {
+	if prevTS, prevState, lerr := rs.lookup1PC(wm.PartitionID, txnRec.ID); lerr != nil {
 		return classifyApplyErr(lerr)
-	} else if found {
+	} else if prevState != singleRange1PCNone {
 		effMVCC, cerr := prevTS.ToMVCCUint64()
 		if cerr != nil {
 			return ReplicatedTxnOutcome{Err: EncodeTxnError(cerr)}, nil
@@ -1076,6 +1115,11 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 		}
 		if cerr := s.commitMVCCIdempotent(effMVCC, muts); cerr != nil {
 			return classifyApplyErr(cerr)
+		}
+		if prevState == singleRange1PCPending {
+			if merr := rs.mark1PCCommitted(wm.PartitionID, txnRec.ID, prevTS); merr != nil {
+				return classifyApplyErr(merr)
+			}
 		}
 		return ReplicatedTxnOutcome{CommitTS: prevTS}, nil
 	}
@@ -1179,9 +1223,10 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 		}
 	}
 
-	// 4. Persist crash-idempotency marker + bounded per-TxnID 1PC commit outcome
-	//    BEFORE committing MVCC writes so crash replay and lost-reply / failover
-	//    RPC retries are strictly idempotent.
+	// 4. Persist crash-idempotency marker + bounded per-TxnID pending 1PC marker
+	//    BEFORE committing MVCC writes, then promote to committed strictly AFTER
+	//    commitMVCCIdempotent succeeds so neither leader fast-path retries nor
+	//    term-mismatch Apply ever acknowledge an incomplete write.
 	effMVCC, merr := effCommitTS.ToMVCCUint64()
 	if merr != nil {
 		return ReplicatedTxnOutcome{Err: EncodeTxnError(merr)}, nil
@@ -1190,7 +1235,7 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 	if len(markerKey) > 0 {
 		markerVal = encodeSingleRangeAppliedVal(wm.Epoch, wm.Index, txnRec.ID, effCommitTS)
 	}
-	if werr := rs.persistCommitted1PC(wm.PartitionID, txnRec.ID, effCommitTS, markerKey, markerVal); werr != nil {
+	if werr := rs.persist1PCPending(wm.PartitionID, txnRec.ID, effCommitTS, markerKey, markerVal); werr != nil {
 		return classifyApplyErr(werr)
 	}
 	muts := make([]mvcc.Mutation, len(norm))
@@ -1203,6 +1248,9 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 	}
 	if cerr := s.commitMVCCIdempotent(effMVCC, muts); cerr != nil {
 		return classifyApplyErr(cerr)
+	}
+	if merr := rs.mark1PCCommitted(wm.PartitionID, txnRec.ID, effCommitTS); merr != nil {
+		return classifyApplyErr(merr)
 	}
 	return ReplicatedTxnOutcome{CommitTS: effCommitTS}, nil
 }

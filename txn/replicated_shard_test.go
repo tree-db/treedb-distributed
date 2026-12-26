@@ -1728,3 +1728,116 @@ func TestReplicatedTxnStore_ExecuteScanSpanPageOwnIntentsAndOversizedRow(t *test
 		}
 	}
 }
+
+func TestReplicatedTxnStore_Pending1PCMarkerDoesNotAckRetry(t *testing.T) {
+	ctx := context.Background()
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-1pc-pending")))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const partID = "range-1"
+	bounds := replication.RangeBounds{}
+	rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB: db,
+		BoundsForPartition: func(pid string) (replication.RangeBounds, bool) {
+			return bounds, pid == partID
+		},
+		IsLocalLeader: func(pid string) (bool, uint64) {
+			return pid == partID, 3
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore: %v", err)
+	}
+
+	loglet := &memTestLoglet{partitionID: partID, epoch: 1}
+	loglet.term.Store(3)
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "node-1",
+		SharedDB:    db,
+		RangeBounds: &bounds,
+		Loglet:      loglet,
+		ApplyFunc:   rs.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	// Simulate an MVCC write failure right after persisting the pending 1PC marker.
+	txnID := TxnID{0xF9, 0x01}
+	key := []byte("pending/k1")
+	ts := rs.Clock().Now()
+	markerKey := encodeSingleRangeAppliedKey(partID)
+	markerVal := encodeSingleRangeAppliedVal(1, 1, txnID, ts)
+	if err := rs.persist1PCPending(partID, txnID, ts, markerKey, markerVal); err != nil {
+		t.Fatalf("persist1PCPending: %v", err)
+	}
+
+	// 1. lookupCommitted1PC must NOT treat pending as committed.
+	if _, found, lerr := rs.lookupCommitted1PC(partID, txnID); lerr != nil || found {
+		t.Fatalf("lookupCommitted1PC(pending) = (found=%v, err=%v), want (false, nil)", found, lerr)
+	}
+
+	// 2. Term-mismatch Apply must reject with ErrLeaderTermChanged instead of
+	//    acknowledging the incomplete pending marker.
+	rec := &TxnRecord{ID: txnID, AnchorKey: key, Isolation: IsolationSerializable, ReadTS: ts, CommitTS: ts}
+	writes := []WriteIntent{{TxnID: txnID, AnchorKey: key, Key: key, Value: []byte("durable-val"), Op: IntentPut}}
+	mismatchPayload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
+		Op:           ReplicatedOpCommitSingleRange,
+		NowTS:        ts,
+		ExpectedTerm: 2,
+		Txn:          rec,
+		Intents:      writes,
+	})
+	if err != nil {
+		t.Fatalf("encode mismatch cmd: %v", err)
+	}
+	resp, err := rs.Apply(nil, replication.CommandEnvelope{
+		Watermark: replication.Watermark{PartitionID: partID, Epoch: 1, Index: 2, Term: 3},
+		Payload:   mismatchPayload,
+	})
+	if err != nil {
+		t.Fatalf("term-mismatch Apply error: %v", err)
+	}
+	out, err := decodeReplicatedOutcome(resp)
+	if err != nil || !errors.Is(DecodeTxnError(out.Err), ErrLeaderTermChanged) {
+		t.Fatalf("term-mismatch Apply on pending marker = (%+v, %v), want ErrLeaderTermChanged", out, err)
+	}
+	if _, found, rerr := rs.IntentStore().ReadKey(ctx, &TxnRecord{ReadTS: nextMVCCSafeTimestamp(ts)}, key); rerr != nil || found {
+		t.Fatalf("expected MVCC key absent before pending marker finishes: found=%v err=%v", found, rerr)
+	}
+
+	// 3. Leader retry must NOT short-circuit on the pending marker: it must
+	//    propose & replay the Apply, write MVCC at ts, and promote to committed.
+	gotTS, err := rs.ExecuteCommitSingleRange(ctx, host, nil, rec, writes, nil, nil, false)
+	if err != nil {
+		t.Fatalf("ExecuteCommitSingleRange completion of pending marker: %v", err)
+	}
+	if gotTS != ts {
+		t.Fatalf("completed CommitTS = %s, want original %s", gotTS, ts)
+	}
+	val, found, rerr := rs.IntentStore().ReadKey(ctx, &TxnRecord{ReadTS: nextMVCCSafeTimestamp(ts)}, key)
+	if rerr != nil || !found || string(val) != "durable-val" {
+		t.Fatalf("MVCC read after completion = (%q, %v, %v), want (durable-val, true, nil)", val, found, rerr)
+	}
+	if committedTS, ok, lerr := rs.lookupCommitted1PC(partID, txnID); lerr != nil || !ok || committedTS != ts {
+		t.Fatalf("lookupCommitted1PC after completion = (%s, %v, %v), want (%s, true, nil)", committedTS, ok, lerr, ts)
+	}
+
+	// 4. Once committed, a term-mismatch Apply now safely returns the original CommitTS.
+	resp2, err := rs.Apply(nil, replication.CommandEnvelope{
+		Watermark: replication.Watermark{PartitionID: partID, Epoch: 1, Index: 3, Term: 3},
+		Payload:   mismatchPayload,
+	})
+	if err != nil {
+		t.Fatalf("post-commit term-mismatch Apply error: %v", err)
+	}
+	out2, err := decodeReplicatedOutcome(resp2)
+	if err != nil || out2.Err != nil || out2.CommitTS != ts {
+		t.Fatalf("post-commit term-mismatch Apply = (%+v, %v), want CommitTS=%s err=nil", out2, err, ts)
+	}
+}

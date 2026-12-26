@@ -626,6 +626,16 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 	if len(outCols) == 1 && outCols[0] == "*" {
 		outCols = def.Columns
 	}
+	for _, term := range sel.orderBy {
+		if !slices.ContainsFunc(def.Columns, func(col string) bool {
+			return strings.EqualFold(col, term.col)
+		}) {
+			return nil, &tdbsql.SQLStateError{
+				Code:    "42703",
+				Message: fmt.Sprintf("column %q does not exist", term.col),
+			}
+		}
+	}
 
 	var matched []map[string]*string
 	if sel.whereCol != "" && sel.whereIsNull {
@@ -1929,8 +1939,7 @@ func extractTablePrimaryKeyCol(clause string) (string, error) {
 }
 
 func parseInsert(q string, args []driver.NamedValue) (table string, cols []string, vals []sqlScalarValue, err error) {
-	upper := strings.ToUpper(q)
-	valIdx := strings.Index(upper, " VALUES")
+	valIdx := indexFoldASCII(q, " VALUES")
 	if valIdx < 0 {
 		return "", nil, nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "INSERT missing VALUES"}
 	}
@@ -1966,8 +1975,7 @@ func parseUpdate(q string, args []driver.NamedValue) (table string, sets map[str
 	if len(q) <= len("UPDATE ") {
 		return "", nil, "", "", false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed UPDATE statement"}
 	}
-	upper := strings.ToUpper(q)
-	setIdx := strings.Index(upper, " SET ")
+	setIdx := indexFoldASCII(q, " SET ")
 	if setIdx < 0 || setIdx <= len("UPDATE ") {
 		return "", nil, "", "", false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "UPDATE missing table name or SET clause"}
 	}
@@ -1976,8 +1984,7 @@ func parseUpdate(q string, args []driver.NamedValue) (table string, sets map[str
 		return "", nil, "", "", false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "UPDATE missing table name"}
 	}
 	rest := q[setIdx+len(" SET "):]
-	restUpper := strings.ToUpper(rest)
-	whereIdx := strings.Index(restUpper, " WHERE ")
+	whereIdx := indexFoldASCII(rest, " WHERE ")
 	setPart := rest
 	if whereIdx >= 0 {
 		setPart = rest[:whereIdx]
@@ -2004,8 +2011,7 @@ func parseUpdate(q string, args []driver.NamedValue) (table string, sets map[str
 
 func parseDelete(q string, args []driver.NamedValue) (table, whereCol, whereVal string, whereIsNull bool, err error) {
 	rest := strings.TrimSpace(q[len("DELETE FROM"):])
-	upper := strings.ToUpper(rest)
-	if wIdx := strings.Index(upper, " WHERE "); wIdx >= 0 {
+	if wIdx := indexFoldASCII(rest, " WHERE "); wIdx >= 0 {
 		table = strings.ToLower(unquoteSQLIdentifier(rest[:wIdx]))
 		var wsv sqlScalarValue
 		whereCol, wsv, err = parseSimpleEqScalar(rest[wIdx+len(" WHERE "):], args)
@@ -2036,6 +2042,37 @@ type parsedSelect struct {
 	asOfTS      hlc.Timestamp
 }
 
+// hasPrefixFoldASCII reports whether s starts with upperPrefix (which must be
+// uppercase ASCII), matching ASCII letters case-insensitively on raw bytes
+// without shifting byte offsets for length-changing Unicode characters.
+func hasPrefixFoldASCII(s, upperPrefix string) bool {
+	if len(s) < len(upperPrefix) {
+		return false
+	}
+	for i := 0; i < len(upperPrefix); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c != upperPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func indexFoldASCII(s, upperSub string) int {
+	if len(upperSub) == 0 {
+		return 0
+	}
+	for i := 0; i+len(upperSub) <= len(s); i++ {
+		if hasPrefixFoldASCII(s[i:], upperSub) {
+			return i
+		}
+	}
+	return -1
+}
+
 // lastIndexSQLClauseOutsideQuotes returns the last byte index of clauseUpper
 // (which must be uppercase ASCII, e.g. " ORDER BY ") in s occurring strictly
 // outside single-quoted string literals, double-quoted identifiers, and
@@ -2044,7 +2081,6 @@ func lastIndexSQLClauseOutsideQuotes(s, clauseUpper string) int {
 	if len(clauseUpper) == 0 || len(s) < len(clauseUpper) {
 		return -1
 	}
-	upper := strings.ToUpper(s)
 	last := -1
 	inSingle := false
 	inDouble := false
@@ -2083,7 +2119,7 @@ func lastIndexSQLClauseOutsideQuotes(s, clauseUpper string) int {
 				depth--
 			}
 		default:
-			if depth == 0 && i+len(clauseUpper) <= len(upper) && upper[i:i+len(clauseUpper)] == clauseUpper {
+			if depth == 0 && hasPrefixFoldASCII(s[i:], clauseUpper) {
 				last = i
 			}
 		}
@@ -2148,12 +2184,12 @@ func parseSelectQuery(q string, args []driver.NamedValue) (parsedSelect, error) 
 	}
 
 	// Extract AS OF SYSTEM TIME <expr>
-	if idx := strings.Index(strings.ToUpper(work), " AS OF SYSTEM TIME "); idx >= 0 {
+	if idx := indexFoldASCII(work, " AS OF SYSTEM TIME "); idx >= 0 {
 		after := strings.TrimSpace(work[idx+len(" AS OF SYSTEM TIME "):])
 		// Stop before WHERE if AS OF SYSTEM TIME appeared right after FROM <table>
 		asOfRaw := after
 		tail := ""
-		if wIdx := strings.Index(strings.ToUpper(after), " WHERE "); wIdx >= 0 {
+		if wIdx := indexFoldASCII(after, " WHERE "); wIdx >= 0 {
 			asOfRaw = strings.TrimSpace(after[:wIdx])
 			tail = after[wIdx:]
 		}
@@ -2170,8 +2206,7 @@ func parseSelectQuery(q string, args []driver.NamedValue) (parsedSelect, error) 
 		work = strings.TrimSpace(work[:idx] + tail)
 	}
 
-	upper := strings.ToUpper(work)
-	fromIdx := strings.Index(upper, " FROM ")
+	fromIdx := indexFoldASCII(work, " FROM ")
 	if fromIdx < 0 {
 		val, rerr := resolveSQLValueExpr(work, args)
 		if rerr != nil {
@@ -2184,7 +2219,7 @@ func parseSelectQuery(q string, args []driver.NamedValue) (parsedSelect, error) 
 		out.cols = append(out.cols, strings.ToLower(unquoteSQLIdentifier(c)))
 	}
 	rest := strings.TrimSpace(work[fromIdx+len(" FROM "):])
-	if wIdx := strings.Index(strings.ToUpper(rest), " WHERE "); wIdx >= 0 {
+	if wIdx := indexFoldASCII(rest, " WHERE "); wIdx >= 0 {
 		out.table = strings.ToLower(unquoteSQLIdentifier(rest[:wIdx]))
 		var wsv sqlScalarValue
 		var werr error
