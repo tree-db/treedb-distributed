@@ -342,47 +342,48 @@ func TestMongoReadBarrierConn_PartialPlacementAndCustomKeyExtractor(t *testing.T
 		t.Fatalf("mount left on nodeA: %v", err)
 	}
 
-	sendMongoFind := func(t *testing.T, conn net.Conn, reqID int32, coll string) (ok float64, code int32, errmsg string) {
+	sendMongoCmd := func(t *testing.T, conn net.Conn, reqID int32, doc bson.D) (ok float64, code int32, errmsg string) {
 		t.Helper()
-		cmdDoc, err := bson.Marshal(bson.D{
-			{Key: "find", Value: coll},
-			{Key: "$db", Value: "test"},
-		})
+		cmdDoc, err := bson.Marshal(doc)
 		if err != nil {
-			t.Fatalf("marshal find: %v", err)
+			t.Fatalf("marshal cmd: %v", err)
 		}
 		frame, err := wire.AppendMsgMessage(nil, reqID, 0, 0, wire.Document(cmdDoc))
 		if err != nil {
 			t.Fatalf("AppendMsgMessage: %v", err)
 		}
 		if _, err := conn.Write(frame); err != nil {
-			t.Fatalf("write find(%s): %v", coll, err)
+			t.Fatalf("write cmd: %v", err)
 		}
 		hdr, body, err := wire.ReadMessage(conn, 1<<20)
 		if err != nil {
-			t.Fatalf("ReadMessage(%s): %v", coll, err)
+			t.Fatalf("ReadMessage: %v", err)
 		}
 		if hdr.OpCode != wire.OpMsg || hdr.ResponseTo != reqID {
-			t.Fatalf("unexpected header for %s: %+v", coll, hdr)
+			t.Fatalf("unexpected header: %+v", hdr)
 		}
 		msg, err := wire.ParseMsg(body)
 		if err != nil {
-			t.Fatalf("ParseMsg(%s): %v", coll, err)
+			t.Fatalf("ParseMsg: %v", err)
 		}
-		var doc struct {
+		var reply struct {
 			OK     float64 `bson:"ok"`
 			Code   int32   `bson:"code"`
 			ErrMsg string  `bson:"errmsg"`
 		}
-		if err := bson.Unmarshal(msg.Body, &doc); err != nil {
-			t.Fatalf("unmarshal reply(%s): %v", coll, err)
+		if err := bson.Unmarshal(msg.Body, &reply); err != nil {
+			t.Fatalf("unmarshal reply: %v", err)
 		}
-		return doc.OK, doc.Code, doc.ErrMsg
+		return reply.OK, reply.Code, reply.ErrMsg
 	}
 
-	// Case A: default routing (KeyExtractor == nil) scopes Mongo reads by collection:
-	// "alpha" (mounted range-1) succeeds; "zeta" (unmounted range-2) fails closed
-	// with a Mongo command error while keeping the TCP connection alive!
+	// Case A: default routing (KeyExtractor == nil) scopes Mongo reads by
+	// "$db.<coll>" (matching mongo_gateway's gatewayCollectionName):
+	// - "app.alpha" (mounted range-1 ["", "m")) succeeds!
+	// - "zdb.alpha" (unmounted range-2 ["m", "")) fails closed with a Mongo
+	//   command error while keeping the TCP connection alive!
+	// - "aggregate" on "app.alpha" MUST NOT be single-collection scoped (so
+	//   $lookup foreign collections are fenced) -> fails closed on unmounted range-2!
 	rrDefault, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
 		Cache:    rangedir.NewRangeCache(dir),
 		Provider: nodeA,
@@ -405,19 +406,22 @@ func TestMongoReadBarrierConn_PartialPlacementAndCustomKeyExtractor(t *testing.T
 	defer func() { _ = connDef.Close() }()
 	_ = connDef.SetDeadline(time.Now().Add(5 * time.Second))
 
-	if ok, code, msg := sendMongoFind(t, connDef, 10, "alpha"); ok != 1 {
-		t.Fatalf("default find(alpha) failed: ok=%v code=%d msg=%q", ok, code, msg)
+	if ok, code, msg := sendMongoCmd(t, connDef, 10, bson.D{{Key: "find", Value: "alpha"}, {Key: "$db", Value: "app"}}); ok != 1 {
+		t.Fatalf("default find(app.alpha) failed: ok=%v code=%d msg=%q", ok, code, msg)
 	}
-	if ok, code, msg := sendMongoFind(t, connDef, 11, "zeta"); ok != 0 || code != 10107 || msg == "" {
-		t.Fatalf("default find(zeta) = (ok=%v, code=%d, msg=%q), want command error (0, 10107)", ok, code, msg)
+	if ok, code, msg := sendMongoCmd(t, connDef, 11, bson.D{{Key: "find", Value: "alpha"}, {Key: "$db", Value: "zdb"}}); ok != 0 || code != 10107 || msg == "" {
+		t.Fatalf("default find(zdb.alpha) = (ok=%v, code=%d, msg=%q), want command error (0, 10107)", ok, code, msg)
 	}
-	// Verify connection stayed alive after surfacing the command error!
-	if ok, code, msg := sendMongoFind(t, connDef, 12, "alpha"); ok != 1 {
-		t.Fatalf("follow-up find(alpha) after error failed: ok=%v code=%d msg=%q", ok, code, msg)
+	if ok, code, msg := sendMongoCmd(t, connDef, 12, bson.D{{Key: "aggregate", Value: "alpha"}, {Key: "pipeline", Value: bson.A{}}, {Key: "cursor", Value: bson.D{}}, {Key: "$db", Value: "app"}}); ok != 0 || code != 10107 || msg == "" {
+		t.Fatalf("default aggregate(app.alpha) = (ok=%v, code=%d, msg=%q), want all-range barrier error (0, 10107)", ok, code, msg)
+	}
+	// Verify connection stayed alive after surfacing command errors!
+	if ok, code, msg := sendMongoCmd(t, connDef, 13, bson.D{{Key: "find", Value: "alpha"}, {Key: "$db", Value: "app"}}); ok != 1 {
+		t.Fatalf("follow-up find(app.alpha) after error failed: ok=%v code=%d msg=%q", ok, code, msg)
 	}
 
 	// Case B: custom KeyExtractor != nil MUST NOT scope Mongo read barriers by
-	// collection name; even find("alpha") triggers all-range fencing and fails
+	// collection name; even find(app.alpha) triggers all-range fencing and fails
 	// closed on unmounted range-2!
 	rrCustom, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
 		Cache:    rangedir.NewRangeCache(dir),
@@ -444,8 +448,8 @@ func TestMongoReadBarrierConn_PartialPlacementAndCustomKeyExtractor(t *testing.T
 	defer func() { _ = connCust.Close() }()
 	_ = connCust.SetDeadline(time.Now().Add(5 * time.Second))
 
-	if ok, code, msg := sendMongoFind(t, connCust, 20, "alpha"); ok != 0 || code != 10107 || msg == "" {
-		t.Fatalf("custom KeyExtractor find(alpha) = (ok=%v, code=%d, msg=%q), want all-range barrier error (0, 10107)", ok, code, msg)
+	if ok, code, msg := sendMongoCmd(t, connCust, 20, bson.D{{Key: "find", Value: "alpha"}, {Key: "$db", Value: "app"}}); ok != 0 || code != 10107 || msg == "" {
+		t.Fatalf("custom KeyExtractor find(app.alpha) = (ok=%v, code=%d, msg=%q), want all-range barrier error (0, 10107)", ok, code, msg)
 	}
 }
 

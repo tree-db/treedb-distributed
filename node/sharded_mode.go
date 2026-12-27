@@ -2562,7 +2562,7 @@ func (n *Node) sessionTokenSatisfiedByLineage(
 		curPartID = origin.ParentPartitionID
 	}
 
-	// 2. Check merge lineage (tokenRangeID was merged into currentDesc).
+	// 2. Check merge lineage (direct or chained: tokenRangeID -> ... -> currentDesc).
 	if curMeta, found, err := virtuallog.ReadLocalRangeMeta(db, currentDesc.PartitionID()); err == nil && found && !curMeta.Retired {
 		if curMeta.LastMerge != nil && curMeta.LastMerge.RightRangeID == uint64(tokenRangeID) {
 			if curMeta.RangeEpoch >= curMeta.LastMerge.NextRangeEpoch &&
@@ -2571,12 +2571,26 @@ func (n *Node) sessionTokenSatisfiedByLineage(
 			}
 		}
 	}
-	if srcMeta, found, err := virtuallog.ReadLocalRangeMeta(db, tokenRangeID.PartitionID()); err == nil && found &&
-		srcMeta.Retired && srcMeta.MergedInto != nil && srcMeta.MergedInto.RangeID == uint64(currentDesc.RangeID) &&
-		srcMeta.FrozenForMerge != nil {
-		if watermarkAtOrBefore(reqEpoch, reqIndex, srcMeta.FrozenForMerge.RightSealedEpoch, srcMeta.FrozenForMerge.RightSealedIndex) {
+	mergePartID := tokenRangeID.PartitionID()
+	for hop := 0; hop < 16; hop++ {
+		srcMeta, found, err := virtuallog.ReadLocalRangeMeta(db, mergePartID)
+		if err != nil || !found || !srcMeta.Retired || srcMeta.MergedInto == nil {
+			break
+		}
+		if hop == 0 {
+			if srcMeta.FrozenForMerge == nil ||
+				!watermarkAtOrBefore(reqEpoch, reqIndex, srcMeta.FrozenForMerge.RightSealedEpoch, srcMeta.FrozenForMerge.RightSealedIndex) {
+				break
+			}
+		}
+		if srcMeta.MergedInto.RangeID == uint64(currentDesc.RangeID) {
 			return true
 		}
+		nextPartID := srcMeta.MergedInto.PartitionID
+		if nextPartID == "" || nextPartID == mergePartID {
+			break
+		}
+		mergePartID = nextPartID
 	}
 	return false
 }

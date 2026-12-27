@@ -11,6 +11,8 @@ import (
 	"hash"
 	"hash/crc32"
 	"io"
+	"os"
+	"sync"
 
 	treedb "treedb.dev"
 	"treedb.dev/replication"
@@ -34,6 +36,7 @@ func (t *baselineHashTeeWriter) Write(p []byte) (int, error) {
 type baselineHashTeeReader struct {
 	br *bufio.Reader
 	h  hash.Hash32
+	n  int64
 }
 
 func (t *baselineHashTeeReader) ReadFull(buf []byte) error {
@@ -41,7 +44,28 @@ func (t *baselineHashTeeReader) ReadFull(buf []byte) error {
 		return err
 	}
 	_, _ = t.h.Write(buf)
+	t.n += int64(len(buf))
 	return nil
+}
+
+type baselineInstallLockKey struct {
+	db          *treedb.DB
+	partitionID string
+}
+
+var baselineInstallLocks sync.Map // baselineInstallLockKey -> chan struct{} (cap 1)
+
+func acquireBaselineInstallLock(ctx context.Context, db *treedb.DB, partitionID string) (func(), error) {
+	key := baselineInstallLockKey{db: db, partitionID: partitionID}
+	ch := make(chan struct{}, 1)
+	actual, _ := baselineInstallLocks.LoadOrStore(key, ch)
+	sem := actual.(chan struct{})
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func rangePrefixUpperBound(prefix []byte) []byte {
@@ -355,6 +379,119 @@ type baselineStagedKV struct {
 	val []byte
 }
 
+// baselineStagedRecords buffers verified v2 baseline records in RAM up to
+// maxRangeStageInMemBytes (4 MiB) and spills to a temporary file above that so
+// multi-GiB baselines never exhaust heap while still guaranteeing zero partial
+// DB mutations on corrupt/truncated streams.
+type baselineStagedRecords struct {
+	memBytes int
+	mem      []baselineStagedKV
+	file     *os.File
+	fileBW   *bufio.Writer
+	path     string
+}
+
+func (s *baselineStagedRecords) append(k, v []byte) error {
+	entrySize := 8 + len(k) + len(v)
+	if s.file == nil && s.memBytes+entrySize <= maxRangeStageInMemBytes {
+		s.mem = append(s.mem, baselineStagedKV{key: k, val: v})
+		s.memBytes += entrySize
+		return nil
+	}
+	if s.file == nil {
+		f, err := os.CreateTemp("", "treedb-baseline-stage-*")
+		if err != nil {
+			return fmt.Errorf("virtuallog: create baseline stage temp file: %w", err)
+		}
+		s.file = f
+		s.path = f.Name()
+		s.fileBW = bufio.NewWriterSize(f, 64<<10)
+		for _, kv := range s.mem {
+			if err := s.writeRecord(kv.key, kv.val); err != nil {
+				return err
+			}
+		}
+		s.mem = nil
+		s.memBytes = 0
+	}
+	return s.writeRecord(k, v)
+}
+
+func (s *baselineStagedRecords) writeRecord(k, v []byte) error {
+	var hdr [8]byte
+	binary.BigEndian.PutUint32(hdr[0:4], uint32(len(k)))
+	binary.BigEndian.PutUint32(hdr[4:8], uint32(len(v)))
+	if _, err := s.fileBW.Write(hdr[:]); err != nil {
+		return err
+	}
+	if _, err := s.fileBW.Write(k); err != nil {
+		return err
+	}
+	if len(v) > 0 {
+		if _, err := s.fileBW.Write(v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *baselineStagedRecords) forEach(fn func(k, v []byte) error) error {
+	if s.file == nil {
+		for _, kv := range s.mem {
+			if err := fn(kv.key, kv.val); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := s.fileBW.Flush(); err != nil {
+		return err
+	}
+	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	br := bufio.NewReaderSize(s.file, 64<<10)
+	var hdr [8]byte
+	for {
+		_, err := io.ReadFull(br, hdr[:])
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		kLen := binary.BigEndian.Uint32(hdr[0:4])
+		vLen := binary.BigEndian.Uint32(hdr[4:8])
+		k := make([]byte, kLen)
+		if _, err := io.ReadFull(br, k); err != nil {
+			return err
+		}
+		var v []byte
+		if vLen > 0 {
+			v = make([]byte, vLen)
+			if _, err := io.ReadFull(br, v); err != nil {
+				return err
+			}
+		}
+		if err := fn(k, v); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *baselineStagedRecords) close() {
+	if s.file != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
+	s.fileBW = nil
+	if s.path != "" {
+		_ = os.Remove(s.path)
+		s.path = ""
+	}
+	s.mem = nil
+}
+
 func installIndex0SplitBaselineStream(
 	ctx context.Context,
 	db *treedb.DB,
@@ -433,11 +570,15 @@ func installIndex0SplitBaselineStream(
 
 	metaPrefix := baselineSystemRangeMetaPrefix(partID)
 	metaKey := sysRangeMetaKey(partID)
+	wmKey := sysRangeWMKey(partID)
+	staged := &baselineStagedRecords{}
+	defer staged.close()
 	var (
-		staged      []baselineStagedKV
-		recordCount uint64
-		hasMeta     bool
-		parsedMeta  LocalRangeMeta
+		recordCount      uint64
+		hasMeta          bool
+		hasBaselineProof bool
+		hasWM            bool
+		parsedMeta       LocalRangeMeta
 	)
 
 	for {
@@ -479,12 +620,14 @@ func installIndex0SplitBaselineStream(
 				}
 			}
 			stats.StreamCRC32C = gotCRC
+			stats.TotalBytes = uint64(tee.n + 13)
 			break
 		}
 		if tag[0] != rangeSnapTagRecord {
 			return replication.RangeSnapshotStats{}, fmt.Errorf("%w: unknown split-baseline tag %d", replication.ErrCorruptEnvelope, tag[0])
 		}
 		_, _ = tee.h.Write(tag[:])
+		tee.n++
 		var recRest [9]byte
 		if err := tee.ReadFull(recRest[:]); err != nil {
 			return replication.RangeSnapshotStats{}, fmt.Errorf("%w: truncated split-baseline record header: %v", replication.ErrCorruptEnvelope, err)
@@ -543,10 +686,28 @@ func installIndex0SplitBaselineStream(
 			if !bytes.HasPrefix(k, metaPrefix) {
 				return replication.RangeSnapshotStats{}, fmt.Errorf("%w: meta key outside range prefix", replication.ErrOutOfRangeBounds)
 			}
+			if bytes.Equal(k, wmKey) {
+				decodedWM, werr := decodeRawWM(v)
+				if werr != nil {
+					return replication.RangeSnapshotStats{}, fmt.Errorf("%w: corrupt split-baseline watermark record: %v", replication.ErrCorruptEnvelope, werr)
+				}
+				if decodedWM.epoch != wm.Epoch || decodedWM.term != wm.Term || decodedWM.index != wm.Index {
+					return replication.RangeSnapshotStats{}, fmt.Errorf("%w: split-baseline watermark record (%d,%d,%d) != header (%d,%d,%d)",
+						replication.ErrCorruptEnvelope, decodedWM.epoch, decodedWM.term, decodedWM.index, wm.Epoch, wm.Term, wm.Index)
+				}
+				hasWM = true
+			}
 			if bytes.Equal(k, metaKey) {
 				if uerr := json.Unmarshal(v, &parsedMeta); uerr != nil {
 					return replication.RangeSnapshotStats{}, fmt.Errorf("%w: corrupt split-baseline LocalRangeMeta: %v", replication.ErrCorruptEnvelope, uerr)
 				}
+				hasBaselineProof = parsedMeta.SplitOrigin != nil || parsedMeta.BaselineInstalled
+				parsedMeta.BaselineInstalled = true
+				updatedMeta, merr := json.Marshal(parsedMeta)
+				if merr != nil {
+					return replication.RangeSnapshotStats{}, merr
+				}
+				v = updatedMeta
 				hasMeta = true
 			}
 			stats.MetaKeys++
@@ -554,14 +715,31 @@ func installIndex0SplitBaselineStream(
 			return replication.RangeSnapshotStats{}, fmt.Errorf("%w: unknown split-baseline subspace %d", replication.ErrCorruptEnvelope, subspace)
 		}
 
-		staged = append(staged, baselineStagedKV{key: k, val: v})
+		if err := staged.append(k, v); err != nil {
+			return replication.RangeSnapshotStats{}, err
+		}
 		recordCount++
 	}
 
-	if !hasMeta || parsedMeta.Retired || parsedMeta.RangeEpoch <= 1 ||
+	if !hasWM {
+		return replication.RangeSnapshotStats{}, fmt.Errorf("%w: split-baseline stream missing persisted watermark record", replication.ErrCorruptEnvelope)
+	}
+	if !hasMeta || !hasBaselineProof || parsedMeta.Retired || parsedMeta.RangeEpoch <= 1 ||
 		!bytes.Equal(parsedMeta.Bounds.StartKey, opts.Bounds.StartKey) ||
 		!bytes.Equal(parsedMeta.Bounds.EndKey, opts.Bounds.EndKey) {
 		return replication.RangeSnapshotStats{}, fmt.Errorf("%w: split-baseline stream missing verified LocalRangeMeta (epoch>1)", replication.ErrCorruptEnvelope)
+	}
+
+	unlock, err := acquireBaselineInstallLock(ctx, db, partID)
+	if err != nil {
+		return replication.RangeSnapshotStats{}, err
+	}
+	defer unlock()
+
+	if opts.Applier != nil {
+		if curWM, werr := opts.Applier.AppliedWatermark(partID); werr == nil && curWM.Index > 0 {
+			return replication.RangeSnapshotStats{}, fmt.Errorf("%w: split-baseline index 0 cannot overwrite applied watermark %+v", ErrStaleEpoch, curWM)
+		}
 	}
 
 	batch := db.NewBatch()
@@ -607,10 +785,10 @@ func installIndex0SplitBaselineStream(
 		return replication.RangeSnapshotStats{}, err
 	}
 
-	for _, kv := range staged {
-		if err := batch.Set(kv.key, kv.val); err != nil {
-			return replication.RangeSnapshotStats{}, err
-		}
+	if err := staged.forEach(func(k, v []byte) error {
+		return batch.Set(k, v)
+	}); err != nil {
+		return replication.RangeSnapshotStats{}, err
 	}
 	if err := batch.WriteSync(); err != nil {
 		return replication.RangeSnapshotStats{}, err

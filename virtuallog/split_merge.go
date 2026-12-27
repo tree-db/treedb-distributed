@@ -171,17 +171,18 @@ type SplitOriginInfo struct {
 // immediately restores post-split/post-merge bounds and pending _meta
 // publications idempotently.
 type LocalRangeMeta struct {
-	PartitionID    string                  `json:"partition_id"`
-	Bounds         replication.RangeBounds `json:"bounds"`
-	RangeEpoch     uint64                  `json:"range_epoch"`
-	Retired        bool                    `json:"retired,omitempty"`
-	FrozenForMerge *FrozenMergeState       `json:"frozen_for_merge,omitempty"`
-	MergedInto     *RangeBoundsDescriptor  `json:"merged_into,omitempty"`
-	SplitOrigin    *SplitOriginInfo        `json:"split_origin,omitempty"`
-	PendingSplit   *SplitBarrierPayload    `json:"pending_split,omitempty"`
-	PendingMerge   *MergeBarrierPayload    `json:"pending_merge,omitempty"`
-	LastSplit      *SplitBarrierPayload    `json:"last_split,omitempty"`
-	LastMerge      *MergeBarrierPayload    `json:"last_merge,omitempty"`
+	PartitionID       string                  `json:"partition_id"`
+	Bounds            replication.RangeBounds `json:"bounds"`
+	RangeEpoch        uint64                  `json:"range_epoch"`
+	Retired           bool                    `json:"retired,omitempty"`
+	BaselineInstalled bool                    `json:"baseline_installed,omitempty"`
+	FrozenForMerge    *FrozenMergeState       `json:"frozen_for_merge,omitempty"`
+	MergedInto        *RangeBoundsDescriptor  `json:"merged_into,omitempty"`
+	SplitOrigin       *SplitOriginInfo        `json:"split_origin,omitempty"`
+	PendingSplit      *SplitBarrierPayload    `json:"pending_split,omitempty"`
+	PendingMerge      *MergeBarrierPayload    `json:"pending_merge,omitempty"`
+	LastSplit         *SplitBarrierPayload    `json:"last_split,omitempty"`
+	LastMerge         *MergeBarrierPayload    `json:"last_merge,omitempty"`
 }
 
 type rangeTransitionHint struct {
@@ -1007,10 +1008,21 @@ func (h *PartitionHost) FreezeForMergeWithExpectation(
 		curWM.Epoch = sealedEpoch
 	}
 
-	var preservedOrigin *SplitOriginInfo
-	if existingMeta, hasMeta, merr := ReadLocalRangeMeta(h.db, h.partitionID); merr == nil && hasMeta && existingMeta.SplitOrigin != nil {
-		cp := *existingMeta.SplitOrigin
-		preservedOrigin = &cp
+	existingMeta, hasMeta, merr := ReadLocalRangeMeta(h.db, h.partitionID)
+	if merr != nil {
+		h.dbMu.Unlock()
+		return replication.Watermark{}, fmt.Errorf("virtuallog: read local range meta for freeze: %w", merr)
+	}
+	var (
+		preservedOrigin   *SplitOriginInfo
+		baselineInstalled bool
+	)
+	if hasMeta {
+		baselineInstalled = existingMeta.BaselineInstalled
+		if existingMeta.SplitOrigin != nil {
+			cp := *existingMeta.SplitOrigin
+			preservedOrigin = &cp
+		}
 	}
 
 	st := h.loadRangeState()
@@ -1021,12 +1033,13 @@ func (h *PartitionHost) FreezeForMergeWithExpectation(
 		RightSealedIndex: curWM.Index,
 	}
 	meta := LocalRangeMeta{
-		PartitionID:    h.partitionID,
-		Bounds:         st.bounds.Clone(),
-		RangeEpoch:     st.epoch, // Keep current epoch; do NOT publish uncommitted N+1!
-		Retired:        true,
-		FrozenForMerge: &frozen,
-		SplitOrigin:    preservedOrigin,
+		PartitionID:       h.partitionID,
+		Bounds:            st.bounds.Clone(),
+		RangeEpoch:        st.epoch, // Keep current epoch; do NOT publish uncommitted N+1!
+		Retired:           true,
+		BaselineInstalled: baselineInstalled,
+		FrozenForMerge:    &frozen,
+		SplitOrigin:       preservedOrigin,
 	}
 	metaRaw, err := json.Marshal(meta)
 	if err != nil {
@@ -1307,20 +1320,27 @@ func (h *PartitionHost) applySplitBarrierUnderApplyMu(
 		h.dbMu.Unlock()
 		return replication.ApplyResult{}, err
 	}
-	var preservedOrigin *SplitOriginInfo
-	if hasLeftMeta && existingLeftMeta.SplitOrigin != nil {
-		cp := *existingLeftMeta.SplitOrigin
-		preservedOrigin = &cp
+	var (
+		preservedOrigin       *SplitOriginInfo
+		leftBaselineInstalled bool
+	)
+	if hasLeftMeta {
+		leftBaselineInstalled = existingLeftMeta.BaselineInstalled
+		if existingLeftMeta.SplitOrigin != nil {
+			cp := *existingLeftMeta.SplitOrigin
+			preservedOrigin = &cp
+		}
 	}
 
 	splitCopy := cloneSplitPayload(&p)
 	leftMeta := LocalRangeMeta{
-		PartitionID:  h.partitionID,
-		Bounds:       leftBounds.Clone(),
-		RangeEpoch:   p.NextRangeEpoch,
-		SplitOrigin:  preservedOrigin,
-		PendingSplit: splitCopy,
-		LastSplit:    splitCopy,
+		PartitionID:       h.partitionID,
+		Bounds:            leftBounds.Clone(),
+		RangeEpoch:        p.NextRangeEpoch,
+		BaselineInstalled: leftBaselineInstalled,
+		SplitOrigin:       preservedOrigin,
+		PendingSplit:      splitCopy,
+		LastSplit:         splitCopy,
 	}
 	leftMetaRaw, err := json.Marshal(leftMeta)
 	if err != nil {
@@ -1583,20 +1603,27 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 		h.dbMu.Unlock()
 		return replication.ApplyResult{}, err
 	}
-	var preservedOrigin *SplitOriginInfo
-	if hasLeftMeta && existingLeftMeta.SplitOrigin != nil {
-		cp := *existingLeftMeta.SplitOrigin
-		preservedOrigin = &cp
+	var (
+		preservedOrigin       *SplitOriginInfo
+		leftBaselineInstalled bool
+	)
+	if hasLeftMeta {
+		leftBaselineInstalled = existingLeftMeta.BaselineInstalled
+		if existingLeftMeta.SplitOrigin != nil {
+			cp := *existingLeftMeta.SplitOrigin
+			preservedOrigin = &cp
+		}
 	}
 
 	mergeCopy := cloneMergePayload(&p)
 	leftMeta := LocalRangeMeta{
-		PartitionID:  h.partitionID,
-		Bounds:       mergedBounds.Clone(),
-		RangeEpoch:   p.NextRangeEpoch,
-		SplitOrigin:  preservedOrigin,
-		PendingMerge: mergeCopy,
-		LastMerge:    mergeCopy,
+		PartitionID:       h.partitionID,
+		Bounds:            mergedBounds.Clone(),
+		RangeEpoch:        p.NextRangeEpoch,
+		BaselineInstalled: leftBaselineInstalled,
+		SplitOrigin:       preservedOrigin,
+		PendingMerge:      mergeCopy,
+		LastMerge:         mergeCopy,
 	}
 	leftMetaRaw, err := json.Marshal(leftMeta)
 	if err != nil {
@@ -1611,11 +1638,18 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 		RangeEpoch:  p.NextRangeEpoch,
 	}
 	mergedPtr := mergedDesc.clone()
+	existingRightMeta, hasRightMeta, rerr := ReadLocalRangeMeta(h.db, p.RightPartitionID)
+	if rerr != nil {
+		h.dbMu.Unlock()
+		return replication.ApplyResult{}, fmt.Errorf("virtuallog: read retired right range meta for merge: %w", rerr)
+	}
 	var (
-		frozenState        *FrozenMergeState
-		preservedRightOrig *SplitOriginInfo
+		frozenState            *FrozenMergeState
+		preservedRightOrig     *SplitOriginInfo
+		rightBaselineInstalled bool
 	)
-	if existingRightMeta, hasRightMeta, rerr := ReadLocalRangeMeta(h.db, p.RightPartitionID); rerr == nil && hasRightMeta {
+	if hasRightMeta {
+		rightBaselineInstalled = existingRightMeta.BaselineInstalled
 		if existingRightMeta.FrozenForMerge != nil {
 			cp := *existingRightMeta.FrozenForMerge
 			frozenState = &cp
@@ -1639,11 +1673,12 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 			StartKey: append([]byte(nil), p.RightStartKey...),
 			EndKey:   append([]byte(nil), p.RightEndKey...),
 		},
-		RangeEpoch:     p.NextRangeEpoch,
-		Retired:        true,
-		FrozenForMerge: frozenState,
-		MergedInto:     &mergedPtr,
-		SplitOrigin:    preservedRightOrig,
+		RangeEpoch:        p.NextRangeEpoch,
+		Retired:           true,
+		BaselineInstalled: rightBaselineInstalled,
+		FrozenForMerge:    frozenState,
+		MergedInto:        &mergedPtr,
+		SplitOrigin:       preservedRightOrig,
 	}
 	rightMetaRaw, err := json.Marshal(rightMeta)
 	if err != nil {

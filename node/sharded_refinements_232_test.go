@@ -270,6 +270,44 @@ func TestMultiRange_RangeScopedSessionTokensAcrossSplit(t *testing.T) {
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("post-multi-merge stale-ahead range-2 token status=%d body=%s, want 409", resp.StatusCode, string(body))
 	}
+
+	// 8. Chained merge lineage (range 6 -> range 5 -> range 1): split 1 -> (1, 5),
+	// split 5 -> (5, 6), write on range 6, merge 6 -> 5, then merge 5 -> 1.
+	// The pre-merge range-6 token MUST still validate on surviving range 1 via
+	// chained MergedInto hops (range 6 -> range 5 -> range 1)!
+	c.splitRange(1, "kv/m")
+	c.waitRangeCount(2)
+	c.waitRangeLeader(5)
+	c.splitRange(5, "kv/t")
+	c.waitRangeCount(3)
+	c.waitRangeLeader(6)
+
+	rID6, ep6, idx6 := putKV("z6", "vz6")
+	if rID6 != "6" || ep6 == "" || idx6 == "" {
+		t.Fatalf("unexpected range-6 PUT headers: (%s,%s,%s)", rID6, ep6, idx6)
+	}
+	doMerge(5, 6)
+	c.waitRangeCount(2)
+	c.waitRangeLeader(5)
+	doMerge(1, 5)
+	c.waitRangeCount(1)
+	c.waitRangeLeader(1)
+
+	resp, body = getSession(
+		fmt.Sprintf("%s/kv/z6?consistency=session&range_id=6&min_epoch=%s&min_index=%s", leader.HTTPURL(), ep6, idx6),
+		nil,
+	)
+	if resp.StatusCode != http.StatusOK || string(body) != "vz6" || resp.Header.Get("X-TreeDB-Range-ID") != "1" {
+		t.Fatalf("chained-merge range-6 token status=%d body=%q rid=%q, want 200 \"vz6\" rid=1",
+			resp.StatusCode, string(body), resp.Header.Get("X-TreeDB-Range-ID"))
+	}
+	resp, body = getSession(
+		fmt.Sprintf("%s/kv/z6?consistency=session&range_id=6&min_epoch=%s&min_index=999999", leader.HTTPURL(), ep6),
+		nil,
+	)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("chained-merge stale-ahead range-6 token status=%d body=%s, want 409", resp.StatusCode, string(body))
+	}
 }
 
 func TestMultiRange_PlacementDDLForwardedFromMetaFollowerPGWire(t *testing.T) {

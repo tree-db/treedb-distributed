@@ -1394,15 +1394,24 @@ func extractMongoReadRoutingKey(opCode wire.OpCode, body []byte) []byte {
 	if err != nil || len(msg.Body) < 5 {
 		return nil
 	}
-	elem, err := bson.Raw(msg.Body).IndexErr(0)
+	doc := bson.Raw(msg.Body)
+	elem, err := doc.IndexErr(0)
 	if err != nil {
 		return nil
 	}
+	// Do NOT scope "aggregate" since pipeline stages such as $lookup may read
+	// foreign collections outside the source collection's range.
 	switch strings.ToLower(strings.TrimSpace(elem.Key())) {
-	case "find", "count", "distinct", "aggregate", "collstats", "listindexes":
-		if coll, ok := elem.Value().StringValueOK(); ok && strings.TrimSpace(coll) != "" {
-			return []byte(strings.TrimSpace(coll))
+	case "find", "count", "distinct", "collstats", "listindexes":
+		coll, ok := elem.Value().StringValueOK()
+		if !ok || coll == "" {
+			return nil
 		}
+		dbName, ok := doc.Lookup("$db").StringValueOK()
+		if !ok || dbName == "" {
+			return nil
+		}
+		return []byte(dbName + "." + coll)
 	}
 	return nil
 }

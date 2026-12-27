@@ -187,6 +187,9 @@ func TestPartitionHost_ExportAndInstallIndex0SplitChildBaseline(t *testing.T) {
 	if installStats.Watermark.Index != 0 || installStats.RawKeys != 3 {
 		t.Fatalf("unexpected installStats: %+v", installStats)
 	}
+	if installStats.TotalBytes != uint64(snapBuf.Len()) {
+		t.Fatalf("installStats.TotalBytes = %d, want %d", installStats.TotalBytes, snapBuf.Len())
+	}
 
 	for _, kv := range [][2]string{
 		{"m0", "vm0"},
@@ -207,8 +210,37 @@ func TestPartitionHost_ExportAndInstallIndex0SplitChildBaseline(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("ReadLocalRangeMeta(range-2) found=%v err=%v", found, err)
 	}
-	if meta.RangeEpoch != 2 || meta.SplitOrigin == nil || meta.SplitOrigin.ParentRangeID != 1 {
+	if meta.RangeEpoch != 2 || !meta.BaselineInstalled || meta.SplitOrigin == nil || meta.SplitOrigin.ParentRangeID != 1 {
 		t.Fatalf("unexpected restored LocalRangeMeta: %+v", meta)
+	}
+
+	// Unverified fresh epoch-2 range (SplitOrigin == nil && !BaselineInstalled)
+	// MUST NOT be exportable at index 0.
+	unverifiedDB, err := treedb.Open(treedb.Options{
+		Dir:          filepath.Join(t.TempDir(), "unverified-db"),
+		MemtableMode: "cow_btree",
+	})
+	if err != nil {
+		t.Fatalf("open unverifiedDB: %v", err)
+	}
+	defer func() { _ = unverifiedDB.Close() }()
+	unverifiedHost, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:       "range-9",
+		OwnerID:           "node-9",
+		SharedDB:          unverifiedDB,
+		RangeBounds:       &childBounds,
+		RangeEpoch:        2,
+		Loglet:            newMemRangeLoglet("range-9", 1),
+		ApplyFunc:         smKVApplyFunc,
+		ExtractRoutingKey: kvExtractRoutingKey,
+	})
+	if err != nil {
+		t.Fatalf("open unverifiedHost: %v", err)
+	}
+	defer func() { _ = unverifiedHost.Close() }()
+	var unverifiedBuf bytes.Buffer
+	if _, err := unverifiedHost.ExportRangeToWriter(ctx, &unverifiedBuf); !errors.Is(err, replication.ErrInvalidWatermark) {
+		t.Fatalf("unverified epoch-2 index-0 export err = %v, want ErrInvalidWatermark", err)
 	}
 }
 

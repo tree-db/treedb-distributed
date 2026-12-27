@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -136,12 +137,21 @@ func (s *leaderForwardingMetaStore) CompareAndSwap(ctx context.Context, expected
 
 				resp, derr := s.n.forwardClient.Do(req)
 				if derr != nil {
-					lastErr = derr
+					// Only retry if the error is known to have occurred before
+					// sending the request (TCP dial failure); otherwise the CAS
+					// commit outcome is indeterminate and retrying could replay
+					// or mask a committed mutation.
+					var opErr *net.OpError
+					if errors.As(derr, &opErr) && opErr.Op == "dial" {
+						lastErr = derr
+					} else {
+						return "", fmt.Errorf("node: forwarded meta CAS outcome indeterminate: %w", derr)
+					}
 				} else {
 					raw, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 					_ = resp.Body.Close()
 					if readErr != nil {
-						lastErr = readErr
+						return "", fmt.Errorf("node: forwarded meta CAS response read failed (outcome indeterminate): %w", readErr)
 					} else if int64(len(raw)) > limit {
 						return "", errors.New("node: forwarded meta CAS response too large")
 					} else if resp.StatusCode == http.StatusOK {

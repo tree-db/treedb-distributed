@@ -218,6 +218,7 @@ func (h *PartitionHost) ExportRangeToWriter(ctx context.Context, w io.Writer) (r
 				return replication.RangeSnapshotStats{}, fmt.Errorf("virtuallog: read local range meta for index-0 export: %w", merr)
 			}
 			if !found || meta.Retired || meta.RangeEpoch <= 1 || h.RangeEpoch() <= 1 ||
+				(meta.SplitOrigin == nil && !meta.BaselineInstalled) ||
 				!bytes.Equal(meta.Bounds.StartKey, bounds.StartKey) ||
 				!bytes.Equal(meta.Bounds.EndKey, bounds.EndKey) {
 				return replication.RangeSnapshotStats{}, fmt.Errorf("%w: cannot export empty range %q with index 0", replication.ErrInvalidWatermark, h.partitionID)
