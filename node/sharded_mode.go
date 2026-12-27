@@ -29,6 +29,7 @@ import (
 	"github.com/tree-db/treedb-distributed/rangedir"
 	"github.com/tree-db/treedb-distributed/transport/tcp"
 	"github.com/tree-db/treedb-distributed/transport/tlsconfig"
+	"github.com/tree-db/treedb-distributed/txn"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
@@ -92,6 +93,9 @@ type rangeAdminLeaderError struct {
 }
 
 func extractMultiRangeRoutingKey(payload []byte) ([]byte, bool) {
+	if txn.IsReplicatedTxnPayload(payload) {
+		return nil, false
+	}
 	if gateway.IsGatewayPayload(payload) {
 		return gateway.ExtractPayloadRoutingKey(payload)
 	}
@@ -123,7 +127,7 @@ func (n *Node) initMultiRangeMode(ctx context.Context, normCfg NodeConfig) error
 		ElectionTick:       normCfg.ElectionTick,
 		HeartbeatTick:      normCfg.HeartbeatTick,
 		PollInterval:       normCfg.PollInterval,
-		ApplyFuncFactory:   n.makeNodeApplyFunc,
+		ApplyFuncFactory:   n.makeMultiRangeApplyFunc,
 		CanBatchApply:      canBatchKVCommand,
 		ExtractRoutingKey:  extractMultiRangeRoutingKey,
 		TLS:                normCfg.TLS,
@@ -140,6 +144,17 @@ func (n *Node) initMultiRangeMode(ctx context.Context, normCfg NodeConfig) error
 	if _, err := n.collectionStateForDB(rm.DB()); err != nil {
 		return fmt.Errorf("node: init shared collection state: %w", err)
 	}
+
+	repTxn, err := txn.NewReplicatedTxnStore(txn.ReplicatedTxnStoreConfig{
+		DB:                 rm.DB(),
+		Clock:              n.clock,
+		BoundsForPartition: n.boundsForRangePartition,
+		IsLocalLeader:      n.isLocalRangeLeaderByPartition,
+	})
+	if err != nil {
+		return fmt.Errorf("node: init replicated txn store: %w", err)
+	}
+	n.replicatedTxn = repTxn
 
 	voterIDs := append([]uint64(nil), normCfg.NodeIDs...)
 	slices.Sort(voterIDs)
@@ -192,6 +207,19 @@ func (n *Node) initMultiRangeMode(ctx context.Context, normCfg NodeConfig) error
 	}
 	n.rangeRouter = rr
 
+	shardRPC := newClusterShardRPC(n)
+	n.shardRPC = shardRPC
+	n.replicatedTxn.SetClusterRPC(shardRPC)
+
+	txnCoord, err := txn.NewTxnCoordinator(txn.CoordinatorConfig{
+		RPC:   shardRPC,
+		Clock: n.clock,
+	})
+	if err != nil {
+		return fmt.Errorf("node: init distributed txn coordinator: %w", err)
+	}
+	n.txnCoord = txnCoord
+
 	recCtx, recCancel := context.WithCancel(context.Background())
 	n.reconcileCtx = recCtx
 	n.reconcileCancel = recCancel
@@ -224,6 +252,28 @@ func (n *Node) RangeCache() *rangedir.RangeCache {
 		return nil
 	}
 	return n.rangeCache
+}
+
+// TxnCoordinator returns the node's multi-range distributed ACID transaction
+// coordinator when MultiRange is enabled, or nil in single-partition mode.
+func (n *Node) TxnCoordinator() *txn.TxnCoordinator {
+	if n == nil {
+		return nil
+	}
+	return n.txnCoord
+}
+
+func (n *Node) makeMultiRangeApplyFunc(db *treedb.DB) replication.ApplyFunc {
+	baseApply := n.makeNodeApplyFunc(db)
+	return func(batch treedb.Batch, env replication.CommandEnvelope) ([]byte, error) {
+		if txn.IsReplicatedTxnPayload(env.Payload) {
+			if n.replicatedTxn == nil {
+				return nil, fmt.Errorf("%w: replicated txn store not initialized", virtuallog.ErrClosed)
+			}
+			return n.replicatedTxn.Apply(batch, env)
+		}
+		return baseApply(batch, env)
+	}
 }
 
 // P2PStreamAddr returns the bound host:port address of the multi-range
@@ -1571,6 +1621,9 @@ func (n *Node) handleV1RangesSplit(w http.ResponseWriter, r *http.Request) {
 			n.writeRangeAdminError(w, err)
 			return
 		}
+		if n.replicatedTxn != nil {
+			n.replicatedTxn.SplitReadTSCache(outcome.Left.PartitionID(), outcome.Right.PartitionID())
+		}
 		n.triggerRangeReconcile()
 		writeJSON(w, http.StatusOK, outcome)
 		return
@@ -1821,6 +1874,9 @@ func (n *Node) handleV1RangesExecSplitBarrier(w http.ResponseWriter, r *http.Req
 			n.writeRangeAdminError(w, err)
 			return
 		}
+		if n.replicatedTxn != nil {
+			n.replicatedTxn.SplitReadTSCache(leftDesc.PartitionID(), rightDesc.PartitionID())
+		}
 		writeJSON(w, http.StatusOK, rangeExecSplitBarrierResponse{
 			Left:      leftDesc,
 			Right:     rightDesc,
@@ -1880,6 +1936,9 @@ func (n *Node) handleV1RangesExecSplitBarrier(w http.ResponseWriter, r *http.Req
 	if _, err := n.rangeMgr.BootSplitRight(r.Context(), leftDesc, rightDesc); err != nil {
 		n.writeRangeAdminError(w, fmt.Errorf("boot split right %d: %w", newID, err))
 		return
+	}
+	if n.replicatedTxn != nil {
+		n.replicatedTxn.SplitReadTSCache(leftDesc.PartitionID(), rightDesc.PartitionID())
 	}
 	writeJSON(w, http.StatusOK, rangeExecSplitBarrierResponse{
 		Left:          leftDesc,

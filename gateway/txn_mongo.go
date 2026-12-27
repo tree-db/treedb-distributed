@@ -155,11 +155,29 @@ func (a *MongoMultiShardTxnAdapter) ResolveRouteGroup(ctx context.Context, dbNam
 	return sid, 1, nil
 }
 
+func (a *MongoMultiShardTxnAdapter) docKey(groupID, collection string, docID []byte) []byte {
+	if len(a.routes) == 0 {
+		prefix := "mongo/" + collection + "/"
+		out := make([]byte, len(prefix)+len(docID))
+		copy(out, prefix)
+		copy(out[len(prefix):], docID)
+		return out
+	}
+	return mongoDocKey(groupID, collection, docID)
+}
+
+func (a *MongoMultiShardTxnAdapter) collPrefix(groupID, collection string) []byte {
+	if len(a.routes) == 0 {
+		return []byte("mongo/" + collection + "/")
+	}
+	return mongoCollectionPrefix(groupID, collection)
+}
+
 // GetShardDocument reads a committed document from groupID's MVCC store.
 func (a *MongoMultiShardTxnAdapter) GetShardDocument(ctx context.Context, groupID, collection string, docID []byte) ([]byte, bool, error) {
-	tx := a.coord.Begin(txn.IsolationSnapshot)
+	tx := a.coord.BeginReadOnly(txn.IsolationSerializable)
 	defer func() { _ = tx.Abort(ctx) }()
-	val, found, err := tx.Get(ctx, mongoDocKey(groupID, collection, docID))
+	val, found, err := tx.Get(ctx, a.docKey(groupID, collection, docID))
 	if err != nil {
 		return nil, false, mapMongoTxnErr(err)
 	}
@@ -169,9 +187,9 @@ func (a *MongoMultiShardTxnAdapter) GetShardDocument(ctx context.Context, groupI
 // ScanShardDocuments implements mongogateway.ClusterMultiShardQueryProvider to
 // serve transactional and routed find/count/aggregate scans over a shard.
 func (a *MongoMultiShardTxnAdapter) ScanShardDocuments(ctx context.Context, groupID, collection string, maxDocs int) ([][]byte, bool, error) {
-	tx := a.coord.Begin(txn.IsolationSnapshot)
+	tx := a.coord.BeginReadOnly(txn.IsolationSerializable)
 	defer func() { _ = tx.Abort(ctx) }()
-	prefix := mongoCollectionPrefix(groupID, collection)
+	prefix := a.collPrefix(groupID, collection)
 	entries, err := tx.Scan(ctx, prefix, sqlPrefixUpper(prefix))
 	if err != nil {
 		return nil, false, mapMongoTxnErr(err)
@@ -202,8 +220,9 @@ func (a *MongoMultiShardTxnAdapter) PrepareShardTransaction(
 	id := hashExternalTxnID(txnID)
 	now := a.coord.Clock().Now()
 
-	// Validate OCC read preconditions & duplicate-key inserts against latest committed MVCC state.
-	readTx := a.coord.Begin(txn.IsolationSnapshot)
+	// Validate OCC read preconditions & duplicate-key inserts against latest
+	// committed MVCC state with HLC uncertainty restarts enabled.
+	readTx := a.coord.BeginReadOnly(txn.IsolationSerializable)
 	defer func() { _ = readTx.Abort(ctx) }()
 
 	type shardStageBatch struct {
@@ -215,7 +234,7 @@ func (a *MongoMultiShardTxnAdapter) PrepareShardTransaction(
 	var firstShardID string
 
 	for _, w := range writes {
-		key := mongoDocKey(groupID, w.Collection, w.DocumentID)
+		key := a.docKey(groupID, w.Collection, w.DocumentID)
 		sid, err := a.coord.RPC().RouteKey(key)
 		if err != nil {
 			return mongogateway.ShardPrepareReceipt{}, err

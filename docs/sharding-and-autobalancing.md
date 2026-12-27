@@ -4,12 +4,33 @@ Static partition layouts break down as datasets grow unevenly: a single hot key 
 
 ## Unified Keyspace and Dense `SharedDB` Architecture
 
-Multi-range `SharedDB` sharding (`node.RangeManager`, `rangedir.SplitCoordinator`, and `node.RangeSeeder`) is currently wired as an embedded Go library layer for building sharded storage nodes, while the standalone `treedb-node` and `treedb-controlplane` daemons expose partition-level CLI and HTTP lifecycle management. In sharded deployments, `node.RangeManager` packs many contiguous `[StartKey, EndKey)` key ranges onto a single host without multiplying operating system resources:
+Multi-range `SharedDB` sharding is available both as a standalone `treedb-node -multi-range` daemon mode (for bare-metal `ModeSelfHosted` clusters with zero external control plane or S3 dependency) and as an embedded Go library layer (`node.RangeManager`, `rangedir.SplitCoordinator`, `txn.ReplicatedTxnStore`, and `node.RangeSeeder`). In sharded deployments, `node.RangeManager` packs many contiguous `[StartKey, EndKey)` key ranges onto a single host without multiplying operating system resources:
 
 - **One `*treedb.DB` (`SharedDB`):** All local ranges share one TreeDB engine, page cache, and compaction pipeline.
 - **One `safekeeper.Engine` and `GroupWALStore`:** Raft groups share a fixed worker pool with group quiescence and consolidated WAL files, keeping file descriptors and goroutines flat as range count grows into the thousands.
-- **One multiplexed `TCPTransport` and `P2PRangeStreamServer`:** Peer Raft messages and fallback P2P range streams share single listening sockets.
+- **One multiplexed `TCPTransport` and `P2PRangeStreamServer`:** Peer Raft messages and fallback P2P range streams share single listening sockets, with optional dual-lane WAN priority pacing (`-wan-lanes`, `-wan-max-bulk-bps`) separating consensus heartbeats and small OLTP entries from bulk range streams.
 - **Lock-free routing (`rangedir.RangeCache`):** Gateways resolve keys to range descriptors via an `atomic.Pointer` snapshot using binary search in `O(log R)` with zero allocations.
+
+### Standalone `treedb-node -multi-range` Daemon Mode
+
+Passing `-multi-range` in `-mode=selfhosted` boots a zero-S3 sharded cluster node with:
+
+- **Embedded `MetaRaftStore` + `rangedir.Directory`:** Replicates the cluster range catalog and declarative placement/conflict policies over the shared multiplexed Raft transport without a separate `treedb-controlplane` process.
+- **Online Range Admin HTTP API:** `GET /v1/ranges`, `POST /v1/ranges/split` (accepting explicit `split_key` / `split_key_hex` or auto-estimating via `EstimateRangeSplitKey`), and `POST /v1/ranges/merge` (transparently forwarded to the MetaRaft leader and protected by mTLS `RoleControlPlane`/`RoleNode` when TLS client-cert auth is enabled).
+- **Raft-Replicated Multi-Range ACID Transactions (`SSI` & `SI`):** Every durable MVCC/intent/record mutation (`StageIntentBatch`, `CommitSingleRange`, `ResolveIntentBatch`, `ProbeOrPreventIntent`, `FinalizeStagingRecord`, `PushTxnRecord`) is proposed deterministically through the owning range's Raft log (fenced by `[StartKey, EndKey)` bounds) and applied identically on leader and followers over one shared `*mvcc.Store` + `*txn.IntentStore`. Linearizable range reads run on the range Raft primary with volatile `ReadTSCache` protection and conservative floor bumps across leader failovers. Inter-node calls route over `/v1/internal/txn/*` (enforcing mTLS `RoleNode` when client-cert auth is enabled).
+- **Unified Multi-Protocol Wire Gateways:** When `-pg-addr`, `-mongo-addr`, or `-native-addr` are enabled in `-multi-range` mode, `StartRangeProtocolServers` mounts `DistributedSQLConnector` (`pgwire`, defaulting to `SERIALIZABLE` with `REPEATABLE READ`, `SQLSTATE 40001`, declarative `SET LOCALITY` / `ALTER DATABASE ... SURVIVE` / `ASYNC ACTIVE_ACTIVE CONFLICT POLICY` DDL, and opt-in `CLONE DATABASE`), `MongoMultiShardTxnAdapter` (`mongo_gateway`), and `NativeTxnHandler` (`nativewire`) over dynamic per-key `RangeCache` routing.
+
+```sh
+PEERS="1=127.0.0.1:7401,2=127.0.0.1:7402,3=127.0.0.1:7403"
+PEER_STREAM="1=127.0.0.1:7501,2=127.0.0.1:7502,3=127.0.0.1:7503"
+PEER_HTTP="1=http://127.0.0.1:8081,2=http://127.0.0.1:8082,3=http://127.0.0.1:8083"
+
+./bin/treedb-node -mode=selfhosted -multi-range -wan-lanes -node-id=1 \
+  -data-dir=/tmp/tdb-mr1 -http-addr=127.0.0.1:8081 -raft-addr=127.0.0.1:7401 \
+  -p2p-stream-addr=127.0.0.1:7501 -pg-addr=127.0.0.1:5431 \
+  -mongo-addr=127.0.0.1:27011 -native-addr=127.0.0.1:9101 \
+  -peers="$PEERS" -peer-stream-addrs="$PEER_STREAM" -peer-http-addrs="$PEER_HTTP"
+```
 
 ## Zero-Copy Online Splits and Merges
 

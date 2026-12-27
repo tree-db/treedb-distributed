@@ -99,6 +99,17 @@ func nativeDocKey(groupID, collection string, docID []byte) []byte {
 	return out
 }
 
+func (h *NativeTxnHandler) docKey(groupID, collection string, docID []byte) []byte {
+	if len(h.routes) == 0 {
+		prefix := "native/" + collection + "/"
+		out := make([]byte, len(prefix)+len(docID))
+		copy(out, prefix)
+		copy(out[len(prefix):], docID)
+		return out
+	}
+	return nativeDocKey(groupID, collection, docID)
+}
+
 func (h *NativeTxnHandler) resolveGroup(dbName, collection string) (string, error) {
 	if dbName != "" {
 		if g, ok := h.routes[dbName+"."+collection]; ok && g != "" {
@@ -120,12 +131,17 @@ func (h *NativeTxnHandler) ExecuteBatch(ctx context.Context, isolation txn.Isola
 	}
 	tx := h.coord.Begin(isolation)
 	for _, op := range ops {
-		gid, err := h.resolveGroup("", op.Collection)
-		if err != nil {
-			_ = tx.Abort(ctx)
-			return hlc.Timestamp{}, err
+		var k []byte
+		if len(h.routes) == 0 {
+			k = h.docKey("", op.Collection, op.Key)
+		} else {
+			gid, err := h.resolveGroup("", op.Collection)
+			if err != nil {
+				_ = tx.Abort(ctx)
+				return hlc.Timestamp{}, err
+			}
+			k = h.docKey(gid, op.Collection, op.Key)
 		}
-		k := nativeDocKey(gid, op.Collection, op.Key)
 		if op.Delete {
 			if err := tx.Delete(k); err != nil {
 				_ = tx.Abort(ctx)
@@ -176,9 +192,9 @@ func (h *NativeTxnHandler) ResolveRouteGroup(ctx context.Context, dbName, collec
 
 // GetShardDocument implements nativewire.ClusterMultiShardTxnProvider.
 func (h *NativeTxnHandler) GetShardDocument(ctx context.Context, groupID, collection string, docID []byte) ([]byte, bool, error) {
-	tx := h.coord.Begin(txn.IsolationSnapshot)
+	tx := h.coord.BeginReadOnly(txn.IsolationSerializable)
 	defer func() { _ = tx.Abort(ctx) }()
-	val, found, err := tx.Get(ctx, nativeDocKey(groupID, collection, docID))
+	val, found, err := tx.Get(ctx, h.docKey(groupID, collection, docID))
 	if err != nil {
 		return nil, false, mapMongoTxnErr(err)
 	}
@@ -218,7 +234,7 @@ func (h *NativeTxnHandler) PrepareShardTransaction(
 	var firstShardID string
 
 	for _, w := range writes {
-		key := nativeDocKey(groupID, w.Collection, w.DocumentID)
+		key := h.docKey(groupID, w.Collection, w.DocumentID)
 		sid, err := h.coord.RPC().RouteKey(key)
 		if err != nil {
 			return nativewire.ShardPrepareReceipt{}, err

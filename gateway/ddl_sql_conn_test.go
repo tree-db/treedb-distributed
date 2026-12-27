@@ -706,13 +706,19 @@ func TestPGWire_DistributedSQLConnector_LocalityAndConflictPolicyDDL(t *testing.
 	//     1) parseCreateTable builds clean 4-column list so INSERT/SELECT work cleanly!
 	//     2) conflict policy fails closed with SQLSTATE 22023 + ErrConflictPolicyGuardrail without FORCE.
 	//     3) succeeds with FORCE.
+	if res := c.SimpleQuery(`CREATE TABLE accounts (id TEXT PRIMARY KEY)`); res.err != nil {
+		t.Fatalf("CREATE TABLE accounts: %v", res.err)
+	}
+	if res := c.SimpleQuery(`INSERT INTO accounts VALUES ('a1')`); res.err != nil {
+		t.Fatalf("INSERT INTO accounts: %v", res.err)
+	}
 	if res := c.SimpleQuery(`CREATE TABLE guarded_orders (
 		id TEXT PRIMARY KEY,
 		acct_id TEXT REFERENCES accounts(id),
 		code TEXT UNIQUE,
 		amount NUMERIC(10, 2) CHECK (amount > 0),
 		FOREIGN KEY (acct_id) REFERENCES accounts(id),
-		UNIQUE (code, amount),
+		UNIQUE (code, acct_id),
 		CHECK (amount < 100000),
 		CONSTRAINT uq_code UNIQUE (code)
 	)`); res.err != nil {
@@ -2289,4 +2295,150 @@ func TestPGWire_DistributedSQLConnector_NullWhereCompositePKTypedUniqueAndSchema
 	} else if n, _ := res.RowsAffected(); n != 1 {
 		t.Fatalf("DELETE esc_pk_t affected %d rows, want 1", n)
 	}
+}
+
+func TestPGWire_DistributedSQLConnector_OrderByTypedColumns(t *testing.T) {
+	ctx := t.Context()
+	coord, _ := buildGatewayMultiShardCoordinator(t, [][]byte{
+		[]byte("sql/"),
+		[]byte("sys/"),
+	})
+	conn, err := gateway.NewDistributedSQLConnector(coord)
+	if err != nil {
+		t.Fatalf("NewDistributedSQLConnector: %v", err)
+	}
+	db := stdsql.OpenDB(conn)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE sort_items (
+		id INT PRIMARY KEY,
+		score INT,
+		price NUMERIC(10, 2),
+		ratio DOUBLE PRECISION,
+		flag BOOLEAN,
+		code CHAR(4),
+		label TEXT
+	)`); err != nil {
+		t.Fatalf("CREATE TABLE sort_items: %v", err)
+	}
+
+	inserts := []string{
+		`INSERT INTO sort_items (id, score, price, ratio, flag, code, label) VALUES (10, -2, '10.25', 10.5, true, 'b   ', 'item10')`,
+		`INSERT INTO sort_items (id, score, price, ratio, flag, code, label) VALUES (2, 10, '2.05', -1.25, false, 'a ', 'item2')`,
+		`INSERT INTO sort_items (id, score, price, ratio, flag, code, label) VALUES (1, -10, '-10.50', 2.5, true, 'c', 'item1')`,
+		`INSERT INTO sort_items (id, score, price, ratio, flag, code, label) VALUES (-5, NULL, NULL, NULL, NULL, NULL, NULL)`,
+	}
+	for _, q := range inserts {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("seed %q: %v", q, err)
+		}
+	}
+
+	queryIDs := func(q string) []string {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("Query %q: %v", q, err)
+		}
+		defer func() { _ = rows.Close() }()
+		var got []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("Scan %q: %v", q, err)
+			}
+			got = append(got, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("Rows.Err %q: %v", q, err)
+		}
+		return got
+	}
+
+	assertSlice := func(label string, got, want []string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s: got %v, want %v", label, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s: got %v, want %v", label, got, want)
+			}
+		}
+	}
+
+	// INT primary key: numeric ordering (-5, 1, 2, 10), not lexicographic (-5, 1, 10, 2).
+	assertSlice("INT id ASC", queryIDs(`SELECT id FROM sort_items ORDER BY id ASC`), []string{"-5", "1", "2", "10"})
+	assertSlice("INT id DESC", queryIDs(`SELECT id FROM sort_items ORDER BY id DESC`), []string{"10", "2", "1", "-5"})
+
+	// Nullable INT with negatives: ASC NULLS LAST, DESC NULLS FIRST.
+	assertSlice("INT score ASC", queryIDs(`SELECT id FROM sort_items ORDER BY score ASC`), []string{"1", "10", "2", "-5"})
+	assertSlice("INT score DESC", queryIDs(`SELECT id FROM sort_items ORDER BY score DESC`), []string{"-5", "2", "10", "1"})
+
+	// Scaled NUMERIC(10, 2) with negatives & NULLs.
+	assertSlice("NUMERIC price ASC", queryIDs(`SELECT id FROM sort_items ORDER BY price ASC`), []string{"1", "2", "10", "-5"})
+	assertSlice("NUMERIC price DESC", queryIDs(`SELECT id FROM sort_items ORDER BY price DESC`), []string{"-5", "10", "2", "1"})
+
+	// DOUBLE PRECISION float with negatives & NULLs.
+	assertSlice("FLOAT ratio ASC", queryIDs(`SELECT id FROM sort_items ORDER BY ratio ASC`), []string{"2", "1", "10", "-5"})
+	assertSlice("FLOAT ratio DESC", queryIDs(`SELECT id FROM sort_items ORDER BY ratio DESC`), []string{"-5", "10", "1", "2"})
+
+	// CHAR(4) ignoring trailing spaces & NULLs.
+	assertSlice("CHAR code ASC", queryIDs(`SELECT id FROM sort_items ORDER BY code ASC`), []string{"2", "10", "1", "-5"})
+	assertSlice("CHAR code DESC", queryIDs(`SELECT id FROM sort_items ORDER BY code DESC`), []string{"-5", "1", "10", "2"})
+
+	// Quoted string literal containing "ORDER BY" must NOT truncate WHERE clause.
+	if _, err := db.ExecContext(ctx, `INSERT INTO sort_items (id, score, label) VALUES (42, 7, 'ship ORDER BY id DESC')`); err != nil {
+		t.Fatalf("INSERT quoted ORDER BY literal: %v", err)
+	}
+	assertSlice("WHERE literal containing ORDER BY",
+		queryIDs(`SELECT id FROM sort_items WHERE label = 'ship ORDER BY id DESC'`),
+		[]string{"42"})
+	assertSlice("WHERE literal containing ORDER BY + real ORDER BY",
+		queryIDs(`SELECT id FROM sort_items WHERE label = 'ship ORDER BY id DESC' ORDER BY id ASC`),
+		[]string{"42"})
+
+	// Multi-column ORDER BY tie-breakers with typed comparisons and NULLs.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE sort_multi (id INT PRIMARY KEY, grp TEXT, score INT)`); err != nil {
+		t.Fatalf("CREATE TABLE sort_multi: %v", err)
+	}
+	for _, q := range []string{
+		`INSERT INTO sort_multi (id, grp, score) VALUES (1, 'a', 2)`,
+		`INSERT INTO sort_multi (id, grp, score) VALUES (2, 'a', 10)`,
+		`INSERT INTO sort_multi (id, grp, score) VALUES (3, 'a', -1)`,
+		`INSERT INTO sort_multi (id, grp, score) VALUES (4, 'b', 5)`,
+		`INSERT INTO sort_multi (id, grp, score) VALUES (5, 'b', 20)`,
+		`INSERT INTO sort_multi (id, grp, score) VALUES (6, 'b', NULL)`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("seed sort_multi %q: %v", q, err)
+		}
+	}
+	assertSlice("multi-col grp ASC, score DESC",
+		queryIDs(`SELECT id FROM sort_multi ORDER BY grp ASC, score DESC`),
+		[]string{"2", "1", "3", "6", "5", "4"})
+	assertSlice("multi-col grp DESC, score ASC",
+		queryIDs(`SELECT id FROM sort_multi ORDER BY grp DESC, score ASC`),
+		[]string{"4", "5", "6", "3", "1", "2"})
+
+	// Unsupported trailing clauses after ORDER BY must fail closed (never silently discarded).
+	for _, badOrder := range []string{
+		`SELECT id FROM sort_multi ORDER BY id LIMIT 1`,
+		`SELECT id FROM sort_multi ORDER BY id ASC LIMIT 1`,
+		`SELECT id FROM sort_multi ORDER BY id NULLS FIRST`,
+	} {
+		_, qerr := db.QueryContext(ctx, badOrder)
+		assertDriverSQLState(t, qerr, pgwire.SQLStateSyntaxError, "unsupported trailing clause: "+badOrder)
+	}
+
+	// CLONE DATABASE must be rejected inside a read-write transaction block with SQLSTATE 25001.
+	rwTx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelSerializable})
+	if err != nil {
+		t.Fatalf("BeginTx RW for CLONE DATABASE check: %v", err)
+	}
+	_, cloneExecErr := rwTx.ExecContext(ctx, `CLONE DATABASE prod TO staging AS OF SYSTEM TIME '2026-01-01T00:00:00Z'`)
+	assertDriverSQLState(t, cloneExecErr, "25001", "CLONE DATABASE inside RW tx (Exec)")
+	_, cloneQueryErr := rwTx.QueryContext(ctx, `CLONE DATABASE prod TO staging AS OF SYSTEM TIME '2026-01-01T00:00:00Z'`)
+	assertDriverSQLState(t, cloneQueryErr, "25001", "CLONE DATABASE inside RW tx (Query)")
+	_ = rwTx.Rollback()
 }

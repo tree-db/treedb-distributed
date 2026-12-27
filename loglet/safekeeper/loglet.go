@@ -1256,6 +1256,15 @@ func (l *Loglet) LiveNodeIDs() []uint64 {
 // dynamically joined peer leads the quorum, this returns the known remote
 // leader ID even though that leader does not run in this Loglet.
 func (l *Loglet) LeaderID() uint64 {
+	id, _ := l.LeaderAndTerm()
+	return id
+}
+
+// LeaderAndTerm returns the currently elected Raft leader node ID and its live
+// consensus term, or (0, 0) if unknown. Unlike Watermark().Term, the returned
+// term advances on every Raft election even when no commands are committed in
+// the new term.
+func (l *Loglet) LeaderAndTerm() (uint64, uint64) {
 	l.nodesMu.RLock()
 	defer l.nodesMu.RUnlock()
 	var (
@@ -1272,7 +1281,7 @@ func (l *Loglet) LeaderID() uint64 {
 		}
 	}
 	if bestID != 0 {
-		return bestID
+		return bestID, bestTerm
 	}
 	for _, id := range l.nodeIDs {
 		if n := l.nodes[id]; n != nil && !n.evicted.Load() {
@@ -1288,7 +1297,7 @@ func (l *Loglet) LeaderID() uint64 {
 			}
 		}
 	}
-	return bestID
+	return bestID, bestTerm
 }
 
 // WaitLeader blocks until a quorum leader is elected, the Loglet closes or is

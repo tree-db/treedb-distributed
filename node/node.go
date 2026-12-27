@@ -35,6 +35,7 @@ import (
 	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
 	"github.com/tree-db/treedb-distributed/rangedir"
 	"github.com/tree-db/treedb-distributed/transport/tcp"
+	"github.com/tree-db/treedb-distributed/txn"
 	"github.com/tree-db/treedb-distributed/virtuallog"
 )
 
@@ -152,6 +153,9 @@ type Node struct {
 	rangeCache       *rangedir.RangeCache
 	splitCoord       *rangedir.SplitCoordinator
 	rangeRouter      *gateway.RangeRouter
+	replicatedTxn    *txn.ReplicatedTxnStore
+	shardRPC         *clusterShardRPC
+	txnCoord         *txn.TxnCoordinator
 	reconcileMu      sync.Mutex
 	reconcileCtx     context.Context
 	reconcileCancel  context.CancelFunc
@@ -295,6 +299,9 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 			if n.httpLn != nil {
 				_ = n.httpLn.Close()
 			}
+			if n.txnCoord != nil {
+				n.txnCoord.Close()
+			}
 			if n.p2pSrv != nil {
 				_ = n.p2pSrv.Close(context.Background())
 			}
@@ -382,6 +389,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 			return nil, err
 		}
 		protoCfg.MetadataStore = n.metaStore
+		protoCfg.TxnCoordinator = n.txnCoord
 	} else {
 		dbDir := filepath.Join(normCfg.DataDir, "db")
 		n.dbDir = dbDir
@@ -627,6 +635,9 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	mux.HandleFunc("/v1/ranges/exec-split-barrier", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesExecSplitBarrier)))
 	mux.HandleFunc("/v1/ranges/exec-merge-barrier", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesExecMergeBarrier)))
 	mux.HandleFunc("/v1/ranges/kv-submit", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesKVSubmit)))
+
+	// Inter-node multi-range distributed transaction ShardRPC API (returns 501 when !MultiRange)
+	mux.HandleFunc(internalTxnPathPrefix, n.wrapInternalTxn(n.rejectClockFenced(n.handleInternalTxn)))
 
 	// Stateless query-only analytical & hybrid search HTTP/JSON API
 	mux.HandleFunc("/v1/query/plan", n.handleV1QueryPlan)
@@ -1509,6 +1520,9 @@ func (n *Node) Close(ctx context.Context) error {
 				n.closeErr = err
 				_ = n.httpSrv.Close()
 			}
+		}
+		if n.txnCoord != nil {
+			n.txnCoord.Close()
 		}
 		if n.asyncCRDT != nil {
 			if err := n.asyncCRDT.Close(); err != nil && n.closeErr == nil {

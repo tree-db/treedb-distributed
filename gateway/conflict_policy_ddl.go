@@ -1145,17 +1145,24 @@ func stripSQLCommentsAndLiterals(s string) string {
 // and returns the balanced opening/closing paren indices and normalized table name.
 func findCreateTableBody(sanitized string) (openIdx, closeIdx int, tableName string) {
 	openIdx = -1
-	inQuote := false
+	var quote byte
 	for i := 0; i < len(sanitized); i++ {
-		if sanitized[i] == '"' {
-			if inQuote && i+1 < len(sanitized) && sanitized[i+1] == '"' {
-				i++
-				continue
+		c := sanitized[i]
+		if quote != 0 {
+			if c == quote {
+				if i+1 < len(sanitized) && sanitized[i+1] == quote {
+					i++
+					continue
+				}
+				quote = 0
 			}
-			inQuote = !inQuote
 			continue
 		}
-		if !inQuote && sanitized[i] == '(' {
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c == '(' {
 			openIdx = i
 			break
 		}
@@ -1180,18 +1187,21 @@ func findCreateTableBody(sanitized string) (openIdx, closeIdx int, tableName str
 	tableName = strings.ToLower(unquoteDDLIdent(headerTokens[len(headerTokens)-1]))
 
 	depth := 0
-	inQuote = false
+	quote = 0
 	for i := openIdx; i < len(sanitized); i++ {
 		c := sanitized[i]
-		if c == '"' {
-			if inQuote && i+1 < len(sanitized) && sanitized[i+1] == '"' {
-				i++
-				continue
+		if quote != 0 {
+			if c == quote {
+				if i+1 < len(sanitized) && sanitized[i+1] == quote {
+					i++
+					continue
+				}
+				quote = 0
 			}
-			inQuote = !inQuote
 			continue
 		}
-		if inQuote {
+		if c == '\'' || c == '"' {
+			quote = c
 			continue
 		}
 		if c == '(' {

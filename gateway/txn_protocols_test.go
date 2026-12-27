@@ -857,4 +857,829 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 			t.Fatalf("AbortShardTransaction after DecisionAbort: %v", err)
 		}
 	})
+
+	t.Run("SQL_OrderByUnknownColumn_and_UnicodeQuotedIdentifiers", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, nil)
+		pgSrv, sqlDB, err := gateway.NewDistributedPGServer(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedPGServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() {
+			_ = pgSrv.Close()
+			_ = ln.Close()
+			_ = sqlDB.Close()
+		}()
+		go func() { _ = pgSrv.Serve(ln) }()
+
+		c := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c.Close() }()
+
+		if res := c.SimpleQuery(`CREATE TABLE ob_items (id TEXT PRIMARY KEY, name TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE ob_items: %v", res.err)
+		}
+		// Empty table must reject unknown ORDER BY column with SQLSTATE 42703.
+		emptyRes := c.SimpleQuery(`SELECT id FROM ob_items ORDER BY misspelled_col`)
+		if emptyRes.err == nil || !strings.Contains(emptyRes.err.Error(), "42703") {
+			t.Fatalf("expected 42703 on empty table ORDER BY unknown col, got: %+v", emptyRes)
+		}
+		// Single-row table must also reject unknown ORDER BY column with SQLSTATE 42703.
+		if res := c.SimpleQuery(`INSERT INTO ob_items (id, name) VALUES ('1', 'alpha')`); res.err != nil {
+			t.Fatalf("INSERT ob_items: %v", res.err)
+		}
+		oneRes := c.SimpleQuery(`SELECT id FROM ob_items ORDER BY misspelled_col`)
+		if oneRes.err == nil || !strings.Contains(oneRes.err.Error(), "42703") {
+			t.Fatalf("expected 42703 on single-row table ORDER BY unknown col, got: %+v", oneRes)
+		}
+
+		// Quoted identifiers containing length-changing Unicode chars ("tı", "straße").
+		for _, tbl := range []string{"tı", "straße"} {
+			createSQL := fmt.Sprintf(`CREATE TABLE "%s" (id TEXT PRIMARY KEY, v INT)`, tbl)
+			if res := c.SimpleQuery(createSQL); res.err != nil {
+				t.Fatalf("CREATE TABLE %q: %v", tbl, res.err)
+			}
+			for _, row := range []string{`('2', 20)`, `('1', 10)`} {
+				insSQL := fmt.Sprintf(`INSERT INTO "%s" (id, v) VALUES %s`, tbl, row)
+				if res := c.SimpleQuery(insSQL); res.err != nil {
+					t.Fatalf("INSERT %q %s: %v", tbl, row, res.err)
+				}
+			}
+			selRes := c.SimpleQuery(fmt.Sprintf(`SELECT id FROM "%s" ORDER BY id`, tbl))
+			if selRes.err != nil || len(selRes.rows) != 2 || selRes.rows[0][0] != "1" || selRes.rows[1][0] != "2" {
+				t.Fatalf("SELECT ORDER BY on %q = (%+v), want rows [1, 2]", tbl, selRes)
+			}
+			fuRes := c.SimpleQuery(fmt.Sprintf(`SELECT id FROM "%s" WHERE id = '1' FOR UPDATE`, tbl))
+			if fuRes.err != nil || len(fuRes.rows) != 1 || fuRes.rows[0][0] != "1" {
+				t.Fatalf("SELECT FOR UPDATE on %q = (%+v), want row [1]", tbl, fuRes)
+			}
+		}
+	})
+
+	t.Run("PartialStaticRoutes_PreserveLegacyGroupQualifiedKeys", func(t *testing.T) {
+		// Seed legacy group-qualified documents directly under the fallback shard ID "shard-0".
+		coord, _ := buildGatewayMultiShardCoordinator(t, [][]byte{
+			[]byte("mongo/shard-1/"),
+			[]byte("native/shard-1/"),
+		})
+		if err := coord.RunInTxn(ctx, txn.IsolationSerializable, func(tctx context.Context, tx *txn.CoordinatorTx) error {
+			if err := tx.Put([]byte("mongo/shard-0/unlisted/m1"), []byte(`{"legacy":"mongo"}`)); err != nil {
+				return err
+			}
+			return tx.Put([]byte("native/shard-0/unlisted/n1"), []byte(`{"legacy":"native"}`))
+		}); err != nil {
+			t.Fatalf("seed legacy docs: %v", err)
+		}
+
+		// Configure partial static route maps referencing ONLY "shard-1" (not "shard-0").
+		mongoAdapter, err := gateway.NewMongoMultiShardTxnAdapter(coord, map[string]string{
+			"other": "shard-1",
+		})
+		if err != nil {
+			t.Fatalf("NewMongoMultiShardTxnAdapter: %v", err)
+		}
+		mDoc, mOk, err := mongoAdapter.GetShardDocument(ctx, "shard-0", "unlisted", []byte("m1"))
+		if err != nil || !mOk || string(mDoc) != `{"legacy":"mongo"}` {
+			t.Fatalf("mongo partial static route GetShardDocument = (%q, %v, %v), want legacy doc", mDoc, mOk, err)
+		}
+		mScan, _, err := mongoAdapter.ScanShardDocuments(ctx, "shard-0", "unlisted", 10)
+		if err != nil || len(mScan) != 1 || string(mScan[0]) != `{"legacy":"mongo"}` {
+			t.Fatalf("mongo partial static route ScanShardDocuments = (%q, %v), want 1 legacy doc", mScan, err)
+		}
+
+		nativeHandler, err := gateway.NewNativeTxnHandler(coord, map[string]string{
+			"other": "shard-1",
+		})
+		if err != nil {
+			t.Fatalf("NewNativeTxnHandler: %v", err)
+		}
+		nDoc, nOk, err := nativeHandler.GetShardDocument(ctx, "shard-0", "unlisted", []byte("n1"))
+		if err != nil || !nOk || string(nDoc) != `{"legacy":"native"}` {
+			t.Fatalf("native partial static route GetShardDocument = (%q, %v, %v), want legacy doc", nDoc, nOk, err)
+		}
+	})
+
+	t.Run("UnsupportedWherePredicates_FailClosed_0A000", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, nil)
+		pgSrv, sqlDB, err := gateway.NewDistributedPGServer(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedPGServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() {
+			_ = pgSrv.Close()
+			_ = ln.Close()
+			_ = sqlDB.Close()
+		}()
+		go func() { _ = pgSrv.Serve(ln) }()
+
+		c := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c.Close() }()
+
+		if res := c.SimpleQuery(`CREATE TABLE pred_items (id INT PRIMARY KEY, name TEXT, "my col" TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE pred_items: %v", res.err)
+		}
+		for _, ins := range []string{
+			`INSERT INTO pred_items (id, name, "my col") VALUES (1, 'x > y', 'v1')`,
+			`INSERT INTO pred_items (id, name, "my col") VALUES (2, 'x AND y', 'v2')`,
+			`INSERT INTO pred_items (id, name, "my col") VALUES (3, 'a=b', 'v3')`,
+		} {
+			if res := c.SimpleQuery(ins); res.err != nil {
+				t.Fatalf("%s: %v", ins, res.err)
+			}
+		}
+
+		badPredicates := []string{
+			`id > 10`,
+			`id >= 10`,
+			`id <= 10`,
+			`id != 10`,
+			`id <> 10`,
+			`id == 10`,
+			`id IS NULL`,
+			`id IS NOT NULL`,
+			`id = 1 AND name = 'a'`,
+			`id = 1 OR id = 2`,
+			`id + 1 = 2`,
+			`id IS NOT NULL = true`,
+		}
+		for _, pred := range badPredicates {
+			for _, q := range []string{
+				fmt.Sprintf(`SELECT id FROM pred_items WHERE %s`, pred),
+				fmt.Sprintf(`UPDATE pred_items SET name = 'bad' WHERE %s`, pred),
+				fmt.Sprintf(`DELETE FROM pred_items WHERE %s`, pred),
+			} {
+				res := c.SimpleQuery(q)
+				if res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+					t.Fatalf("expected SQLSTATE 0A000 for %q, got: %+v", q, res)
+				}
+			}
+		}
+
+		// Verify direct database/sql QueryContext also fails closed with 0A000
+		// rather than returning all rows unfiltered.
+		_, qerr := sqlDB.QueryContext(ctx, `SELECT id FROM pred_items WHERE id > 10`)
+		var stateErr *tdbsql.SQLStateError
+		if !errors.As(qerr, &stateErr) || stateErr.Code != "0A000" {
+			t.Fatalf("sqlDB.QueryContext(WHERE id > 10) err = %v, want SQLStateError(0A000)", qerr)
+		}
+
+		// Quoted operator/keyword literals, SET col = NULL, and quoted column names must still pass.
+		for _, tc := range []struct {
+			q      string
+			wantID string
+		}{
+			{`SELECT id FROM pred_items WHERE name = 'x > y'`, "1"},
+			{`SELECT id FROM pred_items WHERE name = 'x AND y'`, "2"},
+			{`SELECT id FROM pred_items WHERE name = 'a=b'`, "3"},
+		} {
+			res := c.SimpleQuery(tc.q)
+			if res.err != nil || len(res.rows) != 1 || res.rows[0][0] != tc.wantID {
+				t.Fatalf("%q = (%+v), want single row id=%s", tc.q, res, tc.wantID)
+			}
+		}
+		if res := c.SimpleQuery(`UPDATE pred_items SET name = NULL, "my col" = 'foo = bar' WHERE id = 1`); res.err != nil {
+			t.Fatalf("UPDATE SET NULL / quoted '=': %v", res.err)
+		}
+		if res := c.SimpleQuery(`SELECT id FROM pred_items WHERE "my col" = 'foo = bar'`); res.err != nil || len(res.rows) != 1 || res.rows[0][0] != "1" {
+			t.Fatalf("SELECT quoted column name: %+v", res)
+		}
+		rows, err := sqlDB.QueryContext(ctx, `SELECT id FROM pred_items WHERE "my col" = $1`, "foo = bar")
+		if err != nil {
+			t.Fatalf("sqlDB.QueryContext quoted col param: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		if !rows.Next() {
+			t.Fatalf("expected 1 row for parameterized quoted column equality")
+		}
+		var gotID string
+		if err := rows.Scan(&gotID); err != nil || gotID != "1" {
+			t.Fatalf("Scan = (%q, %v), want (1, nil)", gotID, err)
+		}
+		if rows.Next() {
+			t.Fatalf("expected exactly 1 row")
+		}
+	})
+
+	t.Run("NotNullConstraints_Enforced_23502", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, nil)
+		pgSrv, sqlDB, err := gateway.NewDistributedPGServer(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedPGServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() {
+			_ = pgSrv.Close()
+			_ = ln.Close()
+			_ = sqlDB.Close()
+		}()
+		go func() { _ = pgSrv.Serve(ln) }()
+
+		c := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c.Close() }()
+
+		if res := c.SimpleQuery(`CREATE TABLE nn_items (id TEXT PRIMARY KEY, val TEXT NOT NULL, note TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE nn_items: %v", res.err)
+		}
+		// INSERT with explicit NULL into NOT NULL column -> 23502.
+		if res := c.SimpleQuery(`INSERT INTO nn_items (id, val, note) VALUES ('a', NULL, 'ok')`); res.err == nil || !strings.Contains(res.err.Error(), "23502") {
+			t.Fatalf("expected 23502 for INSERT explicit NULL, got: %+v", res)
+		}
+		// INSERT omitting NOT NULL column -> 23502.
+		if res := c.SimpleQuery(`INSERT INTO nn_items (id, note) VALUES ('b', 'ok')`); res.err == nil || !strings.Contains(res.err.Error(), "23502") {
+			t.Fatalf("expected 23502 for INSERT omitted NOT NULL col, got: %+v", res)
+		}
+		// Valid non-null NOT NULL column with NULL nullable column succeeds.
+		if res := c.SimpleQuery(`INSERT INTO nn_items (id, val, note) VALUES ('c', 'hello', NULL)`); res.err != nil {
+			t.Fatalf("valid INSERT with nullable note=NULL failed: %v", res.err)
+		}
+		// Empty string is NOT NULL in SQL and must succeed.
+		if res := c.SimpleQuery(`INSERT INTO nn_items (id, val, note) VALUES ('d', '', NULL)`); res.err != nil {
+			t.Fatalf("valid INSERT with empty string val='' failed: %v", res.err)
+		}
+		// UPDATE setting NOT NULL column to NULL -> 23502.
+		if res := c.SimpleQuery(`UPDATE nn_items SET val = NULL WHERE id = 'c'`); res.err == nil || !strings.Contains(res.err.Error(), "23502") {
+			t.Fatalf("expected 23502 for UPDATE SET val=NULL, got: %+v", res)
+		}
+		// UPDATE setting nullable column to NULL and NOT NULL column to non-null succeeds.
+		if res := c.SimpleQuery(`UPDATE nn_items SET val = 'world', note = NULL WHERE id = 'c'`); res.err != nil {
+			t.Fatalf("valid UPDATE failed: %v", res.err)
+		}
+		// Confirm row c was preserved with val='world'.
+		sel := c.SimpleQuery(`SELECT id, val FROM nn_items WHERE id = 'c'`)
+		if sel.err != nil || len(sel.rows) != 1 || sel.rows[0][1] != "world" {
+			t.Fatalf("SELECT id='c' = %+v, want val='world'", sel)
+		}
+	})
+
+	t.Run("CreateTableUniqueConstraints_and_TypedPKNormalization", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, nil)
+		pgSrv, sqlDB, err := gateway.NewDistributedPGServer(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedPGServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() {
+			_ = pgSrv.Close()
+			_ = ln.Close()
+			_ = sqlDB.Close()
+		}()
+		go func() { _ = pgSrv.Serve(ln) }()
+
+		c := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c.Close() }()
+
+		// 1. Inline column UNIQUE + table-level composite UNIQUE + duplicate NULLs allowed.
+		if res := c.SimpleQuery(`CREATE TABLE uq_users (id TEXT PRIMARY KEY, email TEXT UNIQUE, a TEXT, b TEXT, CONSTRAINT uq_ab UNIQUE (a, b))`); res.err != nil {
+			t.Fatalf("CREATE TABLE uq_users: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO uq_users (id, email, a, b) VALUES ('1', 'x@example.com', 'k1', 'v1')`); res.err != nil {
+			t.Fatalf("INSERT row 1: %v", res.err)
+		}
+		// Duplicate inline UNIQUE email -> 23505.
+		if res := c.SimpleQuery(`INSERT INTO uq_users (id, email, a, b) VALUES ('2', 'x@example.com', 'k2', 'v2')`); res.err == nil || !strings.Contains(res.err.Error(), "23505") {
+			t.Fatalf("expected 23505 on duplicate inline UNIQUE email, got: %+v", res)
+		}
+		// Duplicate table-level UNIQUE (a, b) -> 23505.
+		if res := c.SimpleQuery(`INSERT INTO uq_users (id, email, a, b) VALUES ('3', 'y@example.com', 'k1', 'v1')`); res.err == nil || !strings.Contains(res.err.Error(), "23505") {
+			t.Fatalf("expected 23505 on duplicate table-level UNIQUE (a, b), got: %+v", res)
+		}
+		// Multiple NULLs are allowed in UNIQUE columns per SQL standard.
+		if res := c.SimpleQuery(`INSERT INTO uq_users (id, email, a, b) VALUES ('4', NULL, 'k4', NULL)`); res.err != nil {
+			t.Fatalf("INSERT NULL unique row 4: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO uq_users (id, email, a, b) VALUES ('5', NULL, 'k4', NULL)`); res.err != nil {
+			t.Fatalf("INSERT duplicate NULL unique row 5: %v", res.err)
+		}
+		// UPDATE colliding on inline UNIQUE email -> 23505.
+		if res := c.SimpleQuery(`UPDATE uq_users SET email = 'x@example.com' WHERE id = '4'`); res.err == nil || !strings.Contains(res.err.Error(), "23505") {
+			t.Fatalf("expected 23505 on UPDATE duplicate UNIQUE email, got: %+v", res)
+		}
+
+		// 2. Typed INT primary key normalization (1 == 01, invalid 'abc' -> 22P02).
+		if res := c.SimpleQuery(`CREATE TABLE int_pk (id INT PRIMARY KEY, name TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE int_pk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO int_pk (id, name) VALUES (1, 'one')`); res.err != nil {
+			t.Fatalf("INSERT id=1: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO int_pk (id, name) VALUES (01, 'dup-one')`); res.err == nil || !strings.Contains(res.err.Error(), "23505") {
+			t.Fatalf("expected 23505 for INSERT id=01 after id=1, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO int_pk (id, name) VALUES ('abc', 'bad')`); res.err == nil || !strings.Contains(res.err.Error(), "22P02") {
+			t.Fatalf("expected 22P02 for INSERT id='abc', got: %+v", res)
+		}
+		sel := c.SimpleQuery(`SELECT id, name FROM int_pk WHERE id = 01`)
+		if sel.err != nil || len(sel.rows) != 1 || sel.rows[0][0] != "1" || sel.rows[0][1] != "one" {
+			t.Fatalf("SELECT WHERE id = 01 = %+v, want [(1, one)]", sel)
+		}
+		if res := c.SimpleQuery(`UPDATE int_pk SET name = 'updated' WHERE id = 01`); res.err != nil {
+			t.Fatalf("UPDATE WHERE id = 01: %v", res.err)
+		}
+		selUpd := c.SimpleQuery(`SELECT name FROM int_pk WHERE id = 1`)
+		if selUpd.err != nil || len(selUpd.rows) != 1 || selUpd.rows[0][0] != "updated" {
+			t.Fatalf("SELECT after UPDATE WHERE id = 01 = %+v, want [('updated')]", selUpd)
+		}
+		if res := c.SimpleQuery(`DELETE FROM int_pk WHERE id = 01`); res.err != nil {
+			t.Fatalf("DELETE WHERE id = 01: %v", res.err)
+		}
+		selDel := c.SimpleQuery(`SELECT id FROM int_pk WHERE id = 1`)
+		if selDel.err != nil || len(selDel.rows) != 0 {
+			t.Fatalf("SELECT after DELETE WHERE id = 01 = %+v, want 0 rows", selDel)
+		}
+	})
+
+	t.Run("CheckConstraints_NumericPKPreserved_WhereRHS_NumericInfinities", func(t *testing.T) {
+		coord, _ := buildGatewayMultiShardCoordinator(t, nil)
+		pgSrv, sqlDB, err := gateway.NewDistributedPGServer(coord)
+		if err != nil {
+			t.Fatalf("NewDistributedPGServer: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() {
+			_ = pgSrv.Close()
+			_ = ln.Close()
+			_ = sqlDB.Close()
+		}()
+		go func() { _ = pgSrv.Serve(ln) }()
+
+		c := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = c.Close() }()
+
+		// 1. CHECK constraints: enforce simple comparisons (23514), allow NULL, reject complex (0A000).
+		if res := c.SimpleQuery(`CREATE TABLE chk_items (id TEXT PRIMARY KEY, qty INT CHECK (qty > 0))`); res.err != nil {
+			t.Fatalf("CREATE TABLE chk_items: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO chk_items (id, qty) VALUES ('a', -1)`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for qty=-1, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO chk_items (id, qty) VALUES ('a', 0)`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for qty=0, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO chk_items (id, qty) VALUES ('a', 5)`); res.err != nil {
+			t.Fatalf("INSERT qty=5: %v", res.err)
+		}
+		if res := c.SimpleQuery(`UPDATE chk_items SET qty = -2 WHERE id = 'a'`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for UPDATE qty=-2, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO chk_items (id, qty) VALUES ('b', NULL)`); res.err != nil {
+			t.Fatalf("INSERT qty=NULL (nullable CHECK passes): %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE chk_complex (id TEXT PRIMARY KEY CHECK (length(id) > 1))`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for complex CHECK(length(id) > 1), got: %+v", res)
+		}
+
+		// 2. NUMERIC PK preserves decimal text ("0.5", not "1/2") while keying canonically (0.5 == 0.50).
+		if res := c.SimpleQuery(`CREATE TABLE num_pk (id NUMERIC PRIMARY KEY, label TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE num_pk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO num_pk (id, label) VALUES (0.5, 'half')`); res.err != nil {
+			t.Fatalf("INSERT 0.5: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO num_pk (id, label) VALUES (0.50, 'dup-half')`); res.err == nil || !strings.Contains(res.err.Error(), "23505") {
+			t.Fatalf("expected 23505 for INSERT 0.50 after 0.5, got: %+v", res)
+		}
+		selNum := c.SimpleQuery(`SELECT id FROM num_pk WHERE id = 0.50`)
+		if selNum.err != nil || len(selNum.rows) != 1 || selNum.rows[0][0] != "0.5" {
+			t.Fatalf("SELECT id WHERE id = 0.50 = %+v, want [('0.5')]", selNum)
+		}
+
+		// 3. Unsupported WHERE RHS expressions fail closed with 0A000.
+		for _, badQ := range []string{
+			`SELECT id FROM chk_items WHERE id = lower('ABC')`,
+			`SELECT id FROM chk_items WHERE qty = 1 + 1`,
+			`SELECT id FROM chk_items WHERE id = other_col`,
+		} {
+			if res := c.SimpleQuery(badQ); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+				t.Fatalf("expected 0A000 for %q, got: %+v", badQ, res)
+			}
+		}
+		for _, okQ := range []string{
+			`SELECT id FROM chk_items WHERE id = 'a'`,
+			`SELECT id FROM chk_items WHERE qty = 5`,
+			`SELECT id FROM chk_items WHERE qty = -1.5`,
+			`SELECT id FROM chk_items WHERE id = NULL`,
+		} {
+			if res := c.SimpleQuery(okQ); res.err != nil {
+				t.Fatalf("expected literal WHERE query %q to succeed, got: %+v", okQ, res)
+			}
+		}
+		if res := c.SimpleQuery(`SELECT id FROM chk_items WHERE id = 'a'`); res.err != nil || len(res.rows) != 1 {
+			t.Fatalf("expected 1 row for id='a': %+v", res)
+		}
+		if _, err := sqlDB.QueryContext(ctx, `SELECT id FROM chk_items WHERE id = $1`, "a"); err != nil {
+			t.Fatalf("expected param $1 WHERE query to succeed, got: %v", err)
+		}
+
+		// 4. NUMERIC infinities sort: -Infinity < finite < +Infinity < NaN.
+		if res := c.SimpleQuery(`CREATE TABLE num_sort (id TEXT PRIMARY KEY, v NUMERIC)`); res.err != nil {
+			t.Fatalf("CREATE TABLE num_sort: %v", res.err)
+		}
+		for _, ins := range []string{
+			`INSERT INTO num_sort (id, v) VALUES ('nan', 'NaN')`,
+			`INSERT INTO num_sort (id, v) VALUES ('pinf', '+Infinity')`,
+			`INSERT INTO num_sort (id, v) VALUES ('fin', '1.5')`,
+			`INSERT INTO num_sort (id, v) VALUES ('ninf', '-Infinity')`,
+		} {
+			if res := c.SimpleQuery(ins); res.err != nil {
+				t.Fatalf("%s: %v", ins, res.err)
+			}
+		}
+		asc := c.SimpleQuery(`SELECT id FROM num_sort ORDER BY v ASC`)
+		wantAsc := []string{"ninf", "fin", "pinf", "nan"}
+		if asc.err != nil || len(asc.rows) != len(wantAsc) {
+			t.Fatalf("ORDER BY v ASC = %+v, want %v", asc, wantAsc)
+		}
+		for i, w := range wantAsc {
+			if asc.rows[i][0] != w {
+				t.Fatalf("ORDER BY v ASC row[%d] = %q, want %q (all=%+v)", i, asc.rows[i][0], w, asc.rows)
+			}
+		}
+		desc := c.SimpleQuery(`SELECT id FROM num_sort ORDER BY v DESC`)
+		wantDesc := []string{"nan", "pinf", "fin", "ninf"}
+		if desc.err != nil || len(desc.rows) != len(wantDesc) {
+			t.Fatalf("ORDER BY v DESC = %+v, want %v", desc, wantDesc)
+		}
+		for i, w := range wantDesc {
+			if desc.rows[i][0] != w {
+				t.Fatalf("ORDER BY v DESC row[%d] = %q, want %q (all=%+v)", i, desc.rows[i][0], w, desc.rows)
+			}
+		}
+
+		// 5. TEXT PK preserves leading/trailing whitespace (' a ' != 'a').
+		if res := c.SimpleQuery(`CREATE TABLE ws_pk (id TEXT PRIMARY KEY, label TEXT)`); res.err != nil {
+			t.Fatalf("CREATE TABLE ws_pk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO ws_pk (id, label) VALUES (' a ', 'spaced')`); res.err != nil {
+			t.Fatalf("INSERT ' a ': %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO ws_pk (id, label) VALUES ('a', 'plain')`); res.err != nil {
+			t.Fatalf("INSERT 'a': %v", res.err)
+		}
+		selSpaced := c.SimpleQuery(`SELECT id, label FROM ws_pk WHERE id = ' a '`)
+		if selSpaced.err != nil || len(selSpaced.rows) != 1 || selSpaced.rows[0][0] != " a " || selSpaced.rows[0][1] != "spaced" {
+			t.Fatalf("SELECT ' a ' = %+v, want [(' a ', 'spaced')]", selSpaced)
+		}
+		if res := c.SimpleQuery(`UPDATE ws_pk SET label = 'spaced-upd' WHERE id = ' a '`); res.err != nil {
+			t.Fatalf("UPDATE ' a ': %v", res.err)
+		}
+		selPlain := c.SimpleQuery(`SELECT label FROM ws_pk WHERE id = 'a'`)
+		if selPlain.err != nil || len(selPlain.rows) != 1 || selPlain.rows[0][0] != "plain" {
+			t.Fatalf("SELECT 'a' after UPDATE ' a ' = %+v, want [('plain')]", selPlain)
+		}
+		if res := c.SimpleQuery(`DELETE FROM ws_pk WHERE id = ' a '`); res.err != nil {
+			t.Fatalf("DELETE ' a ': %v", res.err)
+		}
+		selSpacedAfter := c.SimpleQuery(`SELECT id FROM ws_pk WHERE id = ' a '`)
+		if selSpacedAfter.err != nil || len(selSpacedAfter.rows) != 0 {
+			t.Fatalf("SELECT ' a ' after DELETE = %+v, want 0 rows", selSpacedAfter)
+		}
+		selPlainAfter := c.SimpleQuery(`SELECT id FROM ws_pk WHERE id = 'a'`)
+		if selPlainAfter.err != nil || len(selPlainAfter.rows) != 1 || selPlainAfter.rows[0][0] != "a" {
+			t.Fatalf("SELECT 'a' after DELETE ' a ' = %+v, want [('a')]", selPlainAfter)
+		}
+
+		// 6. Multiple inline CHECK constraints on a single column are all enforced.
+		if res := c.SimpleQuery(`CREATE TABLE multi_chk (id TEXT PRIMARY KEY, qty INT CHECK (qty > 0) CHECK (qty < 10))`); res.err != nil {
+			t.Fatalf("CREATE TABLE multi_chk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO multi_chk (id, qty) VALUES ('lo', -1)`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for qty=-1, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO multi_chk (id, qty) VALUES ('hi', 20)`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for qty=20, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO multi_chk (id, qty) VALUES ('ok', 5)`); res.err != nil {
+			t.Fatalf("expected qty=5 to succeed: %v", res.err)
+		}
+
+		// 7. Non-PK column type validation returns 22P02 before CHECK/UNIQUE/write.
+		if res := c.SimpleQuery(`INSERT INTO multi_chk (id, qty) VALUES ('bad-type', 'oops')`); res.err == nil || !strings.Contains(res.err.Error(), "22P02") {
+			t.Fatalf("expected 22P02 for INSERT non-PK INT='oops', got: %+v", res)
+		}
+		if res := c.SimpleQuery(`UPDATE multi_chk SET qty = 'oops' WHERE id = 'ok'`); res.err == nil || !strings.Contains(res.err.Error(), "22P02") {
+			t.Fatalf("expected 22P02 for UPDATE non-PK INT='oops', got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO multi_chk (id, qty) VALUES ('null-qty', NULL)`); res.err != nil {
+			t.Fatalf("expected nullable INT NULL to succeed: %v", res.err)
+		}
+
+		// 8. FOREIGN KEY enforcement (23503 on missing parent, child update, parent delete; NULL passes).
+		if res := c.SimpleQuery(`CREATE TABLE fk_parents (id INT PRIMARY KEY)`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_parents: %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE fk_children (id INT PRIMARY KEY, pid INT REFERENCES fk_parents(id))`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_children: %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE fk_cascade (id INT PRIMARY KEY, pid INT REFERENCES fk_parents(id) ON DELETE CASCADE)`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for unsupported ON DELETE CASCADE, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO fk_children (id, pid) VALUES (1, 999)`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for INSERT child with missing parent, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO fk_children (id, pid) VALUES (1, NULL)`); res.err != nil {
+			t.Fatalf("expected INSERT child with NULL pid to succeed: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO fk_parents (id) VALUES (10)`); res.err != nil {
+			t.Fatalf("INSERT fk_parents(10): %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO fk_parents (id) VALUES (20)`); res.err != nil {
+			t.Fatalf("INSERT fk_parents(20): %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO fk_children (id, pid) VALUES (2, 10)`); res.err != nil {
+			t.Fatalf("expected INSERT child with existing parent 10 to succeed: %v", res.err)
+		}
+		if res := c.SimpleQuery(`UPDATE fk_children SET pid = 999 WHERE id = 2`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for UPDATE child pid to missing parent, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`DELETE FROM fk_parents WHERE id = 10`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for DELETE referenced parent 10, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`DELETE FROM fk_parents WHERE id = 20`); res.err != nil {
+			t.Fatalf("expected DELETE unreferenced parent 20 to succeed: %v", res.err)
+		}
+
+		// 9. Unsupported SELECT projections return 0A000.
+		for _, q := range []string{
+			`SELECT COUNT(*) FROM multi_chk`,
+			`SELECT id AS alias FROM multi_chk`,
+			`SELECT qty + 1 FROM multi_chk`,
+			`SELECT *, id FROM multi_chk`,
+		} {
+			if res := c.SimpleQuery(q); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+				t.Fatalf("expected 0A000 for %q, got: %+v", q, res)
+			}
+		}
+
+		// 10. Non-PK WHERE predicates use typed equality and validate literal syntax.
+		if res := c.SimpleQuery(`CREATE TABLE typed_where (id TEXT PRIMARY KEY, qty INT, flag BOOL, amt NUMERIC)`); res.err != nil {
+			t.Fatalf("CREATE TABLE typed_where: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO typed_where (id, qty, flag, amt) VALUES ('a', 01, TRUE, 1.0)`); res.err != nil {
+			t.Fatalf("INSERT typed_where: %v", res.err)
+		}
+		for _, q := range []string{
+			`SELECT id FROM typed_where WHERE qty = 01`,
+			`SELECT id FROM typed_where WHERE qty = +1`,
+			`SELECT id FROM typed_where WHERE flag = TRUE`,
+			`SELECT id FROM typed_where WHERE amt = 1.00`,
+		} {
+			if res := c.SimpleQuery(q); res.err != nil || len(res.rows) != 1 || res.rows[0][0] != "a" {
+				t.Fatalf("expected row ['a'] for %q, got: %+v", q, res)
+			}
+		}
+		if res := c.SimpleQuery(`SELECT id FROM typed_where WHERE qty = 'bad'`); res.err == nil || !strings.Contains(res.err.Error(), "22P02") {
+			t.Fatalf("expected 22P02 for invalid typed WHERE literal, got: %+v", res)
+		}
+
+		// 11. Reverse FK check normalizes schema-qualified parent names (public.t vs t).
+		if res := c.SimpleQuery(`CREATE TABLE public.fk_pub_parents (id INT PRIMARY KEY)`); res.err != nil {
+			t.Fatalf("CREATE TABLE public.fk_pub_parents: %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE fk_pub_children (id INT PRIMARY KEY, pid INT REFERENCES fk_pub_parents(id))`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_pub_children: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO public.fk_pub_parents (id) VALUES (1)`); res.err != nil {
+			t.Fatalf("INSERT fk_pub_parents: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO fk_pub_children (id, pid) VALUES (1, 1)`); res.err != nil {
+			t.Fatalf("INSERT fk_pub_children: %v", res.err)
+		}
+		if res := c.SimpleQuery(`DELETE FROM public.fk_pub_parents WHERE id = 1`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for DELETE public.fk_pub_parents referenced via unqualified FK, got: %+v", res)
+		}
+
+		// 12. Floating-point CHECK evaluates NaN via typed comparator (does not skip).
+		if res := c.SimpleQuery(`CREATE TABLE nan_chk (id TEXT PRIMARY KEY, v DOUBLE PRECISION CHECK (v = 0))`); res.err != nil {
+			t.Fatalf("CREATE TABLE nan_chk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO nan_chk (id, v) VALUES ('n', 'NaN')`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for NaN failing CHECK (v = 0), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO nan_chk (id, v) VALUES ('z', 0)`); res.err != nil {
+			t.Fatalf("expected 0 to satisfy CHECK (v = 0): %v", res.err)
+		}
+
+		// 13. CREATE TABLE CHECK literal containing '(' preserves literal text.
+		if res := c.SimpleQuery(`CREATE TABLE paren_chk (id TEXT PRIMARY KEY, v TEXT CHECK (v = '('))`); res.err != nil {
+			t.Fatalf("CREATE TABLE paren_chk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO paren_chk (id, v) VALUES ('bad', '')`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for '' failing CHECK (v = '('), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO paren_chk (id, v) VALUES ('ok', '(')`); res.err != nil {
+			t.Fatalf("expected '(' to satisfy CHECK (v = '('): %v", res.err)
+		}
+
+		// 14. Scaled NUMERIC(10, 2) primary keys are rejected with 0A000.
+		if res := c.SimpleQuery(`CREATE TABLE scaled_pk (id NUMERIC(10, 2) PRIMARY KEY, v TEXT)`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for NUMERIC(10, 2) PRIMARY KEY, got: %+v", res)
+		}
+
+		// 15. Under SI (REPEATABLE READ), concurrent child insert and parent delete cannot both commit.
+		if res := c.SimpleQuery(`INSERT INTO fk_parents (id) VALUES (30)`); res.err != nil {
+			t.Fatalf("INSERT fk_parents(30): %v", res.err)
+		}
+		si1 := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = si1.Close() }()
+		si2 := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = si2.Close() }()
+		if res := si1.SimpleQuery(`BEGIN ISOLATION LEVEL REPEATABLE READ`); res.err != nil {
+			t.Fatalf("si1 BEGIN: %v", res.err)
+		}
+		if res := si2.SimpleQuery(`BEGIN ISOLATION LEVEL REPEATABLE READ`); res.err != nil {
+			t.Fatalf("si2 BEGIN: %v", res.err)
+		}
+		if res := si1.SimpleQuery(`INSERT INTO fk_children (id, pid) VALUES (30, 30)`); res.err != nil {
+			t.Fatalf("si1 INSERT child: %v", res.err)
+		}
+		if res := si2.SimpleQuery(`DELETE FROM fk_parents WHERE id = 30`); res.err != nil {
+			t.Fatalf("si2 DELETE parent: %v", res.err)
+		}
+		c1Err := si1.SimpleQuery(`COMMIT`).err
+		c2Err := si2.SimpleQuery(`COMMIT`).err
+		if c1Err == nil && c2Err == nil {
+			t.Fatalf("expected fenced SI FK checks to prevent concurrent child insert + parent delete from both committing")
+		}
+
+		// 16. Column literal DEFAULT applied on omitted INSERT columns; non-literal defaults return 0A000.
+		if res := c.SimpleQuery(`CREATE TABLE dflt_items (id TEXT PRIMARY KEY, status TEXT DEFAULT 'new' NOT NULL, qty INT DEFAULT 5)`); res.err != nil {
+			t.Fatalf("CREATE TABLE dflt_items: %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE dflt_bad (id TEXT PRIMARY KEY, ts TEXT DEFAULT now())`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for non-literal DEFAULT now(), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO dflt_items (id) VALUES ('a')`); res.err != nil {
+			t.Fatalf("INSERT dflt_items omitted cols: %v", res.err)
+		}
+		if res := c.SimpleQuery(`SELECT status, qty FROM dflt_items WHERE id = 'a'`); res.err != nil || len(res.rows) != 1 || res.rows[0][0] != "new" || res.rows[0][1] != "5" {
+			t.Fatalf("SELECT dflt_items = %+v, want [('new', '5')]", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO dflt_items (id, status, qty) VALUES ('b', 'open', NULL)`); res.err != nil {
+			t.Fatalf("INSERT dflt_items explicit values/NULL: %v", res.err)
+		}
+		var (
+			gotStatus string
+			gotQty    *string
+		)
+		if err := sqlDB.QueryRowContext(ctx, `SELECT status, qty FROM dflt_items WHERE id = 'b'`).Scan(&gotStatus, &gotQty); err != nil || gotStatus != "open" || gotQty != nil {
+			t.Fatalf("SELECT dflt_items b = (%q, %v, %v), want ('open', nil, nil)", gotStatus, gotQty, err)
+		}
+
+		// 17. Self-referencing FK allows a prospective row to reference itself.
+		if res := c.SimpleQuery(`CREATE TABLE self_fk (id INT PRIMARY KEY, parent_id INT REFERENCES self_fk(id))`); res.err != nil {
+			t.Fatalf("CREATE TABLE self_fk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO self_fk (id, parent_id) VALUES (1, 1)`); res.err != nil {
+			t.Fatalf("expected self-referencing INSERT (1, 1) to succeed: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO self_fk (id, parent_id) VALUES (2, 1)`); res.err != nil {
+			t.Fatalf("expected INSERT (2, 1) referencing existing row 1 to succeed: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO self_fk (id, parent_id) VALUES (3, 99)`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for self-referencing INSERT (3, 99), got: %+v", res)
+		}
+
+		// 18. Unsupported INSERT/UPDATE expressions return 0A000.
+		if res := c.SimpleQuery(`INSERT INTO dflt_items (id, status) VALUES ('bad-expr', upper('hello'))`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for INSERT upper('hello'), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO dflt_items (id, qty) VALUES ('bad-math', 1 + 1)`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for INSERT 1 + 1, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`UPDATE dflt_items SET status = upper('hello') WHERE id = 'a'`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for UPDATE upper('hello'), got: %+v", res)
+		}
+
+		// 19. Deleting a self-referencing row succeeds when no other row references it, and fails when another row does.
+		if res := c.SimpleQuery(`DELETE FROM self_fk WHERE id = 1`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 deleting self-ref row 1 while row 2 references it, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`DELETE FROM self_fk WHERE id = 2`); res.err != nil {
+			t.Fatalf("DELETE self_fk row 2: %v", res.err)
+		}
+		if res := c.SimpleQuery(`DELETE FROM self_fk WHERE id = 1`); res.err != nil {
+			t.Fatalf("expected DELETE self-referencing row 1 to succeed with no other child, got: %v", res.err)
+		}
+
+		// 20. Self-referencing FK UPDATE validates prospective newRow (not old persisted row).
+		if res := c.SimpleQuery(`INSERT INTO self_fk (id, parent_id) VALUES (1, NULL)`); res.err != nil {
+			t.Fatalf("INSERT self_fk (1, NULL): %v", res.err)
+		}
+		if res := c.SimpleQuery(`UPDATE self_fk SET id = 2, parent_id = 1 WHERE id = 1`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for UPDATE (1, NULL) -> (2, 1), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`UPDATE self_fk SET parent_id = 1 WHERE id = 1`); res.err != nil {
+			t.Fatalf("expected UPDATE (1, NULL) -> (1, 1) to succeed, got: %v", res.err)
+		}
+		if res := c.SimpleQuery(`UPDATE self_fk SET id = 2, parent_id = 1 WHERE id = 1`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for UPDATE (1, 1) -> (2, 1), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`UPDATE self_fk SET id = 2, parent_id = 2 WHERE id = 1`); res.err != nil {
+			t.Fatalf("expected UPDATE (1, 1) -> (2, 2) to succeed, got: %v", res.err)
+		}
+
+		// 21. Undeclared columns in INSERT, UPDATE, DELETE, and SELECT WHERE return 42703.
+		for _, badQ := range []string{
+			`INSERT INTO dflt_items (id, vlaue) VALUES ('x', 'y')`,
+			`UPDATE dflt_items SET vlaue = 'x' WHERE id = 'a'`,
+			`UPDATE dflt_items SET status = 'x' WHERE vlaue = 'a'`,
+			`DELETE FROM dflt_items WHERE vlaue = 'a'`,
+			`SELECT id FROM dflt_items WHERE vlaue = 'a'`,
+		} {
+			if res := c.SimpleQuery(badQ); res.err == nil || !strings.Contains(res.err.Error(), "42703") {
+				t.Fatalf("expected 42703 for %q, got: %+v", badQ, res)
+			}
+		}
+
+		// 22. NUMERIC(p, s) precision and scale enforcement (half-away-from-zero rounding, 22003 overflow).
+		if res := c.SimpleQuery(`CREATE TABLE num_spec (id TEXT PRIMARY KEY, amount NUMERIC(4, 2))`); res.err != nil {
+			t.Fatalf("CREATE TABLE num_spec: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO num_spec (id, amount) VALUES ('a', 1.239)`); res.err != nil {
+			t.Fatalf("INSERT num_spec 1.239: %v", res.err)
+		}
+		if res := c.SimpleQuery(`SELECT amount FROM num_spec WHERE id = 'a'`); res.err != nil || len(res.rows) != 1 || res.rows[0][0] != "1.24" {
+			t.Fatalf("SELECT amount for 'a' = %+v, want [('1.24')]", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO num_spec (id, amount) VALUES ('b', 1000)`); res.err == nil || !strings.Contains(res.err.Error(), "22003") {
+			t.Fatalf("expected 22003 for INSERT 1000 into NUMERIC(4, 2), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO num_spec (id, amount) VALUES ('c', 99.994)`); res.err != nil {
+			t.Fatalf("INSERT num_spec 99.994: %v", res.err)
+		}
+		if res := c.SimpleQuery(`SELECT amount FROM num_spec WHERE id = 'c'`); res.err != nil || len(res.rows) != 1 || res.rows[0][0] != "99.99" {
+			t.Fatalf("SELECT amount for 'c' = %+v, want [('99.99')]", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO num_spec (id, amount) VALUES ('d', 99.995)`); res.err == nil || !strings.Contains(res.err.Error(), "22003") {
+			t.Fatalf("expected 22003 for INSERT 99.995 rounding to 100.00, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`UPDATE num_spec SET amount = 100 WHERE id = 'a'`); res.err == nil || !strings.Contains(res.err.Error(), "22003") {
+			t.Fatalf("expected 22003 for UPDATE 100 into NUMERIC(4, 2), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE num_bad_spec (id TEXT PRIMARY KEY, amount NUMERIC(2, 5))`); res.err == nil || !strings.Contains(res.err.Error(), "22023") {
+			t.Fatalf("expected 22023 for invalid NUMERIC(2, 5), got: %+v", res)
+		}
+
+		// 23. Multiple inline REFERENCES constraints on a single column are all enforced.
+		if res := c.SimpleQuery(`CREATE TABLE ref_p1 (id INT PRIMARY KEY)`); res.err != nil {
+			t.Fatalf("CREATE TABLE ref_p1: %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE ref_p2 (id INT PRIMARY KEY)`); res.err != nil {
+			t.Fatalf("CREATE TABLE ref_p2: %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE ref_both (id INT PRIMARY KEY, pid INT REFERENCES ref_p1(id) REFERENCES ref_p2(id))`); res.err != nil {
+			t.Fatalf("CREATE TABLE ref_both: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO ref_p1 (id) VALUES (1)`); res.err != nil {
+			t.Fatalf("INSERT ref_p1: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO ref_both (id, pid) VALUES (2, 1)`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 when second inline REFERENCES parent is missing, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO ref_p2 (id) VALUES (1)`); res.err != nil {
+			t.Fatalf("INSERT ref_p2: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO ref_both (id, pid) VALUES (2, 1)`); res.err != nil {
+			t.Fatalf("expected INSERT ref_both to succeed when both parents exist: %v", res.err)
+		}
+
+		// 24. INT CHECK against decimal literal promotes via big.Rat.
+		if res := c.SimpleQuery(`CREATE TABLE int_dec_chk (id TEXT PRIMARY KEY, qty INT CHECK (qty > 0.5))`); res.err != nil {
+			t.Fatalf("CREATE TABLE int_dec_chk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO int_dec_chk (id, qty) VALUES ('ok', 1)`); res.err != nil {
+			t.Fatalf("expected qty=1 to satisfy CHECK (qty > 0.5): %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO int_dec_chk (id, qty) VALUES ('bad', 0)`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for qty=0 failing CHECK (qty > 0.5), got: %+v", res)
+		}
+
+		// 25. DEFAULT rejects trailing operator/expression tokens with 0A000 while allowing constraints.
+		if res := c.SimpleQuery(`CREATE TABLE dflt_expr_bad (id TEXT PRIMARY KEY, v INT DEFAULT 1 + 1)`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for DEFAULT 1 + 1, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE dflt_expr_ok (id TEXT PRIMARY KEY, v INT DEFAULT 1 NOT NULL)`); res.err != nil {
+			t.Fatalf("expected DEFAULT 1 NOT NULL to succeed: %v", res.err)
+		}
+
+		// 26. NUMERIC precision > 1000 is rejected with 22023 before big.Int.Exp.
+		if res := c.SimpleQuery(`CREATE TABLE num_huge_spec (id TEXT PRIMARY KEY, v NUMERIC(1000000000, 0) DEFAULT 0)`); res.err == nil || !strings.Contains(res.err.Error(), "22023") {
+			t.Fatalf("expected 22023 for NUMERIC(1000000000, 0), got: %+v", res)
+		}
+	})
 }
