@@ -565,3 +565,80 @@ func BenchmarkLatchManager_PointWritersWithActiveReadSpan(b *testing.B) {
 		}
 	})
 }
+
+func TestLatchManager_COWSpanSnapshotOverflowTransitions(t *testing.T) {
+	lm := NewLatchManager(nil)
+	ctx := context.Background()
+
+	if snap := lm.spansSnap.Load(); snap != nil {
+		t.Fatalf("initial spansSnap = %p, want nil", snap)
+	}
+
+	// Acquire maxFastSpanSnapshot shared read spans over ["a", "m"): fast COW path stays active.
+	guards := make([]LatchGuard, 0, maxFastSpanSnapshot+1)
+	for i := 0; i < maxFastSpanSnapshot; i++ {
+		g, err := lm.AcquireSpan(ctx, []byte("a"), []byte("m"), false)
+		if err != nil {
+			t.Fatalf("AcquireSpan(%d): %v", i, err)
+		}
+		guards = append(guards, g)
+	}
+	snapAtCap := lm.spansSnap.Load()
+	if snapAtCap == nil || snapAtCap == &spansSnapOverflow || len(*snapAtCap) != maxFastSpanSnapshot {
+		t.Fatalf("spansSnap at cap = %p (len=%d), want fast snapshot of len %d", snapAtCap, func() int {
+			if snapAtCap == nil {
+				return 0
+			}
+			return len(*snapAtCap)
+		}(), maxFastSpanSnapshot)
+	}
+
+	// Crossing maxFastSpanSnapshot publishes the distinct overflow sentinel.
+	gOver, err := lm.AcquireSpan(ctx, []byte("a"), []byte("m"), false)
+	if err != nil {
+		t.Fatalf("AcquireSpan(overflow): %v", err)
+	}
+	if snap := lm.spansSnap.Load(); snap != &spansSnapOverflow {
+		t.Fatalf("spansSnap above cap = %p, want &spansSnapOverflow (%p)", snap, &spansSnapOverflow)
+	}
+
+	// While in overflow: disjoint point write and multi-point write succeed immediately.
+	pg, err := lm.AcquirePoint(ctx, []byte("z1"), true)
+	if err != nil {
+		t.Fatalf("disjoint AcquirePoint during overflow: %v", err)
+	}
+	pg.Release()
+
+	mpg, err := lm.AcquirePoints(ctx, [][]byte{[]byte("z2"), []byte("z3")}, true)
+	if err != nil {
+		t.Fatalf("disjoint AcquirePoints during overflow: %v", err)
+	}
+	mpg.Release()
+
+	// While in overflow: overlapping point write and multi-point write block until ctx expires.
+	shortCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := lm.AcquirePoint(shortCtx, []byte("b1"), true); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("overlapping AcquirePoint during overflow err = %v, want DeadlineExceeded", err)
+	}
+	shortCtx2, cancel2 := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel2()
+	if _, err := lm.AcquirePoints(shortCtx2, [][]byte{[]byte("z4"), []byte("b2")}, true); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("overlapping AcquirePoints during overflow err = %v, want DeadlineExceeded", err)
+	}
+
+	// Releasing back to maxFastSpanSnapshot restores the fast COW snapshot.
+	gOver.Release()
+	snapBack := lm.spansSnap.Load()
+	if snapBack == nil || snapBack == &spansSnapOverflow || len(*snapBack) != maxFastSpanSnapshot {
+		t.Fatalf("spansSnap after returning to cap = %p, want fast snapshot of len %d", snapBack, maxFastSpanSnapshot)
+	}
+
+	// Releasing all remaining spans restores nil empty state.
+	for _, g := range guards {
+		g.Release()
+	}
+	if snap := lm.spansSnap.Load(); snap != nil {
+		t.Fatalf("spansSnap after releasing all spans = %p, want nil", snap)
+	}
+}

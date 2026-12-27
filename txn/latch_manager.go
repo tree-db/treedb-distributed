@@ -175,6 +175,14 @@ func (lm *LatchManager) unlockStripe(s uint8, write bool) {
 	st.mu.Unlock()
 }
 
+// maxFastSpanSnapshot bounds the immutable COW span snapshot copied under
+// spanMu. When more than maxFastSpanSnapshot spans are concurrently active,
+// publishSpansLocked stores &spansSnapOverflow so point operations check the
+// live lm.spans slice under spanMu instead of paying O(N^2) copy overhead.
+const maxFastSpanSnapshot = 64
+
+var spansSnapOverflow []activeSpan
+
 // AcquirePoint acquires a shared or exclusive point latch on key's stripe.
 func (lm *LatchManager) AcquirePoint(ctx context.Context, key []byte, write bool) (LatchGuard, error) {
 	if ctx != nil && ctx.Done() != nil && ctx.Err() != nil {
@@ -186,11 +194,31 @@ func (lm *LatchManager) AcquirePoint(ctx context.Context, key []byte, write bool
 			return LatchGuard{}, err
 		}
 		snap := lm.spansSnap.Load()
-		if snap == nil || !keyConflictsSpanSlice(*snap, key, write) {
+		if snap == nil {
+			return LatchGuard{lm: lm, inline: [4]uint8{s}, n: 1, write: write}, nil
+		}
+		if snap != &spansSnapOverflow {
+			if !keyConflictsSpanSlice(*snap, key, write) {
+				return LatchGuard{lm: lm, inline: [4]uint8{s}, n: 1, write: write}, nil
+			}
+			lm.unlockStripe(s, write)
+			lm.spanMu.Lock()
+			err := lm.waitSpanCondLocked(ctx, func() bool { return lm.keyConflictsSpanLocked(key, write) })
+			lm.spanMu.Unlock()
+			if err != nil {
+				return LatchGuard{}, err
+			}
+			if ctx != nil && ctx.Done() != nil && ctx.Err() != nil {
+				return LatchGuard{}, ctx.Err()
+			}
+			continue
+		}
+		lm.spanMu.Lock()
+		if !lm.keyConflictsSpanLocked(key, write) {
+			lm.spanMu.Unlock()
 			return LatchGuard{lm: lm, inline: [4]uint8{s}, n: 1, write: write}, nil
 		}
 		lm.unlockStripe(s, write)
-		lm.spanMu.Lock()
 		err := lm.waitSpanCondLocked(ctx, func() bool { return lm.keyConflictsSpanLocked(key, write) })
 		lm.spanMu.Unlock()
 		if err != nil {
@@ -243,13 +271,37 @@ func (lm *LatchManager) AcquirePoints(ctx context.Context, keys [][]byte, write 
 			return LatchGuard{}, lockErr
 		}
 		snap := lm.spansSnap.Load()
-		if snap == nil || !keysConflictSpanSlice(*snap, keys, write) {
+		if snap == nil {
+			return lm.makeMultiGuard(stripes, write), nil
+		}
+		if snap != &spansSnapOverflow {
+			if !keysConflictSpanSlice(*snap, keys, write) {
+				return lm.makeMultiGuard(stripes, write), nil
+			}
+			for i := len(stripes) - 1; i >= 0; i-- {
+				lm.unlockStripe(stripes[i], write)
+			}
+			lm.spanMu.Lock()
+			err := lm.waitSpanCondLocked(ctx, func() bool {
+				return keysConflictSpanSlice(lm.spans, keys, write)
+			})
+			lm.spanMu.Unlock()
+			if err != nil {
+				return LatchGuard{}, err
+			}
+			if ctx != nil && ctx.Done() != nil && ctx.Err() != nil {
+				return LatchGuard{}, ctx.Err()
+			}
+			continue
+		}
+		lm.spanMu.Lock()
+		if !keysConflictSpanSlice(lm.spans, keys, write) {
+			lm.spanMu.Unlock()
 			return lm.makeMultiGuard(stripes, write), nil
 		}
 		for i := len(stripes) - 1; i >= 0; i-- {
 			lm.unlockStripe(stripes[i], write)
 		}
-		lm.spanMu.Lock()
 		err := lm.waitSpanCondLocked(ctx, func() bool {
 			return keysConflictSpanSlice(lm.spans, keys, write)
 		})
@@ -313,11 +365,16 @@ func (lm *LatchManager) makeMultiGuard(stripes []uint8, write bool) LatchGuard {
 }
 
 func (lm *LatchManager) publishSpansLocked() {
-	if len(lm.spans) == 0 {
+	n := len(lm.spans)
+	if n == 0 {
 		lm.spansSnap.Store(nil)
 		return
 	}
-	cp := make([]activeSpan, len(lm.spans))
+	if n > maxFastSpanSnapshot {
+		lm.spansSnap.Store(&spansSnapOverflow)
+		return
+	}
+	cp := make([]activeSpan, n)
 	copy(cp, lm.spans)
 	lm.spansSnap.Store(&cp)
 }
