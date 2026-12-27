@@ -103,6 +103,7 @@ const (
 	nwErrDurabilityUnavailable  uint64 = 18
 	nwErrConsistencyUnavailable uint64 = 19
 	nwErrCursorNotFound         uint64 = 20
+	nwErrCatalogChanged         uint64 = 21
 
 	nwCollectionRefTagName   byte = 1
 	nwCollectionRefTagHandle byte = 2
@@ -546,19 +547,40 @@ func (h *NativeTxnHandler) bumpDurableCatalogVersion(ctx context.Context) error 
 	return collections.ErrTxnConflict
 }
 
-func ensureNativeCollectionMetaInTx(ctx context.Context, tx *txn.CoordinatorTx, collName string, docFormat uint64) (bool, error) {
+func nwNormalizeDocFormat(docFormat uint64) uint64 {
+	if docFormat == nwDocFormatBSON {
+		return nwDocFormatBSON
+	}
+	return nwDocFormatJSON
+}
+
+func nwCheckDocumentFormat(collName string, storedFormat, reqFormat uint64) error {
+	stored := nwNormalizeDocFormat(storedFormat)
+	req := nwNormalizeDocFormat(reqFormat)
+	if stored != req {
+		return fmt.Errorf("gateway: collection %q document format mismatch (stored=%d, request=%d)", collName, stored, req)
+	}
+	return nil
+}
+
+func ensureNativeCollectionMetaInTx(ctx context.Context, tx *txn.CoordinatorTx, collName string, docFormat uint64) (bool, uint64, error) {
 	metaKey := []byte(nativeMetaKeyPrefix + collName)
-	_, exists, err := tx.Get(ctx, metaKey)
+	existing, exists, err := tx.Get(ctx, metaKey)
 	if err != nil {
-		return false, mapMongoTxnErr(err)
+		return false, 0, mapMongoTxnErr(err)
 	}
 	if !exists {
-		if err := tx.Put(metaKey, nwEncodeMinimalCollectionMetaV5(collName, docFormat)); err != nil {
-			return false, err
+		stored := nwNormalizeDocFormat(docFormat)
+		if err := tx.Put(metaKey, nwEncodeMinimalCollectionMetaV5(collName, stored)); err != nil {
+			return false, 0, err
 		}
-		return true, nil
+		return true, stored, nil
 	}
-	return false, nil
+	_, stored, err := nwInspectCollectionMeta(existing)
+	if err != nil {
+		return false, 0, err
+	}
+	return false, stored, nil
 }
 
 func nwValidateCollectionName(name string) error {
@@ -586,100 +608,111 @@ func nwDecodeCollectionNameRef(raw []byte) (string, error) {
 }
 
 // nwInspectCollectionMeta parses a nativewire CollectionMeta section (v1..v7)
-// to extract the collection name and verify that no unsupported secondary,
-// vector, text, or column-store indexes are requested on the distributed MVCC store.
-func nwInspectCollectionMeta(raw []byte) (name string, err error) {
+// to extract the collection name and normalized document format, and verifies
+// that no unsupported secondary, vector, text, or column-store indexes are
+// requested on the distributed MVCC store.
+func nwInspectCollectionMeta(raw []byte) (name string, docFormat uint64, err error) {
 	ver, off, err := nwReadUvarint(raw)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if ver < 1 || ver > 7 {
-		return "", fmt.Errorf("gateway: unsupported collection_meta version %d", ver)
+		return "", 0, fmt.Errorf("gateway: unsupported collection_meta version %d", ver)
 	}
 	if ver == 7 {
 		meta, derr := collections.DecodeCatalogCreateCollectionCommandWALPayload(raw[off:], true)
 		if derr != nil {
-			return "", derr
+			return "", 0, derr
 		}
 		if len(meta.Indexes) > 0 || len(meta.VectorIndexes) > 0 || len(meta.TextIndexes) > 0 || meta.Options.ColumnStore != nil {
-			return "", fmt.Errorf("%w: distributed MVCC nativewire does not support secondary/vector/text/column indexes on collection %q",
+			return "", 0, fmt.Errorf("%w: distributed MVCC nativewire does not support secondary/vector/text/column indexes on collection %q",
 				backenddb.ErrNativeSemanticUnsupported, meta.Name)
 		}
-		return meta.Name, nil
+		df := nwDocFormatJSON
+		if meta.Options.DocumentFormat == collections.DocumentFormatBSON {
+			df = nwDocFormatBSON
+		}
+		return meta.Name, df, nil
 	}
 	name, err = nwReadString(raw, &off)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if strings.TrimSpace(name) == "" {
-		return "", errors.New("gateway: empty collection name in collection_meta")
+		return "", 0, errors.New("gateway: empty collection name in collection_meta")
 	}
-	// Skip docFormat, dataPolicy, indexStatePolicy (3 uvarints).
-	for i := 0; i < 3; i++ {
+	// Read docFormat, then skip dataPolicy and indexStatePolicy (2 uvarints).
+	rawDocFmt, n, err := nwReadUvarint(raw[off:])
+	if err != nil {
+		return "", 0, err
+	}
+	off += n
+	docFormat = nwNormalizeDocFormat(rawDocFmt)
+	for i := 0; i < 2; i++ {
 		_, n, err := nwReadUvarint(raw[off:])
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		off += n
 	}
 	// Skip 3 bools (allowArray, disableMemtables, bufferedWrites).
 	if off+3 > len(raw) {
-		return "", errors.New("gateway: truncated collection_meta bools")
+		return "", 0, errors.New("gateway: truncated collection_meta bools")
 	}
 	off += 3
 	// Skip 3 varints (maxDocs, maxBytes, maxRootRuns).
 	for i := 0; i < 3; i++ {
 		_, n := binary.Varint(raw[off:])
 		if n <= 0 {
-			return "", errors.New("gateway: invalid collection_meta varint")
+			return "", 0, errors.New("gateway: invalid collection_meta varint")
 		}
 		off += n
 	}
 	// Skip 2 bools (asyncFlush, overlayRoots).
 	if off+2 > len(raw) {
-		return "", errors.New("gateway: truncated collection_meta flush bools")
+		return "", 0, errors.New("gateway: truncated collection_meta flush bools")
 	}
 	off += 2
 	// Skip 1 varint (maxQueued).
 	if _, n := binary.Varint(raw[off:]); n <= 0 {
-		return "", errors.New("gateway: invalid collection_meta maxQueued varint")
+		return "", 0, errors.New("gateway: invalid collection_meta maxQueued varint")
 	} else {
 		off += n
 	}
 	indexCount, n, err := nwReadUvarint(raw[off:])
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	off += n
 	if indexCount > 0 {
-		return "", fmt.Errorf("%w: distributed MVCC nativewire does not support secondary indexes on collection %q",
+		return "", 0, fmt.Errorf("%w: distributed MVCC nativewire does not support secondary indexes on collection %q",
 			backenddb.ErrNativeSemanticUnsupported, name)
 	}
 	if ver >= 2 {
 		vecCount, n, err := nwReadUvarint(raw[off:])
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		off += n
 		if vecCount > 0 {
-			return "", fmt.Errorf("%w: distributed MVCC nativewire does not support vector indexes on collection %q",
+			return "", 0, fmt.Errorf("%w: distributed MVCC nativewire does not support vector indexes on collection %q",
 				backenddb.ErrNativeSemanticUnsupported, name)
 		}
 	}
 	if ver >= 6 {
 		colSchema, err := nwReadString(raw, &off)
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		if colSchema != "" {
-			return "", fmt.Errorf("%w: distributed MVCC nativewire does not support column store on collection %q",
+			return "", 0, fmt.Errorf("%w: distributed MVCC nativewire does not support column store on collection %q",
 				backenddb.ErrNativeSemanticUnsupported, name)
 		}
 	}
 	if off != len(raw) {
-		return "", errors.New("gateway: trailing bytes in collection_meta")
+		return "", 0, errors.New("gateway: trailing bytes in collection_meta")
 	}
-	return name, nil
+	return name, docFormat, nil
 }
 
 // nwEncodeMinimalCollectionMetaV5 encodes a valid v5 nativewire CollectionMeta
@@ -985,7 +1018,7 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 		if err != nil || !ok {
 			return nativewire.ClusterSubmitResult{}, errors.New("gateway: create_collection missing collection_meta")
 		}
-		collName, err := nwInspectCollectionMeta(rawMeta)
+		collName, reqDocFmt, err := nwInspectCollectionMeta(rawMeta)
 		if err != nil {
 			return nativewire.ClusterSubmitResult{}, err
 		}
@@ -1009,6 +1042,7 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 			return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(gerr)
 		}
 		respMeta := bytes.Clone(rawMeta)
+		storedDocFmt := reqDocFmt
 		wrote := false
 		if !exists {
 			if err := tx.Put(metaKey, bytes.Clone(rawMeta)); err != nil {
@@ -1023,12 +1057,15 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 			wrote = true
 		} else {
 			respMeta = bytes.Clone(existingMeta)
+			if _, existingFmt, perr := nwInspectCollectionMeta(existingMeta); perr == nil {
+				storedDocFmt = existingFmt
+			}
 		}
 		res, err := commitWithIdem(tx, curCatVer, []nwSection{
 			{ID: nwSecCollectionMeta, Bytes: respMeta},
 		}, wrote)
 		if err == nil {
-			h.knownColls.Store(collName, struct{}{})
+			h.knownColls.Store(collName, storedDocFmt)
 		}
 		return res, err
 
@@ -1090,9 +1127,13 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 			return replayed, nil
 		}
 		wrote := false
+		var storedDocFmt uint64
 		if len(ids) > 0 {
-			if _, already := h.knownColls.Load(collName); !already {
-				created, err := ensureNativeCollectionMetaInTx(ctx, tx, collName, docFormat)
+			if cached, already := h.knownColls.Load(collName); already {
+				storedDocFmt = cached.(uint64)
+			} else {
+				var created bool
+				created, storedDocFmt, err = ensureNativeCollectionMetaInTx(ctx, tx, collName, docFormat)
 				if err != nil {
 					_ = tx.Abort(ctx)
 					return nativewire.ClusterSubmitResult{}, err
@@ -1104,6 +1145,10 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 						return nativewire.ClusterSubmitResult{}, err
 					}
 				}
+			}
+			if err := nwCheckDocumentFormat(collName, storedDocFmt, docFormat); err != nil {
+				_ = tx.Abort(ctx)
+				return nativewire.ClusterSubmitResult{}, err
 			}
 			for i := range ids {
 				if err := h.checkSingleDocumentWireLimit(ids[i], docs[i]); err != nil {
@@ -1146,7 +1191,7 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 		}
 		res, err := commitWithIdem(tx, curCatVer, respSections, wrote)
 		if err == nil && len(ids) > 0 {
-			h.knownColls.Store(collName, struct{}{})
+			h.knownColls.Store(collName, storedDocFmt)
 		}
 		return res, err
 
@@ -1214,6 +1259,34 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 		if isReplay {
 			_ = tx.Abort(ctx)
 			return replayed, nil
+		}
+		var storedDocFmt uint64
+		hasStoredFmt := false
+		if len(ids) > 0 {
+			if cached, already := h.knownColls.Load(collName); already {
+				storedDocFmt = cached.(uint64)
+				hasStoredFmt = true
+			} else {
+				metaRaw, metaExists, merr := tx.Get(ctx, []byte(nativeMetaKeyPrefix+collName))
+				if merr != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(merr)
+				}
+				if metaExists {
+					_, storedDocFmt, merr = nwInspectCollectionMeta(metaRaw)
+					if merr != nil {
+						_ = tx.Abort(ctx)
+						return nativewire.ClusterSubmitResult{}, merr
+					}
+					hasStoredFmt = true
+				}
+			}
+			if hasStoredFmt {
+				if err := nwCheckDocumentFormat(collName, storedDocFmt, docFormat); err != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, err
+				}
+			}
 		}
 		matched, modified := 0, 0
 		for i := range ids {

@@ -17,6 +17,7 @@ import (
 	"treedb.dev/protocol/nativewire"
 
 	"github.com/tree-db/treedb-distributed/hlc"
+	"github.com/tree-db/treedb-distributed/txn"
 )
 
 // NativeMVCCServer serves the nativewire v1 protocol over a single authoritative
@@ -327,6 +328,8 @@ func nwErrorCodeFor(err error) (uint64, bool) {
 		return nwErrDocumentExists, false
 	case errors.Is(err, collections.ErrDurabilityUnavailable):
 		return nwErrDurabilityUnavailable, true
+	case errors.Is(err, collections.ErrTxnConflict), txn.IsRetryableConflict(err):
+		return nwErrCatalogChanged, true
 	case errors.Is(err, backenddb.ErrNativeSemanticUnsupported):
 		return nwErrUnsupportedFeature, false
 	default:

@@ -560,4 +560,51 @@ func TestNativeMVCCServer_UpdateBSONSet_OversizedRejectedBeforeCommit(t *testing
 	if _, err := cli.ListCollections(ctx); err == nil {
 		t.Fatalf("expected oversized ListCollections to fail with ErrResourceExhausted")
 	}
+	srv.maxSectionBytes = 0
+
+	// Explicitly created BSON collection MUST reject JSON InsertBatch and ReplaceBatch before commit!
+	if _, err := cli.CreateCollection(ctx, collections.CollectionMeta{
+		Name: "strict_bson",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatBSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection strict_bson: %v", err)
+	}
+	if _, err := cli.InsertBatch(ctx, "strict_bson", collections.DocumentFormatJSON, [][]byte{[]byte("j1")}, [][]byte{[]byte(`{"x":1}`)}, nativewire.AckVisible); err == nil {
+		t.Fatalf("expected JSON InsertBatch into BSON collection to fail")
+	}
+	if _, pres, err := cli.GetMany(ctx, "strict_bson", [][]byte{[]byte("j1")}); err != nil || len(pres) != 1 || pres[0] {
+		t.Fatalf("rejected JSON insert should not have committed: pres=%v err=%v", pres, err)
+	}
+	validBSON, err := bson.Marshal(bson.D{{Key: "_id", Value: "ok1"}, {Key: "v", Value: int32(1)}})
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	if _, err := cli.InsertBatch(ctx, "strict_bson", collections.DocumentFormatBSON, [][]byte{[]byte("ok1")}, [][]byte{validBSON}, nativewire.AckVisible); err != nil {
+		t.Fatalf("BSON InsertBatch into BSON collection failed: %v", err)
+	}
+	if _, _, err := cli.ReplaceBatch(ctx, "strict_bson", collections.DocumentFormatJSON, [][]byte{[]byte("ok1")}, [][]byte{[]byte(`{"v":2}`)}, nativewire.AckVisible); err == nil {
+		t.Fatalf("expected JSON ReplaceBatch into BSON collection to fail")
+	}
+}
+
+func TestNativeMVCCServer_ErrorCodeRetryability(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "collections.ErrTxnConflict", err: collections.ErrTxnConflict},
+		{name: "txn.ErrSerializationFailure", err: txn.ErrSerializationFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, retryable := nwErrorCodeFor(tc.err)
+			if !retryable {
+				t.Fatalf("nwErrorCodeFor(%v) retryable=false, want true", tc.err)
+			}
+			if code != nwErrCatalogChanged {
+				t.Fatalf("nwErrorCodeFor(%v) code=%d, want %d (nwErrCatalogChanged)", tc.err, code, nwErrCatalogChanged)
+			}
+		})
+	}
 }

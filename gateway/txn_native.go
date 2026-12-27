@@ -51,7 +51,7 @@ type NativeTxnHandler struct {
 	fallback        nativewire.ClusterSubmitter
 	lsnSeq          atomic.Uint64
 	catalogVersion  atomic.Uint64
-	knownColls      sync.Map // collection name -> struct{}
+	knownColls      sync.Map // collection name -> uint64 (normalized docFormat)
 	maxSectionBytes int      // 0 -> nwMaxSectionBytes (16 MiB)
 	maxFrameBytes   int      // 0 -> nwMaxFrameBytes (64 MiB)
 	isolation       txn.IsolationLevel
@@ -163,7 +163,7 @@ func (h *NativeTxnHandler) ExecuteBatch(ctx context.Context, isolation txn.Isola
 		ctx = context.Background()
 	}
 	tx := h.coord.Begin(isolation)
-	ensuredColls := make(map[string]struct{})
+	ensuredColls := make(map[string]uint64)
 	createdMeta := false
 	for _, op := range ops {
 		if err := nwValidateCollectionName(op.Collection); err != nil {
@@ -189,12 +189,12 @@ func (h *NativeTxnHandler) ExecuteBatch(ctx context.Context, isolation txn.Isola
 		} else {
 			if _, already := h.knownColls.Load(op.Collection); !already {
 				if _, ok := ensuredColls[op.Collection]; !ok {
-					ensuredColls[op.Collection] = struct{}{}
-					created, err := ensureNativeCollectionMetaInTx(ctx, tx, op.Collection, nwDocFormatJSON)
+					created, storedFmt, err := ensureNativeCollectionMetaInTx(ctx, tx, op.Collection, nwDocFormatJSON)
 					if err != nil {
 						_ = tx.Abort(ctx)
 						return hlc.Timestamp{}, err
 					}
+					ensuredColls[op.Collection] = storedFmt
 					if created {
 						createdMeta = true
 					}
@@ -223,8 +223,8 @@ func (h *NativeTxnHandler) ExecuteBatch(ctx context.Context, isolation txn.Isola
 		_ = tx.Abort(ctx)
 		return hlc.Timestamp{}, err
 	}
-	for coll := range ensuredColls {
-		h.knownColls.Store(coll, struct{}{})
+	for coll, fmtCode := range ensuredColls {
+		h.knownColls.Store(coll, fmtCode)
 	}
 	if newCatVer > 0 {
 		h.advanceCatalogVersionCache(newCatVer)
@@ -332,12 +332,16 @@ func (h *NativeTxnHandler) PrepareShardTransaction(
 			if _, seen := ensuredColls[w.Collection]; !seen {
 				ensuredColls[w.Collection] = struct{}{}
 				metaKey := []byte(nativeMetaKeyPrefix + w.Collection)
-				_, hasMeta, merr := readTx.Get(ctx, metaKey)
+				metaRaw, hasMeta, merr := readTx.Get(ctx, metaKey)
 				if merr != nil {
 					return nativewire.ShardPrepareReceipt{}, mapMongoTxnErr(merr)
 				}
 				if hasMeta {
-					h.knownColls.Store(w.Collection, struct{}{})
+					storedFmt := nwDocFormatJSON
+					if _, parsedFmt, perr := nwInspectCollectionMeta(metaRaw); perr == nil {
+						storedFmt = parsedFmt
+					}
+					h.knownColls.Store(w.Collection, storedFmt)
 				} else {
 					metaSID, rerr := h.coord.RPC().RouteKey(metaKey)
 					if rerr != nil {
