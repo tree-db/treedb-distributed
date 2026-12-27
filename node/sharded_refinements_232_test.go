@@ -40,9 +40,10 @@ func TestMultiRange_RangeScopedSessionTokensAcrossSplit(t *testing.T) {
 	}
 
 	rID1, ep1, idx1 := putKV("a1", "va1")
+	rIDP, epP, idxP := putKV("p1", "vp1")
 	rIDZ, epZ, idxZ := putKV("z1", "vz1")
-	if rID1 != "1" || rIDZ != "1" || epZ == "" || idxZ == "" || ep1 == "" || idx1 == "" {
-		t.Fatalf("unexpected pre-split headers: a1=(%s,%s,%s) z1=(%s,%s,%s)", rID1, ep1, idx1, rIDZ, epZ, idxZ)
+	if rID1 != "1" || rIDP != "1" || rIDZ != "1" || epP == "" || idxP == "" || epZ == "" || idxZ == "" || ep1 == "" || idx1 == "" {
+		t.Fatalf("unexpected pre-split headers: a1=(%s,%s,%s) p1=(%s,%s,%s) z1=(%s,%s,%s)", rID1, ep1, idx1, rIDP, epP, idxP, rIDZ, epZ, idxZ)
 	}
 
 	// Split range 1 at "kv/m" so "z1" moves to range 2 (split child with WAL index 0).
@@ -130,6 +131,45 @@ func TestMultiRange_RangeScopedSessionTokensAcrossSplit(t *testing.T) {
 	)
 	if resp.StatusCode != http.StatusOK || string(body) != "vz1" {
 		t.Fatalf("backward-compat unscoped session read status=%d body=%q, want 200 \"vz1\"", resp.StatusCode, string(body))
+	}
+
+	// 5. Multi-hop split ancestry preservation: split range 2 at "kv/t" into
+	// range 2 ["kv/m", "kv/t") and range 3 ["kv/t", ""). Pre-first-split tokens
+	// from range 1 must STILL verify on BOTH range 2 ("p1") AND range 3 ("z1"),
+	// while ahead-of-cut range-1 tokens must still return 409 stale_session_token!
+	c.splitRange(2, "kv/t")
+	c.waitRangeCount(3)
+	c.waitRangeLeader(2)
+	c.waitRangeLeader(3)
+
+	resp, body = getSession(
+		fmt.Sprintf("%s/kv/p1?consistency=session&range_id=1&min_epoch=%s&min_index=%s", leader.HTTPURL(), epP, idxP),
+		nil,
+	)
+	if resp.StatusCode != http.StatusOK || string(body) != "vp1" || resp.Header.Get("X-TreeDB-Range-ID") != "2" {
+		t.Fatalf("post-second-split range-2 lineage read status=%d body=%q rid=%q, want 200 \"vp1\" rid=2",
+			resp.StatusCode, string(body), resp.Header.Get("X-TreeDB-Range-ID"))
+	}
+
+	resp, body = getSession(
+		fmt.Sprintf("%s/kv/z1?consistency=session&range_id=1&min_epoch=%s&min_index=%s", leader.HTTPURL(), epZ, idxZ),
+		nil,
+	)
+	if resp.StatusCode != http.StatusOK || string(body) != "vz1" || resp.Header.Get("X-TreeDB-Range-ID") != "3" {
+		t.Fatalf("post-second-split range-3 multi-hop lineage read status=%d body=%q rid=%q, want 200 \"vz1\" rid=3",
+			resp.StatusCode, string(body), resp.Header.Get("X-TreeDB-Range-ID"))
+	}
+
+	resp, body = getSession(
+		fmt.Sprintf("%s/kv/z1?consistency=session&range_id=1&min_epoch=%s&min_index=999999", leader.HTTPURL(), epZ),
+		nil,
+	)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("post-second-split stale-ahead range-1 token on range 3 status=%d body=%s, want 409", resp.StatusCode, string(body))
+	}
+	apiErr = apiErrorResponse{}
+	if err := json.Unmarshal(body, &apiErr); err != nil || apiErr.Code != errCodeStaleSessionToken {
+		t.Fatalf("post-second-split stale-ahead error=%q, want code %q", string(body), errCodeStaleSessionToken)
 	}
 }
 

@@ -1295,11 +1295,23 @@ func (h *PartitionHost) applySplitBarrierUnderApplyMu(
 	parentWM.term = env.Watermark.Term
 	parentWM.index = env.Watermark.Index
 
+	existingLeftMeta, hasLeftMeta, err := ReadLocalRangeMeta(h.db, h.partitionID)
+	if err != nil {
+		h.dbMu.Unlock()
+		return replication.ApplyResult{}, err
+	}
+	var preservedOrigin *SplitOriginInfo
+	if hasLeftMeta && existingLeftMeta.SplitOrigin != nil {
+		cp := *existingLeftMeta.SplitOrigin
+		preservedOrigin = &cp
+	}
+
 	splitCopy := cloneSplitPayload(&p)
 	leftMeta := LocalRangeMeta{
 		PartitionID:  h.partitionID,
 		Bounds:       leftBounds.Clone(),
 		RangeEpoch:   p.NextRangeEpoch,
+		SplitOrigin:  preservedOrigin,
 		PendingSplit: splitCopy,
 		LastSplit:    splitCopy,
 	}

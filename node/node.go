@@ -611,9 +611,8 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	mux.HandleFunc("/admin/transfer-leader", n.handleTransferLeader)
 	mux.HandleFunc("/admin/drain", n.handleDrainNode)
 
-	// Unified multi-protocol gateway internal forwarding endpoints
+	// Unified multi-protocol gateway internal forwarding endpoint
 	mux.HandleFunc(gateway.ForwardHTTPPath, n.rejectClockFenced(protocols.Router().HandleGatewayForwardHTTP))
-	mux.HandleFunc(gateway.ForwardReadBarrierHTTPPath, n.rejectClockFenced(protocols.Router().HandleGatewayReadBarrierHTTP))
 
 	// Phase 2 Jepsen-wire-compatible HTTP/JSON data API
 	mux.HandleFunc("/v1/health", n.handleV1Health)

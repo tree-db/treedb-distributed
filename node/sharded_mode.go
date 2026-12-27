@@ -2550,12 +2550,11 @@ func (n *Node) sessionTokenSatisfiedByLineage(
 			break
 		}
 		origin := meta.SplitOrigin
+		if meta.RangeEpoch < origin.SplitRangeEpoch {
+			break
+		}
 		if origin.ParentRangeID == uint64(tokenRangeID) {
-			if meta.RangeEpoch >= origin.SplitRangeEpoch &&
-				watermarkAtOrBefore(reqEpoch, reqIndex, origin.ParentCutWatermark.Epoch, origin.ParentCutWatermark.Index) {
-				return true
-			}
-			return false
+			return watermarkAtOrBefore(reqEpoch, reqIndex, origin.ParentCutWatermark.Epoch, origin.ParentCutWatermark.Index)
 		}
 		if origin.ParentPartitionID == "" || origin.ParentPartitionID == curPartID {
 			break

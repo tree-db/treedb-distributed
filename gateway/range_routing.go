@@ -761,25 +761,16 @@ func (rr *RangeRouter) CoordinateRead(ctx context.Context, req nativewire.Cluste
 		for _, desc := range ranges {
 			host := rr.provider.LocalHost(desc.PartitionID())
 			if host == nil {
-				// Partial placement: range is not mounted locally; execute the
-				// read barrier on a peer replica hosting desc.
-				remoteApplied, remoteLeader, rerr := rr.base.forwardReadBarrierToReplica(ctx, desc.PartitionID(), desc.RangeEpoch, req.Policy, attempt > 0)
-				if rerr != nil {
-					lastErr = rerr
-					if rr.ApplyMismatchError(desc, rerr) || isRetryableRangeErr(rerr) {
-						retry = true
-						break
-					}
-					return nativewire.ClusterReadResult{}, rerr
+				// Partial placement: this node does not mount the required range,
+				// so its local DB/CollectionManager cannot serve linearizable
+				// data for desc. Refresh once on attempt 0 in case a recent
+				// split/reconcile just moved ownership, then fail closed.
+				lastErr = fmt.Errorf("%w: range %s not mounted locally", virtuallog.ErrNoActiveLoglet, desc.PartitionID())
+				if attempt == 0 {
+					retry = true
+					break
 				}
-				if !hasApplied || remoteApplied < minApplied {
-					minApplied = remoteApplied
-					hasApplied = true
-				}
-				if len(ranges) == 1 && remoteLeader != "" {
-					leaderNode = remoteLeader
-				}
-				continue
+				return nativewire.ClusterReadResult{}, lastErr
 			}
 			if host.IsRetired() || host.RangeEpoch() != desc.RangeEpoch {
 				lastErr = virtuallog.ErrRangeEpochMismatch
@@ -1465,8 +1456,13 @@ func (c *rangeMongoReadBarrierConn) Read(p []byte) (int, error) {
 		body := frame[wire.HeaderLen:]
 		if mongoMessageNeedsReadBarrier(opCode, body) {
 			readCtx := c.ctx
-			if scopeKey := extractMongoReadRoutingKey(opCode, body); len(scopeKey) > 0 {
-				readCtx = WithReadRoutingScope(readCtx, scopeKey)
+			// Only scope Mongo read barriers by collection name when no custom
+			// KeyExtractor overrides write routing; otherwise retain unscoped
+			// all-range fencing so custom-routed writes are always fenced.
+			if c.rr.keyExtractor == nil {
+				if scopeKey := extractMongoReadRoutingKey(opCode, body); len(scopeKey) > 0 {
+					readCtx = WithReadRoutingScope(readCtx, scopeKey)
+				}
 			}
 			if _, err := c.rr.CoordinateRead(readCtx, nativewire.ClusterReadRequest{
 				Policy: nativewire.ConsistencyLinearizable,

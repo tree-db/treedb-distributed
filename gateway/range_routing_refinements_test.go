@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -276,55 +277,175 @@ func TestRangeRouter_PartialPlacementScopedAndUnscopedReadBarriers(t *testing.T)
 	if err != nil {
 		t.Fatalf("NewRangeRouter A: %v", err)
 	}
-	cacheB := rangedir.NewRangeCache(dir)
-	rrB, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{Cache: cacheB, Provider: nodeB})
-	if err != nil {
-		t.Fatalf("NewRangeRouter B: %v", err)
-	}
-
-	var remoteBarrierCalls int
-	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == gateway.ForwardReadBarrierHTTPPath {
-			remoteBarrierCalls++
-			rrB.BaseRouter().HandleGatewayReadBarrierHTTP(w, r)
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer srvB.Close()
-
 	nodeA.selfURL = "http://node-a.local"
-	nodeB.selfURL = srvB.URL
-	nodeA.peerURLs[rightDesc.PartitionID()] = []string{srvB.URL}
 
-	// 1. Scoped read targeting local range-1 ("alpha") must NOT call Node B!
+	// 1. Scoped read targeting local range-1 ("alpha") MUST succeed even though
+	// unrelated range-2 is NOT mounted on Node A!
 	if _, err := rrA.CoordinateScopedRead(ctx, []byte("alpha"), nativewire.ClusterReadRequest{
 		Policy: nativewire.ConsistencyLinearizable,
 	}); err != nil {
 		t.Fatalf("CoordinateScopedRead(local alpha): %v", err)
 	}
-	if remoteBarrierCalls != 0 {
-		t.Fatalf("local scoped read triggered %d remote barrier calls, want 0", remoteBarrierCalls)
-	}
 
-	// 2. Scoped read targeting nonlocal range-2 ("zeta") forwards to Node B and succeeds!
+	// 2. Scoped read targeting unmounted range-2 ("zeta") MUST fail closed so
+	// local DB never serves missing/stale data while claiming linearizability!
 	if _, err := rrA.CoordinateScopedRead(ctx, []byte("zeta"), nativewire.ClusterReadRequest{
 		Policy: nativewire.ConsistencyLinearizable,
-	}); err != nil {
-		t.Fatalf("CoordinateScopedRead(remote zeta): %v", err)
-	}
-	if remoteBarrierCalls != 1 {
-		t.Fatalf("remote scoped read triggered %d remote barrier calls, want 1", remoteBarrierCalls)
+	}); !errors.Is(err, virtuallog.ErrNoActiveLoglet) {
+		t.Fatalf("CoordinateScopedRead(unmounted zeta) err = %v, want ErrNoActiveLoglet", err)
 	}
 
-	// 3. Unscoped read still fences BOTH range-1 (locally) and range-2 (remotely on Node B)!
+	// 3. Unscoped read MUST fail closed on partial-placement Node A because
+	// full-coverage fencing requires all active ranges to be mounted locally.
 	if _, err := rrA.CoordinateRead(ctx, nativewire.ClusterReadRequest{
 		Policy: nativewire.ConsistencyLinearizable,
-	}); err != nil {
-		t.Fatalf("CoordinateRead(unscoped): %v", err)
+	}); !errors.Is(err, virtuallog.ErrNoActiveLoglet) {
+		t.Fatalf("CoordinateRead(unscoped) err = %v, want ErrNoActiveLoglet", err)
 	}
-	if remoteBarrierCalls != 2 {
-		t.Fatalf("unscoped read triggered %d remote barrier calls, want 2", remoteBarrierCalls)
+}
+
+func TestMongoReadBarrierConn_PartialPlacementAndCustomKeyExtractor(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	store := controlplane.NewMemoryStore()
+	dir, err := rangedir.NewDirectory(store)
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	initDesc, _, err := dir.BootstrapInitialRange(ctx, rangedir.RangeDescriptor{
+		RangeID:           1,
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1},
+		LeaseholderNodeID: 1,
+		Tier:              virtuallog.TierHotSafekeeper,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+	leftDesc, _, _, err := dir.CommitSplitDescriptors(ctx, initDesc.RangeID, initDesc.RangeEpoch, []byte("m"), 2)
+	if err != nil {
+		t.Fatalf("CommitSplitDescriptors: %v", err)
+	}
+
+	nodeA := &partialPlacementHostProvider{
+		rangeGatewayHostProvider: newRangeGatewayHostProvider(t),
+		nodeID:                   "node-a",
+		raftID:                   1,
+		peerURLs:                 make(map[string][]string),
+	}
+	t.Cleanup(nodeA.CloseAll)
+
+	// Mount ONLY range-1 ["", "m") on Node A; leave range-2 ["m", "") unmounted.
+	if _, err := nodeA.mountRange(ctx, leftDesc); err != nil {
+		t.Fatalf("mount left on nodeA: %v", err)
+	}
+
+	sendMongoFind := func(t *testing.T, conn net.Conn, reqID int32, coll string) (ok float64, code int32, errmsg string) {
+		t.Helper()
+		cmdDoc, err := bson.Marshal(bson.D{
+			{Key: "find", Value: coll},
+			{Key: "$db", Value: "test"},
+		})
+		if err != nil {
+			t.Fatalf("marshal find: %v", err)
+		}
+		frame, err := wire.AppendMsgMessage(nil, reqID, 0, 0, wire.Document(cmdDoc))
+		if err != nil {
+			t.Fatalf("AppendMsgMessage: %v", err)
+		}
+		if _, err := conn.Write(frame); err != nil {
+			t.Fatalf("write find(%s): %v", coll, err)
+		}
+		hdr, body, err := wire.ReadMessage(conn, 1<<20)
+		if err != nil {
+			t.Fatalf("ReadMessage(%s): %v", coll, err)
+		}
+		if hdr.OpCode != wire.OpMsg || hdr.ResponseTo != reqID {
+			t.Fatalf("unexpected header for %s: %+v", coll, hdr)
+		}
+		msg, err := wire.ParseMsg(body)
+		if err != nil {
+			t.Fatalf("ParseMsg(%s): %v", coll, err)
+		}
+		var doc struct {
+			OK     float64 `bson:"ok"`
+			Code   int32   `bson:"code"`
+			ErrMsg string  `bson:"errmsg"`
+		}
+		if err := bson.Unmarshal(msg.Body, &doc); err != nil {
+			t.Fatalf("unmarshal reply(%s): %v", coll, err)
+		}
+		return doc.OK, doc.Code, doc.ErrMsg
+	}
+
+	// Case A: default routing (KeyExtractor == nil) scopes Mongo reads by collection:
+	// "alpha" (mounted range-1) succeeds; "zeta" (unmounted range-2) fails closed
+	// with a Mongo command error while keeping the TCP connection alive!
+	rrDefault, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
+		Cache:    rangedir.NewRangeCache(dir),
+		Provider: nodeA,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeRouter default: %v", err)
+	}
+	psDefault, err := gateway.StartRangeProtocolServers(ctx, rrDefault, gateway.ProtocolConfig{
+		MongoAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("StartRangeProtocolServers default: %v", err)
+	}
+	defer func() { _ = psDefault.Close(context.Background()) }()
+
+	connDef, err := net.DialTimeout("tcp", psDefault.MongoAddr(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial default mongo: %v", err)
+	}
+	defer func() { _ = connDef.Close() }()
+	_ = connDef.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if ok, code, msg := sendMongoFind(t, connDef, 10, "alpha"); ok != 1 {
+		t.Fatalf("default find(alpha) failed: ok=%v code=%d msg=%q", ok, code, msg)
+	}
+	if ok, code, msg := sendMongoFind(t, connDef, 11, "zeta"); ok != 0 || code != 10107 || msg == "" {
+		t.Fatalf("default find(zeta) = (ok=%v, code=%d, msg=%q), want command error (0, 10107)", ok, code, msg)
+	}
+	// Verify connection stayed alive after surfacing the command error!
+	if ok, code, msg := sendMongoFind(t, connDef, 12, "alpha"); ok != 1 {
+		t.Fatalf("follow-up find(alpha) after error failed: ok=%v code=%d msg=%q", ok, code, msg)
+	}
+
+	// Case B: custom KeyExtractor != nil MUST NOT scope Mongo read barriers by
+	// collection name; even find("alpha") triggers all-range fencing and fails
+	// closed on unmounted range-2!
+	rrCustom, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
+		Cache:    rangedir.NewRangeCache(dir),
+		Provider: nodeA,
+		KeyExtractor: func(_ []byte, _ nativewire.ClusterRequestMetadata) []byte {
+			return []byte("z/custom")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRangeRouter custom: %v", err)
+	}
+	psCustom, err := gateway.StartRangeProtocolServers(ctx, rrCustom, gateway.ProtocolConfig{
+		MongoAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("StartRangeProtocolServers custom: %v", err)
+	}
+	defer func() { _ = psCustom.Close(context.Background()) }()
+
+	connCust, err := net.DialTimeout("tcp", psCustom.MongoAddr(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial custom mongo: %v", err)
+	}
+	defer func() { _ = connCust.Close() }()
+	_ = connCust.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if ok, code, msg := sendMongoFind(t, connCust, 20, "alpha"); ok != 0 || code != 10107 || msg == "" {
+		t.Fatalf("custom KeyExtractor find(alpha) = (ok=%v, code=%d, msg=%q), want all-range barrier error (0, 10107)", ok, code, msg)
 	}
 }
 
