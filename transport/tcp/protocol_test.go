@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -275,6 +276,290 @@ func TestReadFrameWithState_FastUnmarshalParityNoAliasingAndRaceSafety(t *testin
 	wg.Wait()
 }
 
+func TestFastRaftMarshalParityAndFallbacks(t *testing.T) {
+	unknownBytes := protowire.AppendVarint(protowire.AppendTag(nil, 99, protowire.VarintType), 123456)
+
+	msgWithUnknown := &raftpb.Message{
+		Type: raftpb.MsgHeartbeat.Enum(),
+		From: proto.Uint64(1),
+		To:   proto.Uint64(2),
+		Term: proto.Uint64(5),
+	}
+	msgWithUnknown.ProtoReflect().SetUnknown(unknownBytes)
+
+	entryWithUnknown := &raftpb.Entry{
+		Type:  raftpb.EntryNormal.Enum(),
+		Term:  proto.Uint64(5),
+		Index: proto.Uint64(10),
+		Data:  []byte("ok"),
+	}
+	entryWithUnknown.ProtoReflect().SetUnknown(unknownBytes)
+	msgWithEntryUnknown := &raftpb.Message{
+		Type:    raftpb.MsgApp.Enum(),
+		From:    proto.Uint64(1),
+		To:      proto.Uint64(2),
+		Term:    proto.Uint64(5),
+		Entries: []*raftpb.Entry{entryWithUnknown},
+	}
+
+	// Nil message returns (0, false) / (nil, false).
+	if sz, ok := sizeRaftMessageFast(nil); ok || sz != 0 {
+		t.Fatalf("sizeRaftMessageFast(nil) = (%d, %v), want (0, false)", sz, ok)
+	}
+	if b, ok := marshalRaftMessageFast(nil, nil); ok || b != nil {
+		t.Fatalf("marshalRaftMessageFast(nil, nil) = (%x, %v), want (nil, false)", b, ok)
+	}
+
+	allFieldsZero := &raftpb.Message{
+		Type:       raftpb.MsgHup.Enum(),
+		To:         proto.Uint64(0),
+		From:       proto.Uint64(0),
+		Term:       proto.Uint64(0),
+		LogTerm:    proto.Uint64(0),
+		Index:      proto.Uint64(0),
+		Commit:     proto.Uint64(0),
+		Reject:     proto.Bool(false),
+		RejectHint: proto.Uint64(0),
+		Context:    []byte{},
+		Vote:       proto.Uint64(0),
+		Entries: []*raftpb.Entry{
+			{
+				Type:  raftpb.EntryNormal.Enum(),
+				Term:  proto.Uint64(0),
+				Index: proto.Uint64(0),
+				Data:  []byte{},
+			},
+		},
+	}
+
+	allFieldsMax := &raftpb.Message{
+		Type:       raftpb.MsgAppResp.Enum(),
+		To:         proto.Uint64(^uint64(0)),
+		From:       proto.Uint64(1<<62 | 7),
+		Term:       proto.Uint64(1<<40 | 3),
+		LogTerm:    proto.Uint64(1<<32 | 9),
+		Index:      proto.Uint64(1<<28 | 5),
+		Commit:     proto.Uint64(1<<20 | 1),
+		Reject:     proto.Bool(true),
+		RejectHint: proto.Uint64(1<<16 | 42),
+		Context:    []byte("all-fields-context"),
+		Vote:       proto.Uint64(999999999999),
+		Entries: []*raftpb.Entry{
+			{},
+			{Type: raftpb.EntryNormal.Enum(), Term: proto.Uint64(1), Index: proto.Uint64(2), Data: nil},
+			{Type: raftpb.EntryConfChange.Enum(), Term: proto.Uint64(2), Index: proto.Uint64(3), Data: []byte{}},
+			{Type: raftpb.EntryConfChangeV2.Enum(), Term: proto.Uint64(3), Index: proto.Uint64(4), Data: bytes.Repeat([]byte("D"), 512)},
+		},
+	}
+
+	type testCase struct {
+		name     string
+		msg      *raftpb.Message
+		wantFast bool
+	}
+
+	cases := []testCase{
+		{name: "empty-message", msg: &raftpb.Message{}, wantFast: true},
+		{name: "all-fields-zero-proto2-presence", msg: allFieldsZero, wantFast: true},
+		{name: "all-fields-max-and-mixed-entries", msg: allFieldsMax, wantFast: true},
+		{
+			name: "nil-context-vs-empty-entry-data",
+			msg: &raftpb.Message{
+				Type:    raftpb.MsgApp.Enum(),
+				From:    proto.Uint64(1),
+				To:      proto.Uint64(2),
+				Term:    proto.Uint64(7),
+				LogTerm: proto.Uint64(6),
+				Index:   proto.Uint64(100),
+				Commit:  proto.Uint64(99),
+				Context: nil,
+				Entries: []*raftpb.Entry{
+					{Type: raftpb.EntryNormal.Enum(), Term: proto.Uint64(7), Index: proto.Uint64(101), Data: nil},
+					{Type: raftpb.EntryNormal.Enum(), Term: proto.Uint64(7), Index: proto.Uint64(102), Data: []byte{}},
+					{Type: raftpb.EntryNormal.Enum(), Term: proto.Uint64(7), Index: proto.Uint64(103), Data: []byte("non-empty")},
+				},
+			},
+			wantFast: true,
+		},
+		{
+			name: "empty-non-nil-context",
+			msg: &raftpb.Message{
+				Type:    raftpb.MsgReadIndex.Enum(),
+				From:    proto.Uint64(3),
+				To:      proto.Uint64(1),
+				Term:    proto.Uint64(8),
+				Context: []byte{},
+			},
+			wantFast: true,
+		},
+		{
+			name: "fallback-snapshot",
+			msg: &raftpb.Message{
+				Type: raftpb.MsgSnap.Enum(),
+				From: proto.Uint64(1),
+				To:   proto.Uint64(2),
+				Term: proto.Uint64(12),
+				Snapshot: &raftpb.Snapshot{
+					Data: []byte("snap-bytes"),
+					Metadata: &raftpb.SnapshotMetadata{
+						Index: proto.Uint64(500),
+						Term:  proto.Uint64(12),
+					},
+				},
+			},
+			wantFast: false,
+		},
+		{
+			name: "fallback-empty-non-nil-snapshot",
+			msg: &raftpb.Message{
+				Type:     raftpb.MsgHeartbeat.Enum(),
+				From:     proto.Uint64(1),
+				To:       proto.Uint64(2),
+				Term:     proto.Uint64(12),
+				Snapshot: &raftpb.Snapshot{},
+			},
+			wantFast: false,
+		},
+		{
+			name: "fallback-responses",
+			msg: &raftpb.Message{
+				Type: raftpb.MsgStorageAppend.Enum(),
+				From: proto.Uint64(1),
+				To:   proto.Uint64(1),
+				Term: proto.Uint64(12),
+				Responses: []*raftpb.Message{
+					{Type: raftpb.MsgStorageAppendResp.Enum(), From: proto.Uint64(1), To: proto.Uint64(1), Term: proto.Uint64(12)},
+				},
+			},
+			wantFast: false,
+		},
+		{
+			name: "fallback-nil-entry",
+			msg: &raftpb.Message{
+				Type: raftpb.MsgApp.Enum(),
+				From: proto.Uint64(1),
+				To:   proto.Uint64(2),
+				Term: proto.Uint64(12),
+				Entries: []*raftpb.Entry{
+					{Type: raftpb.EntryNormal.Enum(), Term: proto.Uint64(12), Index: proto.Uint64(1), Data: []byte("a")},
+					nil,
+				},
+			},
+			wantFast: false,
+		},
+		{
+			name:     "fallback-msg-unknown-fields",
+			msg:      msgWithUnknown,
+			wantFast: false,
+		},
+		{
+			name:     "fallback-entry-unknown-fields",
+			msg:      msgWithEntryUnknown,
+			wantFast: false,
+		},
+	}
+
+	// Cover all common Raft MessageTypes on the fast path.
+	commonTypes := []raftpb.MessageType{
+		raftpb.MsgHup,
+		raftpb.MsgBeat,
+		raftpb.MsgProp,
+		raftpb.MsgApp,
+		raftpb.MsgAppResp,
+		raftpb.MsgVote,
+		raftpb.MsgVoteResp,
+		raftpb.MsgHeartbeat,
+		raftpb.MsgHeartbeatResp,
+		raftpb.MsgUnreachable,
+		raftpb.MsgSnapStatus,
+		raftpb.MsgCheckQuorum,
+		raftpb.MsgTransferLeader,
+		raftpb.MsgTimeoutNow,
+		raftpb.MsgReadIndex,
+		raftpb.MsgReadIndexResp,
+		raftpb.MsgPreVote,
+		raftpb.MsgPreVoteResp,
+		raftpb.MsgForgetLeader,
+	}
+	for _, mt := range commonTypes {
+		mtCopy := mt
+		cases = append(cases, testCase{
+			name: "type-" + mt.String(),
+			msg: &raftpb.Message{
+				Type:       &mtCopy,
+				From:       proto.Uint64(1),
+				To:         proto.Uint64(2),
+				Term:       proto.Uint64(15),
+				LogTerm:    proto.Uint64(14),
+				Index:      proto.Uint64(200),
+				Commit:     proto.Uint64(199),
+				Reject:     proto.Bool(mt == raftpb.MsgAppResp || mt == raftpb.MsgVoteResp),
+				RejectHint: proto.Uint64(150),
+				Context:    []byte("ctx-" + mt.String()),
+				Vote:       proto.Uint64(1),
+			},
+			wantFast: true,
+		})
+	}
+
+	const groupKey = "parity/e1"
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantBytes, err := proto.Marshal(tc.msg)
+			if err != nil {
+				t.Fatalf("proto.Marshal: %v", err)
+			}
+			wantSize := proto.Size(tc.msg)
+			if wantSize != len(wantBytes) {
+				t.Fatalf("proto.Size=%d != len(proto.Marshal)=%d", wantSize, len(wantBytes))
+			}
+
+			gotSize, fastSizeOK := sizeRaftMessageFast(tc.msg)
+			if fastSizeOK != tc.wantFast {
+				t.Fatalf("sizeRaftMessageFast ok=%v, want %v", fastSizeOK, tc.wantFast)
+			}
+			gotFastBytes, fastMarshalOK := marshalRaftMessageFast(nil, tc.msg)
+			if fastMarshalOK != tc.wantFast {
+				t.Fatalf("marshalRaftMessageFast ok=%v, want %v", fastMarshalOK, tc.wantFast)
+			}
+			if tc.wantFast {
+				if gotSize != wantSize {
+					t.Fatalf("sizeRaftMessageFast=%d, want %d", gotSize, wantSize)
+				}
+				if !bytes.Equal(gotFastBytes, wantBytes) {
+					t.Fatalf("marshalRaftMessageFast bytes mismatch:\ngot:  %x\nwant: %x", gotFastBytes, wantBytes)
+				}
+			} else if gotFastBytes != nil {
+				t.Fatalf("marshalRaftMessageFast fallback returned non-nil slice: %x", gotFastBytes)
+			}
+
+			// Verify encodeFrame produces exact byte-for-byte protobuf payload parity
+			// and round-trips cleanly through readFrame.
+			frame, err := encodeFrame(groupKey, tc.msg, DefaultMaxFrameBytes)
+			if err != nil {
+				t.Fatalf("encodeFrame: %v", err)
+			}
+			payloadStart := wireHeaderBytes + len(groupKey)
+			payloadEnd := len(frame) - wireChecksumBytes
+			gotPayload := frame[payloadStart:payloadEnd]
+			if !bytes.Equal(gotPayload, wantBytes) {
+				t.Fatalf("encodeFrame payload mismatch:\ngot:  %x\nwant: %x", gotPayload, wantBytes)
+			}
+
+			gotKey, decoded, err := readFrame(bytes.NewReader(frame), DefaultMaxFrameBytes)
+			if err != nil {
+				t.Fatalf("readFrame: %v", err)
+			}
+			if gotKey != groupKey {
+				t.Fatalf("readFrame groupKey=%q, want %q", gotKey, groupKey)
+			}
+			if !proto.Equal(decoded, tc.msg) {
+				t.Fatalf("round-trip proto mismatch:\ngot:  %v\nwant: %v", decoded, tc.msg)
+			}
+		})
+	}
+}
+
 func TestValidateP2PKeyRejectsTraversalAndControlChars(t *testing.T) {
 	bad := []string{
 		"",
@@ -379,6 +664,75 @@ func BenchmarkEncodeFramePooled(b *testing.B) {
 				f.release()
 			}
 		})
+	}
+}
+
+func BenchmarkEncodeFrame_MsgApp(b *testing.B) {
+	for _, tc := range []struct {
+		name         string
+		entries      int
+		payloadBytes int
+	}{
+		{name: "entries=1/payload=256", entries: 1, payloadBytes: 256},
+		{name: "entries=8/payload=256", entries: 8, payloadBytes: 256},
+		{name: "entries=1/payload=4096", entries: 1, payloadBytes: 4096},
+	} {
+		ents := make([]*raftpb.Entry, tc.entries)
+		payload := bytes.Repeat([]byte("x"), tc.payloadBytes)
+		for i := range ents {
+			ents[i] = &raftpb.Entry{
+				Type:  raftpb.EntryNormal.Enum(),
+				Term:  proto.Uint64(7),
+				Index: proto.Uint64(uint64(43 + i)),
+				Data:  payload,
+			}
+		}
+		msg := &raftpb.Message{
+			Type:    raftpb.MsgApp.Enum(),
+			From:    proto.Uint64(1),
+			To:      proto.Uint64(2),
+			Term:    proto.Uint64(7),
+			LogTerm: proto.Uint64(7),
+			Index:   proto.Uint64(42),
+			Commit:  proto.Uint64(41),
+			Entries: ents,
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(tc.entries * tc.payloadBytes))
+			for i := 0; i < b.N; i++ {
+				f, err := encodeFramePooled("p1/e2", msg, DefaultMaxFrameBytes)
+				if err != nil {
+					b.Fatalf("encodeFramePooled: %v", err)
+				}
+				if len(f.data) == 0 {
+					b.Fatal("empty frame")
+				}
+				f.release()
+			}
+		})
+	}
+}
+
+func BenchmarkEncodeFrame_MsgHeartbeat(b *testing.B) {
+	msg := &raftpb.Message{
+		Type:    raftpb.MsgHeartbeat.Enum(),
+		From:    proto.Uint64(1),
+		To:      proto.Uint64(2),
+		Term:    proto.Uint64(9),
+		Commit:  proto.Uint64(1234),
+		Context: []byte("hb-ctx"),
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		f, err := encodeFramePooled("p1/e2", msg, DefaultMaxFrameBytes)
+		if err != nil {
+			b.Fatalf("encodeFramePooled: %v", err)
+		}
+		if len(f.data) == 0 {
+			b.Fatal("empty frame")
+		}
+		f.release()
 	}
 }
 
