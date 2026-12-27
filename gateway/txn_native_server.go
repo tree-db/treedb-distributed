@@ -780,10 +780,20 @@ func (s *NativeMVCCServer) handleGetMany(
 			presence[i/8] |= 1 << uint(i%8)
 		}
 	}
+	docsPayload := nwAppendByteVector(nil, docs...)
+	metaPayload := nwReadMetaLinearizableSection()
+	totalFrameLen := nwFrameHeaderLenV1 +
+		nwSectionEnvelopeLen(nwSecPresenceBitmap, len(presence)) +
+		nwSectionEnvelopeLen(nwSecDocuments, len(docsPayload)) +
+		nwSectionEnvelopeLen(nwSecResponseMeta, len(metaPayload))
+	if len(docsPayload) > s.effectiveMaxSectionBytes() || totalFrameLen > s.effectiveMaxFrameBytes() {
+		return writeErr(hdr, nwErrResourceExhausted, false,
+			fmt.Sprintf("get_many response exceeds max frame/section size (%d > %d)", totalFrameLen, s.effectiveMaxFrameBytes()))
+	}
 	var body []byte
 	body = nwAppendSection(body, nwSecPresenceBitmap, 0, presence)
-	body = nwAppendSection(body, nwSecDocuments, 0, nwAppendByteVector(nil, docs...))
-	body = nwAppendSection(body, nwSecResponseMeta, 0, nwReadMetaLinearizableSection())
+	body = nwAppendSection(body, nwSecDocuments, 0, docsPayload)
+	body = nwAppendSection(body, nwSecResponseMeta, 0, metaPayload)
 	return writeClient(nwFrameHeader{
 		Type:      nwFrameResponse,
 		StreamID:  hdr.StreamID,

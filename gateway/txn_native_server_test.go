@@ -435,6 +435,10 @@ func TestNativeMVCCServer_AutoreviewHardeningRegression(t *testing.T) {
 	if totalSeen != 3 {
 		t.Fatalf("frame-bounded scan saw %d docs, want 3", totalSeen)
 	}
+	// GetMany requesting all 3x200B docs at once exceeds srv.maxFrameBytes (600B) and MUST return ErrResourceExhausted.
+	if _, _, err := cli.GetMany(ctx, "bounded", [][]byte{[]byte("b1"), []byte("b2"), []byte("b3")}); err == nil {
+		t.Fatalf("expected oversized GetMany to fail with ErrResourceExhausted")
+	}
 
 	// 7. Close() closes the TCP listener and unblocks Serve() even while Serve's context is still live!
 	_ = cli.Close()
