@@ -1366,5 +1366,51 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 		if res := c.SimpleQuery(`INSERT INTO multi_chk (id, qty) VALUES ('ok', 5)`); res.err != nil {
 			t.Fatalf("expected qty=5 to succeed: %v", res.err)
 		}
+
+		// 7. Non-PK column type validation returns 22P02 before CHECK/UNIQUE/write.
+		if res := c.SimpleQuery(`INSERT INTO multi_chk (id, qty) VALUES ('bad-type', 'oops')`); res.err == nil || !strings.Contains(res.err.Error(), "22P02") {
+			t.Fatalf("expected 22P02 for INSERT non-PK INT='oops', got: %+v", res)
+		}
+		if res := c.SimpleQuery(`UPDATE multi_chk SET qty = 'oops' WHERE id = 'ok'`); res.err == nil || !strings.Contains(res.err.Error(), "22P02") {
+			t.Fatalf("expected 22P02 for UPDATE non-PK INT='oops', got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO multi_chk (id, qty) VALUES ('null-qty', NULL)`); res.err != nil {
+			t.Fatalf("expected nullable INT NULL to succeed: %v", res.err)
+		}
+
+		// 8. FOREIGN KEY enforcement (23503 on missing parent, child update, parent delete; NULL passes).
+		if res := c.SimpleQuery(`CREATE TABLE fk_parents (id INT PRIMARY KEY)`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_parents: %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE fk_children (id INT PRIMARY KEY, pid INT REFERENCES fk_parents(id))`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_children: %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE fk_cascade (id INT PRIMARY KEY, pid INT REFERENCES fk_parents(id) ON DELETE CASCADE)`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for unsupported ON DELETE CASCADE, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO fk_children (id, pid) VALUES (1, 999)`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for INSERT child with missing parent, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO fk_children (id, pid) VALUES (1, NULL)`); res.err != nil {
+			t.Fatalf("expected INSERT child with NULL pid to succeed: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO fk_parents (id) VALUES (10)`); res.err != nil {
+			t.Fatalf("INSERT fk_parents(10): %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO fk_parents (id) VALUES (20)`); res.err != nil {
+			t.Fatalf("INSERT fk_parents(20): %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO fk_children (id, pid) VALUES (2, 10)`); res.err != nil {
+			t.Fatalf("expected INSERT child with existing parent 10 to succeed: %v", res.err)
+		}
+		if res := c.SimpleQuery(`UPDATE fk_children SET pid = 999 WHERE id = 2`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for UPDATE child pid to missing parent, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`DELETE FROM fk_parents WHERE id = 10`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for DELETE referenced parent 10, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`DELETE FROM fk_parents WHERE id = 20`); res.err != nil {
+			t.Fatalf("expected DELETE unreferenced parent 20 to succeed: %v", res.err)
+		}
 	})
 }

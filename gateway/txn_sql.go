@@ -39,12 +39,20 @@ type sqlCheckConstraint struct {
 	IsNull bool   `json:"is_null,omitempty"`
 }
 
+type sqlForeignKeyDef struct {
+	Name       string   `json:"name,omitempty"`
+	Columns    []string `json:"columns"`
+	RefTable   string   `json:"ref_table"`
+	RefColumns []string `json:"ref_columns,omitempty"`
+}
+
 type sqlTableDef struct {
 	Name          string                 `json:"name"`
 	Columns       []string               `json:"columns"`
 	ColumnTypes   map[string]string      `json:"column_types,omitempty"`
 	NotNullCols   map[string]bool        `json:"not_null_cols,omitempty"`
 	Checks        []sqlCheckConstraint   `json:"checks,omitempty"`
+	ForeignKeys   []sqlForeignKeyDef     `json:"foreign_keys,omitempty"`
 	PKCol         string                 `json:"pk_col"`
 	Constraints   TableSchemaConstraints `json:"constraints"`
 	UniqueIndexes []sqlUniqueIndexDef    `json:"unique_indexes,omitempty"`
@@ -70,12 +78,25 @@ func (d *sqlTableDef) clone() *sqlTableDef {
 			}
 		}
 	}
+	var fks []sqlForeignKeyDef
+	if len(d.ForeignKeys) > 0 {
+		fks = make([]sqlForeignKeyDef, len(d.ForeignKeys))
+		for i, fk := range d.ForeignKeys {
+			fks[i] = sqlForeignKeyDef{
+				Name:       fk.Name,
+				Columns:    append([]string(nil), fk.Columns...),
+				RefTable:   fk.RefTable,
+				RefColumns: append([]string(nil), fk.RefColumns...),
+			}
+		}
+	}
 	cp := &sqlTableDef{
 		Name:        d.Name,
 		Columns:     append([]string(nil), d.Columns...),
 		ColumnTypes: colTypes,
 		NotNullCols: notNullCols,
 		Checks:      append([]sqlCheckConstraint(nil), d.Checks...),
+		ForeignKeys: fks,
 		PKCol:       d.PKCol,
 		Constraints: TableSchemaConstraints{
 			TableName:              d.Constraints.TableName,
@@ -976,16 +997,25 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 	if len(cols) != len(vals) {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "INSERT column/value count mismatch"}
 	}
+	pkLower := strings.ToLower(def.PKCol)
 	row := make(map[string]*string, len(cols))
 	for i, col := range cols {
+		colLower := strings.ToLower(col)
 		if vals[i].isNull {
-			row[strings.ToLower(col)] = nil
+			row[colLower] = nil
 		} else {
 			v := vals[i].val
-			row[strings.ToLower(col)] = &v
+			if colLower != pkLower {
+				var verr error
+				v, verr = validateColumnValue(colLower, sqlColType(def, colLower), v)
+				if verr != nil {
+					return 0, verr
+				}
+			}
+			row[colLower] = &v
 		}
 	}
-	pkPtr, ok := row[strings.ToLower(def.PKCol)]
+	pkPtr, ok := row[pkLower]
 	if !ok || pkPtr == nil || *pkPtr == "" {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateNotNullViolation, Message: "missing primary key value"}
 	}
@@ -1001,7 +1031,6 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 			}
 		}
 	}
-	pkLower := strings.ToLower(def.PKCol)
 	pkRaw := *pkPtr
 	pkKey, nerr := normalizeTypedPKValue(def, pkRaw)
 	if nerr != nil {
@@ -1010,6 +1039,9 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 	pkStored := storedTypedPKValue(def, pkRaw, pkKey)
 	row[pkLower] = &pkStored
 	if err := enforceTableChecks(def, row); err != nil {
+		return 0, err
+	}
+	if err := c.enforceForeignKeysOnWrite(ctx, tx, def, row); err != nil {
 		return 0, err
 	}
 	key := sqlRowKey(def.Name, pkKey)
@@ -1090,19 +1122,27 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 	if err := json.Unmarshal(raw, &oldRow); err != nil {
 		return 0, err
 	}
+	pkLower := strings.ToLower(def.PKCol)
 	newRow := make(map[string]*string, len(oldRow)+len(sets))
 	for k, v := range oldRow {
 		newRow[k] = v
 	}
 	for k, v := range sets {
+		colLower := strings.ToLower(k)
 		if v.isNull {
-			newRow[strings.ToLower(k)] = nil
+			newRow[colLower] = nil
 		} else {
 			val := v.val
-			newRow[strings.ToLower(k)] = &val
+			if colLower != pkLower {
+				var verr error
+				val, verr = validateColumnValue(colLower, sqlColType(def, colLower), val)
+				if verr != nil {
+					return 0, verr
+				}
+			}
+			newRow[colLower] = &val
 		}
 	}
-	pkLower := strings.ToLower(def.PKCol)
 	newPK := whereVal
 	if pkSet, updatesPK := sets[pkLower]; updatesPK {
 		if pkSet.isNull || pkSet.val == "" {
@@ -1117,6 +1157,12 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 		newRow[pkLower] = &storedNewPK
 	}
 	if err := enforceTableChecks(def, newRow); err != nil {
+		return 0, err
+	}
+	if err := c.enforceForeignKeysOnWrite(ctx, tx, def, newRow); err != nil {
+		return 0, err
+	}
+	if err := c.enforceNoReferencingChildren(ctx, tx, def, oldRow, newRow, false); err != nil {
 		return 0, err
 	}
 	for _, col := range def.Columns {
@@ -1242,10 +1288,11 @@ func (c *distributedSQLConn) execDelete(ctx context.Context, tx *txn.Coordinator
 		return 0, nil
 	}
 	var oldRow map[string]*string
-	if len(def.UniqueIndexes) > 0 {
-		if uerr := json.Unmarshal(raw, &oldRow); uerr != nil {
-			return 0, uerr
-		}
+	if uerr := json.Unmarshal(raw, &oldRow); uerr != nil {
+		return 0, uerr
+	}
+	if err := c.enforceNoReferencingChildren(ctx, tx, def, oldRow, nil, true); err != nil {
+		return 0, err
 	}
 	if err := tx.Delete(key); err != nil {
 		return 0, err
@@ -1587,6 +1634,364 @@ func parseNumericRank(raw string) (*big.Rat, int) {
 		return r, 0
 	}
 	return nil, 3
+}
+
+func sqlColType(def *sqlTableDef, colLower string) string {
+	if def == nil || def.ColumnTypes == nil {
+		return ""
+	}
+	return def.ColumnTypes[colLower]
+}
+
+func validateColumnValue(colName, colType, raw string) (string, error) {
+	switch colType {
+	case "", "text":
+		return raw, nil
+	case "numeric", "numeric_scaled":
+		s := strings.TrimSpace(raw)
+		if _, rank := parseNumericRank(s); rank >= 3 {
+			return "", &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for numeric column %q: %q", colName, raw),
+			}
+		}
+		return s, nil
+	case "int", "bool", "uuid", "real", "float", "char":
+		return canonicalizeUniqueIndexValue(colName, colType, raw)
+	default:
+		return raw, nil
+	}
+}
+
+func sqlValuesEqualTyped(colName, colType, a, b string) (bool, error) {
+	switch colType {
+	case "", "text":
+		return a == b, nil
+	case "numeric", "numeric_scaled":
+		ar, aRank := parseNumericRank(a)
+		br, bRank := parseNumericRank(b)
+		if aRank >= 3 || bRank >= 3 {
+			return false, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for numeric column %q", colName),
+			}
+		}
+		if aRank != bRank {
+			return false, nil
+		}
+		if aRank == 0 {
+			return ar.Cmp(br) == 0, nil
+		}
+		return true, nil
+	default:
+		ca, err := canonicalizeUniqueIndexValue(colName, colType, a)
+		if err != nil {
+			return false, err
+		}
+		cb, err := canonicalizeUniqueIndexValue(colName, colType, b)
+		if err != nil {
+			return false, err
+		}
+		return ca == cb, nil
+	}
+}
+
+func (c *distributedSQLConn) enforceForeignKeysOnWrite(ctx context.Context, tx *txn.CoordinatorTx, def *sqlTableDef, row map[string]*string) error {
+	for _, fk := range def.ForeignKeys {
+		localVals := make([]string, len(fk.Columns))
+		hasNull := false
+		for i, col := range fk.Columns {
+			colLower := strings.ToLower(col)
+			ptr, present := row[colLower]
+			if !present || ptr == nil {
+				hasNull = true
+				break
+			}
+			localVals[i] = *ptr
+		}
+		if hasNull {
+			continue
+		}
+		parentDef, ok, err := c.connector.loadTableDefInTx(ctx, tx, fk.RefTable)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return &tdbsql.SQLStateError{
+				Code:    "23503",
+				Message: fmt.Sprintf("insert or update on table %q violates foreign key constraint %q: referenced relation %q does not exist", def.Name, fk.Name, fk.RefTable),
+			}
+		}
+		refCols := fk.RefColumns
+		if len(refCols) == 0 {
+			if len(fk.Columns) != 1 {
+				return &tdbsql.SQLStateError{
+					Code:    "23503",
+					Message: fmt.Sprintf("foreign key constraint %q on table %q missing referenced columns", fk.Name, def.Name),
+				}
+			}
+			refCols = []string{parentDef.PKCol}
+		}
+		if len(refCols) != len(fk.Columns) {
+			return &tdbsql.SQLStateError{
+				Code:    "23503",
+				Message: fmt.Sprintf("foreign key constraint %q column count mismatch", fk.Name),
+			}
+		}
+		if len(refCols) == 1 && strings.EqualFold(refCols[0], parentDef.PKCol) {
+			parentPK, nerr := normalizeTypedPKValue(parentDef, localVals[0])
+			if nerr != nil {
+				return nerr
+			}
+			_, found, gerr := tx.Get(ctx, sqlRowKey(parentDef.Name, parentPK))
+			if gerr != nil {
+				return gerr
+			}
+			if !found {
+				return &tdbsql.SQLStateError{
+					Code:    "23503",
+					Message: fmt.Sprintf("insert or update on table %q violates foreign key constraint %q: key (%s)=(%s) is not present in table %q", def.Name, fk.Name, strings.Join(fk.Columns, ","), strings.Join(localVals, ","), parentDef.Name),
+				}
+			}
+			continue
+		}
+		prefix := sqlTablePrefix(parentDef.Name)
+		entries, serr := tx.Scan(ctx, prefix, sqlPrefixUpper(prefix))
+		if serr != nil {
+			return serr
+		}
+		foundParent := false
+		for _, e := range entries {
+			var pRow map[string]*string
+			if uerr := json.Unmarshal(e.Value, &pRow); uerr != nil {
+				return uerr
+			}
+			match := true
+			for i, rc := range refCols {
+				rcLower := strings.ToLower(rc)
+				pPtr, present := pRow[rcLower]
+				if !present || pPtr == nil {
+					match = false
+					break
+				}
+				eq, eqErr := sqlValuesEqualTyped(rcLower, sqlColType(parentDef, rcLower), *pPtr, localVals[i])
+				if eqErr != nil {
+					return eqErr
+				}
+				if !eq {
+					match = false
+					break
+				}
+			}
+			if match {
+				foundParent = true
+				break
+			}
+		}
+		if !foundParent {
+			return &tdbsql.SQLStateError{
+				Code:    "23503",
+				Message: fmt.Sprintf("insert or update on table %q violates foreign key constraint %q: key (%s)=(%s) is not present in table %q", def.Name, fk.Name, strings.Join(fk.Columns, ","), strings.Join(localVals, ","), parentDef.Name),
+			}
+		}
+	}
+	return nil
+}
+
+func (c *distributedSQLConn) enforceNoReferencingChildren(ctx context.Context, tx *txn.CoordinatorTx, parentDef *sqlTableDef, oldRow, newRow map[string]*string, isDelete bool) error {
+	schemaPrefix := []byte("sys/sql/schema/")
+	schemaEntries, serr := tx.Scan(ctx, schemaPrefix, sqlPrefixUpper(schemaPrefix))
+	if serr != nil {
+		return serr
+	}
+	for _, se := range schemaEntries {
+		var childDef sqlTableDef
+		if uerr := json.Unmarshal(se.Value, &childDef); uerr != nil {
+			continue
+		}
+		for _, fk := range childDef.ForeignKeys {
+			if !strings.EqualFold(fk.RefTable, parentDef.Name) {
+				continue
+			}
+			refCols := fk.RefColumns
+			if len(refCols) == 0 {
+				if len(fk.Columns) != 1 {
+					continue
+				}
+				refCols = []string{parentDef.PKCol}
+			}
+			if len(refCols) != len(fk.Columns) {
+				continue
+			}
+			oldVals := make([]string, len(refCols))
+			hasNull := false
+			changed := isDelete
+			for i, rc := range refCols {
+				rcLower := strings.ToLower(rc)
+				oPtr, present := oldRow[rcLower]
+				if !present || oPtr == nil {
+					hasNull = true
+					break
+				}
+				oldVals[i] = *oPtr
+				if !isDelete {
+					nPtr, nPresent := newRow[rcLower]
+					if !nPresent || nPtr == nil {
+						changed = true
+					} else {
+						eq, eqErr := sqlValuesEqualTyped(rcLower, sqlColType(parentDef, rcLower), *oPtr, *nPtr)
+						if eqErr != nil {
+							return eqErr
+						}
+						if !eq {
+							changed = true
+						}
+					}
+				}
+			}
+			if hasNull || !changed {
+				continue
+			}
+			childPrefix := sqlTablePrefix(childDef.Name)
+			childRows, cerr := tx.Scan(ctx, childPrefix, sqlPrefixUpper(childPrefix))
+			if cerr != nil {
+				return cerr
+			}
+			for _, ce := range childRows {
+				var cRow map[string]*string
+				if uerr := json.Unmarshal(ce.Value, &cRow); uerr != nil {
+					return uerr
+				}
+				match := true
+				for i, cc := range fk.Columns {
+					ccLower := strings.ToLower(cc)
+					cPtr, present := cRow[ccLower]
+					if !present || cPtr == nil {
+						match = false
+						break
+					}
+					rcLower := strings.ToLower(refCols[i])
+					eq, eqErr := sqlValuesEqualTyped(rcLower, sqlColType(parentDef, rcLower), *cPtr, oldVals[i])
+					if eqErr != nil {
+						return eqErr
+					}
+					if !eq {
+						match = false
+						break
+					}
+				}
+				if match {
+					return &tdbsql.SQLStateError{
+						Code:    "23503",
+						Message: fmt.Sprintf("update or delete on table %q violates foreign key constraint %q on table %q", parentDef.Name, fk.Name, childDef.Name),
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func checkUnsupportedFKAction(tokens []string) error {
+	for i := 0; i+2 < len(tokens); i++ {
+		if tokens[i] == "ON" && (tokens[i+1] == "DELETE" || tokens[i+1] == "UPDATE") {
+			act := tokens[i+2]
+			if act == "RESTRICT" {
+				continue
+			}
+			if act == "NO" && i+3 < len(tokens) && tokens[i+3] == "ACTION" {
+				continue
+			}
+			return &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateFeatureNotSupported,
+				Message: fmt.Sprintf("unsupported foreign key action ON %s %s", tokens[i+1], act),
+			}
+		}
+	}
+	return nil
+}
+
+func parseReferencesTarget(afterRefs string) (string, []string, error) {
+	refTable, tail := extractLeadingColumnIdentAndRest(afterRefs)
+	if refTable == "" {
+		return "", nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "REFERENCES missing target table"}
+	}
+	var refCols []string
+	tail = strings.TrimSpace(tail)
+	if strings.HasPrefix(tail, "(") {
+		closePos, ok := extractBalancedParens(tail, 0)
+		if !ok {
+			return "", nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "unclosed '(' in REFERENCES clause"}
+		}
+		for _, p := range splitTopLevelCommas(tail[1:closePos]) {
+			rc, _ := extractLeadingColumnIdentAndRest(p)
+			if rc == "" {
+				return "", nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "empty column in REFERENCES clause"}
+			}
+			refCols = append(refCols, rc)
+		}
+	}
+	return refTable, refCols, nil
+}
+
+func extractForeignKeyFromClause(clause string, inlineCol string) (sqlForeignKeyDef, bool, error) {
+	tokens := sqlUpperWordTokens(clause)
+	if !hasTokenSeq(tokens, "REFERENCES") {
+		return sqlForeignKeyDef{}, false, nil
+	}
+	if err := checkUnsupportedFKAction(tokens); err != nil {
+		return sqlForeignKeyDef{}, false, err
+	}
+	var fkName string
+	if inlineCol == "" && strings.EqualFold(leadingIdentWord(clause), "CONSTRAINT") {
+		rest := strings.TrimSpace(clause[len("CONSTRAINT"):])
+		fkName, _ = extractLeadingColumnIdentAndRest(rest)
+	}
+	var localCols []string
+	if inlineCol != "" {
+		localCols = []string{inlineCol}
+	} else {
+		fkIdx := indexFoldASCII(clause, "FOREIGN")
+		if fkIdx < 0 {
+			return sqlForeignKeyDef{}, false, nil
+		}
+		afterFK := clause[fkIdx:]
+		openPos := strings.IndexByte(afterFK, '(')
+		if openPos < 0 {
+			return sqlForeignKeyDef{}, false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed FOREIGN KEY constraint"}
+		}
+		closePos, ok := extractBalancedParens(afterFK, openPos)
+		if !ok {
+			return sqlForeignKeyDef{}, false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "unclosed '(' in FOREIGN KEY constraint"}
+		}
+		for _, p := range splitTopLevelCommas(afterFK[openPos+1 : closePos]) {
+			col, _ := extractLeadingColumnIdentAndRest(p)
+			if col == "" {
+				return sqlForeignKeyDef{}, false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "empty column in FOREIGN KEY constraint"}
+			}
+			localCols = append(localCols, col)
+		}
+	}
+	refIdx := indexFoldASCII(clause, "REFERENCES")
+	if refIdx < 0 {
+		return sqlForeignKeyDef{}, false, nil
+	}
+	refTable, refCols, err := parseReferencesTarget(strings.TrimSpace(clause[refIdx+len("REFERENCES"):]))
+	if err != nil {
+		return sqlForeignKeyDef{}, false, err
+	}
+	if len(refCols) > 0 && len(refCols) != len(localCols) {
+		return sqlForeignKeyDef{}, false, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateSyntaxError,
+			Message: "FOREIGN KEY column count must match REFERENCES column count",
+		}
+	}
+	return sqlForeignKeyDef{
+		Name:       fkName,
+		Columns:    localCols,
+		RefTable:   refTable,
+		RefColumns: refCols,
+	}, true, nil
 }
 
 func storedTypedPKValue(def *sqlTableDef, raw, canonicalKey string) string {
@@ -2035,8 +2440,84 @@ func enforceTableChecks(def *sqlTableDef, row map[string]*string) error {
 		if def.ColumnTypes != nil {
 			colType = def.ColumnTypes[colLower]
 		}
-		cmp := compareSQLOrderByValues(colType, *ptr, chk.Value)
-		ok := false
+		var (
+			cmp int
+			ok  bool
+		)
+		switch colType {
+		case "int":
+			ai, aerr := strconv.ParseInt(strings.TrimSpace(*ptr), 10, 64)
+			bi, berr := strconv.ParseInt(strings.TrimSpace(chk.Value), 10, 64)
+			if aerr != nil || berr != nil {
+				return &tdbsql.SQLStateError{
+					Code:    pgwire.SQLStateInvalidTextRepr,
+					Message: fmt.Sprintf("invalid input syntax for integer column %q", colLower),
+				}
+			}
+			switch {
+			case ai < bi:
+				cmp = -1
+			case ai > bi:
+				cmp = 1
+			}
+		case "real", "float":
+			bits := 64
+			if colType == "real" {
+				bits = 32
+			}
+			af, aerr := strconv.ParseFloat(strings.TrimSpace(*ptr), bits)
+			bf, berr := strconv.ParseFloat(strings.TrimSpace(chk.Value), bits)
+			if aerr != nil || berr != nil {
+				return &tdbsql.SQLStateError{
+					Code:    pgwire.SQLStateInvalidTextRepr,
+					Message: fmt.Sprintf("invalid input syntax for floating-point column %q", colLower),
+				}
+			}
+			if math.IsNaN(af) || math.IsNaN(bf) {
+				continue
+			}
+			switch {
+			case af < bf:
+				cmp = -1
+			case af > bf:
+				cmp = 1
+			}
+		case "numeric", "numeric_scaled":
+			ar, aRank := parseNumericRank(*ptr)
+			br, bRank := parseNumericRank(chk.Value)
+			if aRank >= 3 || bRank >= 3 {
+				return &tdbsql.SQLStateError{
+					Code:    pgwire.SQLStateInvalidTextRepr,
+					Message: fmt.Sprintf("invalid input syntax for numeric column %q", colLower),
+				}
+			}
+			switch {
+			case aRank < bRank:
+				cmp = -1
+			case aRank > bRank:
+				cmp = 1
+			case aRank == 0:
+				cmp = ar.Cmp(br)
+			}
+		case "bool":
+			ab, aok := parseSQLBool(*ptr)
+			bb, bok := parseSQLBool(chk.Value)
+			if !aok || !bok {
+				return &tdbsql.SQLStateError{
+					Code:    pgwire.SQLStateInvalidTextRepr,
+					Message: fmt.Sprintf("invalid input syntax for boolean column %q", colLower),
+				}
+			}
+			if ab != bb {
+				if !ab {
+					cmp = -1
+				} else {
+					cmp = 1
+				}
+			}
+		default:
+			cmp = compareSQLOrderByValues(colType, *ptr, chk.Value)
+		}
 		switch chk.Op {
 		case ">":
 			ok = cmp > 0
@@ -2081,6 +2562,7 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 	var notNullCols map[string]bool
 	var rawUniques []sqlUniqueIndexDef
 	var checks []sqlCheckConstraint
+	var fks []sqlForeignKeyDef
 	var pk string
 	for partIdx, part := range sanitizedParts {
 		clean := strings.TrimSpace(part)
@@ -2122,6 +2604,11 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 					}
 					checks = append(checks, parsedChecks...)
 				}
+				if fk, hasFK, fkErr := extractForeignKeyFromClause(clean, ""); fkErr != nil {
+					return nil, false, fkErr
+				} else if hasFK {
+					fks = append(fks, fk)
+				}
 				continue
 			}
 		}
@@ -2161,6 +2648,15 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 			}
 			checks = append(checks, parsedChecks...)
 		}
+		if hasTokenSeq(restTokens, "REFERENCES") {
+			fk, hasFK, fkErr := extractForeignKeyFromClause(rest, colName)
+			if fkErr != nil {
+				return nil, false, fkErr
+			}
+			if hasFK {
+				fks = append(fks, fk)
+			}
+		}
 	}
 	if len(cols) == 0 {
 		return nil, false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "CREATE TABLE requires >= 1 column"}
@@ -2174,6 +2670,19 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 				Code:    "42703",
 				Message: fmt.Sprintf("column %q referenced in CHECK constraint does not exist", chk.Column),
 			}
+		}
+	}
+	for i := range fks {
+		for _, fc := range fks[i].Columns {
+			if !slices.Contains(cols, fc) {
+				return nil, false, &tdbsql.SQLStateError{
+					Code:    "42703",
+					Message: fmt.Sprintf("column %q referenced in FOREIGN KEY constraint does not exist", fc),
+				}
+			}
+		}
+		if fks[i].Name == "" {
+			fks[i].Name = fmt.Sprintf("%s_%s_fkey", name, strings.Join(fks[i].Columns, "_"))
 		}
 	}
 	var uniqueIndexes []sqlUniqueIndexDef
@@ -2207,7 +2716,7 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 			})
 		}
 	}
-	return &sqlTableDef{Name: name, Columns: cols, ColumnTypes: colTypes, NotNullCols: notNullCols, Checks: checks, PKCol: pk, UniqueIndexes: uniqueIndexes}, ifNotExists, nil
+	return &sqlTableDef{Name: name, Columns: cols, ColumnTypes: colTypes, NotNullCols: notNullCols, Checks: checks, ForeignKeys: fks, PKCol: pk, UniqueIndexes: uniqueIndexes}, ifNotExists, nil
 }
 
 func leadingIdentWord(s string) string {

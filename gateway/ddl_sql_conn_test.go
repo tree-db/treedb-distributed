@@ -706,6 +706,12 @@ func TestPGWire_DistributedSQLConnector_LocalityAndConflictPolicyDDL(t *testing.
 	//     1) parseCreateTable builds clean 4-column list so INSERT/SELECT work cleanly!
 	//     2) conflict policy fails closed with SQLSTATE 22023 + ErrConflictPolicyGuardrail without FORCE.
 	//     3) succeeds with FORCE.
+	if res := c.SimpleQuery(`CREATE TABLE accounts (id TEXT PRIMARY KEY)`); res.err != nil {
+		t.Fatalf("CREATE TABLE accounts: %v", res.err)
+	}
+	if res := c.SimpleQuery(`INSERT INTO accounts VALUES ('a1')`); res.err != nil {
+		t.Fatalf("INSERT INTO accounts: %v", res.err)
+	}
 	if res := c.SimpleQuery(`CREATE TABLE guarded_orders (
 		id TEXT PRIMARY KEY,
 		acct_id TEXT REFERENCES accounts(id),
