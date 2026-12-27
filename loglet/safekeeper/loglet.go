@@ -667,13 +667,15 @@ type skGroup struct {
 }
 
 type skWorker struct {
-	node     *skNode
-	shardIdx int
-	inbox    dst.Chan[skCmd]
-	tickCh   dst.Chan[struct{}]
-	groups   map[string]*skGroup
-	stopCh   dst.Chan[struct{}]
-	doneCh   dst.Chan[struct{}]
+	node            *skNode
+	shardIdx        int
+	inbox           dst.Chan[skCmd]
+	tickCh          dst.Chan[struct{}]
+	groups          map[string]*skGroup
+	stopCh          dst.Chan[struct{}]
+	doneCh          dst.Chan[struct{}]
+	dirtyKeys       []string
+	pendingReadKeys []readCtxKey
 }
 
 type skNode struct {
@@ -4798,7 +4800,67 @@ func failPendingReads(pending map[readCtxKey]*pendingRead, err error) {
 	}
 }
 
-const maxReadyIters = 16
+const (
+	maxReadyIters       = 16
+	maxWorkerScratchCap = 1024
+)
+
+func (w *skWorker) collectDirtyKeys(dirty map[string]*skGroup, single *[1]string) []string {
+	if len(dirty) == 1 {
+		for k := range dirty {
+			single[0] = k
+			return single[:]
+		}
+	}
+	keys := w.dirtyKeys[:0]
+	for k := range dirty {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	w.dirtyKeys = keys
+	return keys
+}
+
+func (w *skWorker) releaseDirtyKeys(n int) {
+	if n <= 1 {
+		return
+	}
+	clear(w.dirtyKeys)
+	if cap(w.dirtyKeys) > maxWorkerScratchCap {
+		w.dirtyKeys = nil
+	} else {
+		w.dirtyKeys = w.dirtyKeys[:0]
+	}
+}
+
+func (w *skWorker) collectPendingReadKeys(pending map[readCtxKey]*pendingRead, single *[1]readCtxKey) []readCtxKey {
+	if len(pending) == 1 {
+		for id := range pending {
+			single[0] = id
+			return single[:]
+		}
+	}
+	keys := w.pendingReadKeys[:0]
+	for id := range pending {
+		keys = append(keys, id)
+	}
+	slices.SortFunc(keys, func(a, b readCtxKey) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	w.pendingReadKeys = keys
+	return keys
+}
+
+func (w *skWorker) releasePendingReadKeys(n int) {
+	if n <= 1 {
+		return
+	}
+	if cap(w.pendingReadKeys) > maxWorkerScratchCap {
+		w.pendingReadKeys = nil
+	} else {
+		w.pendingReadKeys = w.pendingReadKeys[:0]
+	}
+}
 
 func isLeaderPreSendMsg(m *raftpb.Message) bool {
 	if m == nil {
@@ -4813,8 +4875,11 @@ func isLeaderPreSendMsg(m *raftpb.Message) bool {
 }
 
 func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
+	var singleDirty [1]string
+	var singleRead [1]readCtxKey
 	for len(dirty) > 0 {
-		for _, k := range slices.Sorted(maps.Keys(dirty)) {
+		keys := w.collectDirtyKeys(dirty, &singleDirty)
+		for _, k := range keys {
 			g := dirty[k]
 			delete(dirty, k)
 			if g.walErr != nil || g.evictionHandled {
@@ -5073,13 +5138,15 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 					}
 				}
 				if len(g.pendingReads) > 0 {
-					for _, id := range sortedPendingReadKeys(g.pendingReads) {
+					readKeys := w.collectPendingReadKeys(g.pendingReads, &singleRead)
+					for _, id := range readKeys {
 						pr := g.pendingReads[id]
 						if pr.ready && g.appliedIndex >= pr.readIndex {
 							pr.ch.Send(readIndexReply{index: pr.readIndex})
 							delete(g.pendingReads, id)
 						}
 					}
+					w.releasePendingReadKeys(len(readKeys))
 				}
 
 				g.rn.Advance(rd)
@@ -5090,7 +5157,8 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 				if len(g.pendingReads) > 0 {
 					st := g.rn.BasicStatus()
 					issuedDeferred := false
-					for _, id := range sortedPendingReadKeys(g.pendingReads) {
+					readKeys := w.collectPendingReadKeys(g.pendingReads, &singleRead)
+					for _, id := range readKeys {
 						pr := g.pendingReads[id]
 						if !pr.deferred {
 							continue
@@ -5106,6 +5174,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 							issuedDeferred = true
 						}
 					}
+					w.releasePendingReadKeys(len(readKeys))
 					if issuedDeferred {
 						dirty[g.key] = g
 					}
@@ -5201,13 +5270,15 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 
 				if len(g.pendingReads) > 0 {
 					curLead := g.binding.loadLeadState().leadID
-					for _, id := range sortedPendingReadKeys(g.pendingReads) {
+					readKeys := w.collectPendingReadKeys(g.pendingReads, &singleRead)
+					for _, id := range readKeys {
 						pr := g.pendingReads[id]
 						if curLead == raft.None || (pr.leadID != 0 && curLead != pr.leadID) {
 							pr.ch.Send(readIndexReply{err: errors.New("safekeeper: leader lost or changed during read index")})
 							delete(g.pendingReads, id)
 						}
 					}
+					w.releasePendingReadKeys(len(readKeys))
 				}
 
 				w.retryPendingWALCompact(g)
@@ -5231,6 +5302,7 @@ func (w *skWorker) flushDirty(dirty map[string]*skGroup) {
 				dirty[k] = g
 			}
 		}
+		w.releaseDirtyKeys(len(keys))
 	}
 }
 
