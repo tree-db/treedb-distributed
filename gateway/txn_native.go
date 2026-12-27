@@ -190,7 +190,7 @@ func (h *NativeTxnHandler) ExecuteBatch(ctx context.Context, isolation txn.Isola
 			if _, already := h.knownColls.Load(op.Collection); !already {
 				if _, ok := ensuredColls[op.Collection]; !ok {
 					ensuredColls[op.Collection] = struct{}{}
-					created, err := ensureNativeCollectionMetaInTx(ctx, tx, op.Collection)
+					created, err := ensureNativeCollectionMetaInTx(ctx, tx, op.Collection, nwDocFormatJSON)
 					if err != nil {
 						_ = tx.Abort(ctx)
 						return hlc.Timestamp{}, err
@@ -359,7 +359,7 @@ func (h *NativeTxnHandler) PrepareShardTransaction(
 						Priority:  uint64(now.WallTime),
 						Op:        txn.IntentPut,
 						Key:       metaKey,
-						Value:     nwEncodeMinimalCollectionMetaV5(w.Collection),
+						Value:     nwEncodeMinimalCollectionMetaV5(w.Collection, nwDocFormatJSON),
 					})
 					msb.keys = append(msb.keys, metaKey)
 					createdMeta = true

@@ -546,14 +546,14 @@ func (h *NativeTxnHandler) bumpDurableCatalogVersion(ctx context.Context) error 
 	return collections.ErrTxnConflict
 }
 
-func ensureNativeCollectionMetaInTx(ctx context.Context, tx *txn.CoordinatorTx, collName string) (bool, error) {
+func ensureNativeCollectionMetaInTx(ctx context.Context, tx *txn.CoordinatorTx, collName string, docFormat uint64) (bool, error) {
 	metaKey := []byte(nativeMetaKeyPrefix + collName)
 	_, exists, err := tx.Get(ctx, metaKey)
 	if err != nil {
 		return false, mapMongoTxnErr(err)
 	}
 	if !exists {
-		if err := tx.Put(metaKey, nwEncodeMinimalCollectionMetaV5(collName)); err != nil {
+		if err := tx.Put(metaKey, nwEncodeMinimalCollectionMetaV5(collName, docFormat)); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -683,22 +683,25 @@ func nwInspectCollectionMeta(raw []byte) (name string, err error) {
 }
 
 // nwEncodeMinimalCollectionMetaV5 encodes a valid v5 nativewire CollectionMeta
-// for a collection that was implicitly created via transactional writes without
-// an explicit CreateCollection call.
-func nwEncodeMinimalCollectionMetaV5(name string) []byte {
+// for a collection that was implicitly created via direct or transactional
+// writes without an explicit CreateCollection call.
+func nwEncodeMinimalCollectionMetaV5(name string, docFormat uint64) []byte {
+	if docFormat != nwDocFormatBSON {
+		docFormat = nwDocFormatJSON
+	}
 	dst := binary.AppendUvarint(nil, 5) // version 5
 	dst = nwAppendString(dst, name)
-	dst = binary.AppendUvarint(dst, nwDocFormatJSON) // JSON default
-	dst = binary.AppendUvarint(dst, 1)               // RootStorageFast
-	dst = binary.AppendUvarint(dst, 1)               // RootStorageFast
-	dst = append(dst, 0, 0, 0)                       // 3 bools
-	dst = binary.AppendVarint(dst, 0)                // maxDocs
-	dst = binary.AppendVarint(dst, 0)                // maxBytes
-	dst = binary.AppendVarint(dst, 0)                // maxRootRuns
-	dst = append(dst, 0, 0)                          // 2 bools
-	dst = binary.AppendVarint(dst, 0)                // maxQueued
-	dst = binary.AppendUvarint(dst, 0)               // 0 indexes
-	dst = binary.AppendUvarint(dst, 0)               // 0 vector indexes
+	dst = binary.AppendUvarint(dst, docFormat) // JSON or BSON
+	dst = binary.AppendUvarint(dst, 1)         // RootStorageFast
+	dst = binary.AppendUvarint(dst, 1)         // RootStorageFast
+	dst = append(dst, 0, 0, 0)                 // 3 bools
+	dst = binary.AppendVarint(dst, 0)          // maxDocs
+	dst = binary.AppendVarint(dst, 0)          // maxBytes
+	dst = binary.AppendVarint(dst, 0)          // maxRootRuns
+	dst = append(dst, 0, 0)                    // 2 bools
+	dst = binary.AppendVarint(dst, 0)          // maxQueued
+	dst = binary.AppendUvarint(dst, 0)         // 0 indexes
+	dst = binary.AppendUvarint(dst, 0)         // 0 vector indexes
 	return dst
 }
 
@@ -1089,7 +1092,7 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 		wrote := false
 		if len(ids) > 0 {
 			if _, already := h.knownColls.Load(collName); !already {
-				created, err := ensureNativeCollectionMetaInTx(ctx, tx, collName)
+				created, err := ensureNativeCollectionMetaInTx(ctx, tx, collName, docFormat)
 				if err != nil {
 					_ = tx.Abort(ctx)
 					return nativewire.ClusterSubmitResult{}, err

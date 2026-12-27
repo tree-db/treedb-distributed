@@ -536,4 +536,28 @@ func TestNativeMVCCServer_UpdateBSONSet_OversizedRejectedBeforeCommit(t *testing
 	if err := bson.Unmarshal(docs[0], &got); err != nil || got.A != "short" || got.Big != "" {
 		t.Fatalf("original document corrupted: %+v err=%v", got, err)
 	}
+
+	// Implicitly created BSON collection MUST report DocumentFormatBSON via ListCollections!
+	metas, err := cli.ListCollections(ctx)
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+	foundBSON := false
+	for _, m := range metas {
+		if m.Name == "bson_lim" {
+			foundBSON = true
+			if m.Options.DocumentFormat != collections.DocumentFormatBSON {
+				t.Fatalf("implicitly created BSON collection reported format %v, want BSON", m.Options.DocumentFormat)
+			}
+		}
+	}
+	if !foundBSON {
+		t.Fatalf("ListCollections missing implicitly created bson_lim")
+	}
+
+	// ListCollections exceeding maxSectionBytes MUST return ErrResourceExhausted!
+	srv.maxSectionBytes = 8
+	if _, err := cli.ListCollections(ctx); err == nil {
+		t.Fatalf("expected oversized ListCollections to fail with ErrResourceExhausted")
+	}
 }

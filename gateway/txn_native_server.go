@@ -1187,7 +1187,13 @@ func (s *NativeMVCCServer) handleListCollections(
 		code, retry := nwErrorCodeFor(err)
 		return writeErr(hdr, code, retry, err.Error())
 	}
-	body := nwAppendSection(nil, nwSecCollectionMeta, 0, nwAppendByteVector(nil, metas...))
+	payload := nwAppendByteVector(nil, metas...)
+	totalFrameLen := nwFrameHeaderLenV1 + nwSectionEnvelopeLen(nwSecCollectionMeta, len(payload))
+	if len(payload) > s.effectiveMaxSectionBytes() || totalFrameLen > s.effectiveMaxFrameBytes() {
+		return writeErr(hdr, nwErrResourceExhausted, false,
+			fmt.Sprintf("list_collections response exceeds max frame/section size (%d > %d)", totalFrameLen, s.effectiveMaxFrameBytes()))
+	}
+	body := nwAppendSection(nil, nwSecCollectionMeta, 0, payload)
 	return writeClient(nwFrameHeader{
 		Type:      nwFrameResponse,
 		StreamID:  hdr.StreamID,
