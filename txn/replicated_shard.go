@@ -41,7 +41,8 @@ const (
 	replicatedTxn1PCRingKeyPrefix   = "\x00sys/txn_1pc_ring/"
 	replicatedTxn1PCRetention       = uint64(4096)
 
-	ambiguousProposeDrainTimeout = 30 * time.Second
+	ambiguousFenceAttemptTimeout = 2 * time.Second
+	ambiguousFenceRetryBackoff   = 20 * time.Millisecond
 
 	replicatedTxnAppliedRecordLen = 1 + 8 + 8 + 16 + hlc.EncodedBytesLen
 	replicatedTxnAppliedVersionV1 = byte(1)
@@ -545,7 +546,11 @@ type ReplicatedTxnStore struct {
 	nonce   string
 	propSeq atomic.Uint64
 
-	drainWG sync.WaitGroup
+	ambiguousFenceTimeout time.Duration // optional override for tests; defaults to ambiguousFenceAttemptTimeout
+	closed                atomic.Bool
+	closeOnce             sync.Once
+	closeCh               dst.Chan[struct{}]
+	drainWG               sync.WaitGroup
 }
 
 // NewReplicatedTxnStore constructs a node-wide ReplicatedTxnStore over cfg.DB.
@@ -579,6 +584,7 @@ func NewReplicatedTxnStore(cfg ReplicatedTxnStoreConfig) (*ReplicatedTxnStore, e
 		isLocalLeader:      cfg.IsLocalLeader,
 		rangeCaches:        make(map[string]*rangeReadCacheEntry),
 		nonce:              hex.EncodeToString(nonceBuf[:]),
+		closeCh:            dst.MakeChan[struct{}](w, 0),
 	}
 
 	st, err := NewIntentStore(IntentStoreConfig{
@@ -744,6 +750,21 @@ func (rs *ReplicatedTxnStore) WaitAmbiguousDrains() {
 	if rs == nil {
 		return
 	}
+	rs.drainWG.Wait()
+}
+
+// Close signals any active ambiguous-cancellation latch drains to stop and
+// waits for them to release their latches and exit cleanly.
+func (rs *ReplicatedTxnStore) Close() {
+	if rs == nil {
+		return
+	}
+	rs.closed.Store(true)
+	rs.closeOnce.Do(func() {
+		if rs.closeCh != (dst.Chan[struct{}]{}) {
+			rs.closeCh.Close()
+		}
+	})
 	rs.drainWG.Wait()
 }
 
@@ -2217,16 +2238,53 @@ func isDefinitePreSubmitProposeErr(err error) bool {
 		errors.Is(err, ErrLeaderTermChanged)
 }
 
+func (rs *ReplicatedTxnStore) isAmbiguousDrainResolved(
+	host *virtuallog.PartitionHost,
+	partID string,
+	validatedTerm uint64,
+) bool {
+	if rs.closed.Load() || host == nil || host.IsClosed() || host.IsRetired() {
+		return true
+	}
+	if validatedTerm > 0 {
+		if rs.isLocalLeader != nil {
+			if _, curTerm := rs.isLocalLeader(partID); curTerm > validatedTerm {
+				return true
+			}
+		}
+		if wm, err := host.Watermark(); err == nil && wm.Term > validatedTerm {
+			return true
+		}
+	} else if host.Role() != virtuallog.RolePrimary {
+		return true
+	}
+	return false
+}
+
+func (rs *ReplicatedTxnStore) sleepInterruptible(d time.Duration) bool {
+	timer := rs.world.NewTimer(d)
+	defer timer.Stop()
+	var stopped bool
+	dst.Select2(rs.world,
+		dst.OnRecv(rs.closeCh, func(_ struct{}, _ bool) { stopped = true }),
+		dst.OnRecv(timer.C, func(_ time.Time, _ bool) {}),
+	)
+	return !stopped
+}
+
 // releaseLatchAfterAmbiguousPropose transfers exclusive write latch ownership
-// to a bounded background drain when ProposeWithRangeCheck returns an ambiguous
+// to a background drain when ProposeWithRangeCheck returns an ambiguous
 // cancellation/deadline error after the proposal may have been enqueued into
-// Raft. Conflicting readers/writers stay fenced until either:
+// Raft. Conflicting readers/writers stay fenced (and may cancel their own
+// latch wait via ctx.Done) until one of the definitive proofs holds:
 //  1. A follow-up deterministic ReplicatedOpFence barrier applies in Raft FIFO
-//     order (proving any earlier enqueued proposal has already applied),
-//  2. Leadership/term changes or the range retires/closes (proving the
-//     ExpectedTerm-fenced proposal cannot violate this primary's ReadTSCache),
-//  3. Or the bounded drain timeout expires (in which case we MarkNotLeader so
-//     the next read/write re-primes ReadTSCache linearizably).
+//     order (proving any earlier enqueued proposal has already applied), OR
+//  2. The Raft term strictly advances past validatedTerm (proving the
+//     ExpectedTerm-fenced proposal can no longer apply), OR
+//  3. The PartitionHost closes/retires or ReplicatedTxnStore.Close is called.
+//
+// It NEVER releases the latch on a wall-clock timeout while the original
+// proposal can still apply in validatedTerm.
 func (rs *ReplicatedTxnStore) releaseLatchAfterAmbiguousPropose(
 	host *virtuallog.PartitionHost,
 	partID string,
@@ -2247,61 +2305,94 @@ func (rs *ReplicatedTxnStore) releaseLatchAfterAmbiguousPropose(
 		return
 	}
 	idemKey := rs.nextIdemKey("fence", TxnID{})
+	attemptTimeout := rs.ambiguousFenceTimeout
+	if attemptTimeout <= 0 {
+		attemptTimeout = ambiguousFenceAttemptTimeout
+	}
 	rs.drainWG.Add(1)
 	go func() {
 		defer rs.drainWG.Done()
 		defer guard.Release()
 
-		if host.IsClosed() || host.Role() != virtuallog.RolePrimary || host.IsRetired() {
-			return
-		}
-		if rs.isLocalLeader != nil {
-			isLead, curTerm := rs.isLocalLeader(partID)
-			if !isLead || (validatedTerm > 0 && curTerm > validatedTerm) {
+		for {
+			if rs.isAmbiguousDrainResolved(host, partID, validatedTerm) {
 				return
 			}
-		}
-
-		drainCtx, cancel := dst.WithTimeout(rs.world, context.Background(), ambiguousProposeDrainTimeout)
-		defer cancel()
-
-		// Cancel drainCtx promptly if host begins closing, retires, steps down,
-		// or advances past validatedTerm so host.Close() never blocks on
-		// appendMu waiting for a stalled proposal.
-		stopWatch := dst.MakeChan[struct{}](rs.world, 0)
-		var watchWG sync.WaitGroup
-		watchWG.Add(1)
-		go func() {
-			defer watchWG.Done()
-			ticker := rs.world.NewTicker(10 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				var stopped bool
-				dst.Select2(rs.world,
-					dst.OnRecv(stopWatch, func(_ struct{}, _ bool) { stopped = true }),
-					dst.OnRecv(ticker.C, func(_ time.Time, _ bool) {}),
-				)
-				if stopped {
+			// If we temporarily stepped down in the same validatedTerm, do NOT
+			// release early: keep polling until term > validatedTerm, host
+			// closes/retires, or leadership resumes so we can commit the fence.
+			if host.Role() != virtuallog.RolePrimary {
+				if !rs.sleepInterruptible(ambiguousFenceRetryBackoff) {
 					return
 				}
-				if host.IsClosed() || host.IsRetired() || host.Role() != virtuallog.RolePrimary {
-					cancel()
-					return
+				continue
+			}
+			if rs.isLocalLeader != nil {
+				if isLead, curTerm := rs.isLocalLeader(partID); !isLead {
+					if validatedTerm > 0 && curTerm > validatedTerm {
+						return
+					}
+					if !rs.sleepInterruptible(ambiguousFenceRetryBackoff) {
+						return
+					}
+					continue
 				}
-				if rs.isLocalLeader != nil {
-					if isLead, curTerm := rs.isLocalLeader(partID); !isLead || (validatedTerm > 0 && curTerm > validatedTerm) {
+			}
+
+			attemptCtx, cancel := dst.WithTimeout(rs.world, context.Background(), attemptTimeout)
+
+			// Cancel attemptCtx promptly if host begins closing, retires,
+			// advances past validatedTerm, or rs.Close() is called so
+			// host.Close() never blocks on appendMu waiting for a stalled proposal.
+			stopWatch := dst.MakeChan[struct{}](rs.world, 0)
+			var watchWG sync.WaitGroup
+			watchWG.Add(1)
+			go func() {
+				defer watchWG.Done()
+				ticker := rs.world.NewTicker(10 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					var stopped bool
+					dst.Select3(rs.world,
+						dst.OnRecv(stopWatch, func(_ struct{}, _ bool) { stopped = true }),
+						dst.OnRecv(rs.closeCh, func(_ struct{}, _ bool) { stopped = true; cancel() }),
+						dst.OnRecv(ticker.C, func(_ time.Time, _ bool) {}),
+					)
+					if stopped {
+						return
+					}
+					if rs.isAmbiguousDrainResolved(host, partID, validatedTerm) {
 						cancel()
 						return
 					}
 				}
-			}
-		}()
+			}()
 
-		_, perr := host.Propose(drainCtx, idemKey, fencePayload, nil)
-		stopWatch.Close()
-		watchWG.Wait()
-		if perr != nil && !isDefinitePreSubmitProposeErr(perr) && !host.IsClosed() {
-			rs.MarkNotLeader(partID)
+			res, perr := host.Propose(attemptCtx, idemKey, fencePayload, nil)
+			stopWatch.Close()
+			watchWG.Wait()
+			cancel()
+
+			if perr == nil {
+				if out, derr := decodeReplicatedOutcome(res.Response); derr == nil && out.Err != nil {
+					if errors.Is(DecodeTxnError(out.Err), ErrLeaderTermChanged) {
+						rs.MarkNotLeader(partID)
+					}
+				}
+				return
+			}
+			if errors.Is(perr, virtuallog.ErrClosed) ||
+				errors.Is(perr, virtuallog.ErrRangeRetired) ||
+				errors.Is(perr, virtuallog.ErrRangeEpochMismatch) ||
+				errors.Is(perr, ErrLeaderTermChanged) {
+				return
+			}
+			if rs.isAmbiguousDrainResolved(host, partID, validatedTerm) {
+				return
+			}
+			if !rs.sleepInterruptible(ambiguousFenceRetryBackoff) {
+				return
+			}
 		}
 	}()
 }

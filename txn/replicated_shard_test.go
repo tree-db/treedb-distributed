@@ -2368,6 +2368,133 @@ func TestReplicatedTxnStore_AmbiguousProposeCancellationKeepsLatchFenced(t *test
 		}
 		close(loglet.gateCh)
 	})
+
+	t.Run("latch_stays_held_past_fence_attempt_timeout_and_reader_cancels_cleanly", func(t *testing.T) {
+		ctx := context.Background()
+		db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-ambig-retry-cancel")))
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		const partID = "range-1"
+		var (
+			isLead  atomic.Bool
+			curTerm atomic.Uint64
+		)
+		isLead.Store(true)
+		curTerm.Store(1)
+		rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+			DB: db,
+			IsLocalLeader: func(pid string) (bool, uint64) {
+				return pid == partID && isLead.Load(), curTerm.Load()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewReplicatedTxnStore: %v", err)
+		}
+		// Force short per-attempt fence timeout so the drain retries multiple
+		// times while the proposal is still stalled in validatedTerm=1.
+		rs.ambiguousFenceTimeout = 25 * time.Millisecond
+		defer rs.Close()
+
+		loglet := &gatedAmbiguousLoglet{
+			memTestLoglet:  &memTestLoglet{partitionID: partID, epoch: 1},
+			gateCh:         make(chan struct{}),
+			firstEntered:   make(chan struct{}),
+			firstCommitted: make(chan struct{}),
+		}
+		loglet.gateFirst.Store(true)
+
+		host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID: partID,
+			OwnerID:     "node-1",
+			SharedDB:    db,
+			RangeBounds: &replication.RangeBounds{},
+			Loglet:      loglet,
+			ApplyFunc:   rs.Apply,
+		})
+		if err != nil {
+			t.Fatalf("OpenPartitionHost: %v", err)
+		}
+		defer func() { _ = host.Close() }()
+
+		key := []byte("k-retry-cancel")
+		if _, _, _, err := rs.ExecuteReadKey(ctx, host, nil, &TxnRecord{ID: TxnID{0x01}, Isolation: IsolationSerializable, ReadTS: rs.Clock().Now()}, key); err != nil {
+			t.Fatalf("prime ExecuteReadKey: %v", err)
+		}
+
+		writeTS := nextMVCCSafeTimestamp(rs.ReadTSCacheLowWater(partID))
+		writeCtx, cancelWrite := context.WithCancel(ctx)
+		writeDone := make(chan error, 1)
+		go func() {
+			_, werr := rs.ExecuteCommitSingleRange(writeCtx, host, nil,
+				&TxnRecord{ID: TxnID{0xE1}, AnchorKey: key, Isolation: IsolationSerializable, ReadTS: writeTS, CommitTS: writeTS},
+				[]WriteIntent{{TxnID: TxnID{0xE1}, AnchorKey: key, Key: key, Value: []byte("v-eventually"), Op: IntentPut}},
+				nil, nil, false)
+			writeDone <- werr
+		}()
+		<-loglet.firstEntered
+		cancelWrite()
+		if werr := <-writeDone; !errors.Is(werr, context.Canceled) {
+			t.Fatalf("ExecuteCommitSingleRange err = %v, want context.Canceled", werr)
+		}
+
+		// Wait past several 25ms per-attempt fence timeouts AND toggle temporary
+		// non-leader in the SAME validatedTerm=1: the latch MUST stay held!
+		isLead.Store(false)
+		time.Sleep(60 * time.Millisecond)
+		isLead.Store(true)
+		time.Sleep(60 * time.Millisecond)
+
+		// (a) A conflicting read with a short context timeout MUST unblock
+		// promptly with context.DeadlineExceeded (proving LatchManager is
+		// context-cancellable AND the latch is still held past attempt timeouts!).
+		readTS := nextMVCCSafeTimestamp(writeTS)
+		shortCtx, shortCancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		start := time.Now()
+		_, _, _, rerr := rs.ExecuteReadKey(shortCtx, host, nil,
+			&TxnRecord{ID: TxnID{0xE2}, Isolation: IsolationSerializable, ReadTS: readTS}, key)
+		elapsed := time.Since(start)
+		shortCancel()
+		if !errors.Is(rerr, context.DeadlineExceeded) {
+			t.Fatalf("conflicting read err = %v, want context.DeadlineExceeded", rerr)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("conflicting read took %s to honor 40ms context deadline", elapsed)
+		}
+
+		// Also verify multi-key AcquirePoints and AcquireSpan honor ctx cancellation cleanly.
+		ptsCtx, ptsCancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		if _, perr := rs.store.latches.AcquirePoints(ptsCtx, [][]byte{[]byte("a-other"), EncodeIntentKey(key)}, true); !errors.Is(perr, context.DeadlineExceeded) {
+			t.Fatalf("AcquirePoints err = %v, want context.DeadlineExceeded", perr)
+		}
+		ptsCancel()
+		// Ensure the non-conflicting partial key "a-other" was cleanly unlocked on cancel.
+		gOther, oerr := rs.store.latches.AcquirePoint(ctx, []byte("a-other"), true)
+		if oerr != nil {
+			t.Fatalf("partial latch leaked on AcquirePoints cancel: %v", oerr)
+		}
+		gOther.Release()
+
+		spanCtx, spanCancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		if _, serr := rs.store.latches.AcquireSpan(spanCtx, []byte(IntentKeyPrefix), prefixUpperBound([]byte(IntentKeyPrefix)), false); !errors.Is(serr, context.DeadlineExceeded) {
+			t.Fatalf("AcquireSpan err = %v, want context.DeadlineExceeded", serr)
+		}
+		spanCancel()
+
+		// (b) Now release the gate: the ambiguous proposal commits, the retry
+		// ReplicatedOpFence applies strictly after it, and a subsequent read
+		// observes "v-eventually"!
+		close(loglet.gateCh)
+		rs.WaitAmbiguousDrains()
+
+		val, found, _, rerr := rs.ExecuteReadKey(ctx, host, nil,
+			&TxnRecord{ID: TxnID{0xE3}, Isolation: IsolationSerializable, ReadTS: readTS}, key)
+		if rerr != nil || !found || !bytes.Equal(val, []byte("v-eventually")) {
+			t.Fatalf("post-drain ExecuteReadKey = (%q, %v, %v), want (v-eventually, true, nil)", val, found, rerr)
+		}
+	})
 }
 
 func TestReplicatedTxnStore_MergeCarriesRightReadFenceAcrossDifferentLeaders(t *testing.T) {
