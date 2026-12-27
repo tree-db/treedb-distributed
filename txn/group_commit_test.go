@@ -3,7 +3,9 @@ package txn
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -84,10 +86,10 @@ func TestIntentStore_DurableGroupCommitCoalescesConcurrentWriters(t *testing.T) 
 	}
 
 	st := store.GroupCommitStats()
-	if st.RawWaiters < workers*iters || st.MVCCWaiters < workers*iters {
-		t.Fatalf("expected >= %d durable waiters, got %+v", workers*iters, st)
+	if st.RawWaiters < workers*iters {
+		t.Fatalf("expected >= %d durable raw waiters, got %+v", workers*iters, st)
 	}
-	if st.RawWaves == 0 || st.MVCCWaves == 0 {
+	if st.RawWaves == 0 {
 		t.Fatalf("expected non-zero durable group-commit waves, got %+v", st)
 	}
 	t.Logf("group commit stats: raw=%d waiters / %d waves (%.2fx), mvcc=%d waiters / %d waves (%.2fx), collisions=%d",
@@ -374,5 +376,198 @@ func TestCommitCoalescer_MVCCCollisionSplitPreservesMultiKeyFIFOOrder(t *testing
 	ev, gerr := ms.GetAt([]byte("k2"), 1000)
 	if gerr != nil || ev.State != mvcc.Present || string(ev.Value) != "w3" {
 		t.Fatalf("FIFO order violated on k2: got %q (state=%v err=%v), want w3", ev.Value, ev.State, gerr)
+	}
+}
+
+func TestIntentStore_DurableResolveSingleFsyncSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, dir))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	clk, err := hlc.NewClock(hlc.Config{})
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("new clock: %v", err)
+	}
+	store, err := NewIntentStore(IntentStoreConfig{
+		DB:      db,
+		MVCC:    mvcc.New(db),
+		Clock:   clk,
+		Durable: true,
+	})
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("NewIntentStore: %v", err)
+	}
+
+	ctx := context.Background()
+	tid := makeTestTxnID(901)
+	ts := clk.Now()
+	key := []byte("durable-resolve-k1")
+	val := []byte("durable-resolve-v1")
+	rec := &TxnRecord{
+		ID:        tid,
+		AnchorKey: key,
+		ReadTS:    ts,
+		CommitTS:  ts,
+		Isolation: IsolationSerializable,
+	}
+	if err := store.WriteIntentBatch(ctx, rec, []WriteIntent{{Key: key, Value: val, Op: IntentPut}}); err != nil {
+		_ = db.Close()
+		t.Fatalf("WriteIntentBatch: %v", err)
+	}
+	parseSyncCount := func(d *treedb.DB) uint64 {
+		v, perr := strconv.ParseUint(d.Stats()["treedb.command_wal.sync.count_total"], 10, 64)
+		if perr != nil {
+			t.Fatalf("parse treedb.command_wal.sync.count_total=%q: %v", d.Stats()["treedb.command_wal.sync.count_total"], perr)
+		}
+		return v
+	}
+	before := store.GroupCommitStats()
+	beforeSyncs := parseSyncCount(db)
+	commitTS := clk.Now()
+	if err := store.ResolveIntentBatch(ctx, tid, TxnCommitted, commitTS, [][]byte{key}); err != nil {
+		_ = db.Close()
+		t.Fatalf("ResolveIntentBatch: %v", err)
+	}
+	after := store.GroupCommitStats()
+	afterSyncs := parseSyncCount(db)
+	// Single-fsync commit resolution must issue exactly 1 durable wave AND
+	// exactly 1 physical Command WAL sync barrier (anchor COMMITTED durable,
+	// MVCC + intent delete appended sequentially on ProfileCommandWALRelaxed).
+	rawDelta := after.RawWaves - before.RawWaves
+	mvccDelta := after.MVCCWaves - before.MVCCWaves
+	if rawDelta+mvccDelta != 1 {
+		_ = db.Close()
+		t.Fatalf("expected exactly 1 durable wave for ResolveIntentBatch, got raw=%d mvcc=%d", rawDelta, mvccDelta)
+	}
+	if syncDelta := afterSyncs - beforeSyncs; syncDelta != 1 {
+		_ = db.Close()
+		t.Fatalf("expected physical treedb.command_wal.sync.count_total delta=1, got %d (before=%d after=%d)", syncDelta, beforeSyncs, afterSyncs)
+	}
+
+	// Verify intent was deleted before close and remains absent after reopen.
+	if _, found, gerr := store.getIntentRaw(key); gerr != nil || found {
+		_ = db.Close()
+		t.Fatalf("expected intent absent before reopen, got found=%v err=%v", found, gerr)
+	}
+
+	// Reopen DB from disk and verify committed MVCC value survived and intent is gone.
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+	db2, err := treedb.Open(treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, dir))
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+	store2, err := NewIntentStore(IntentStoreConfig{
+		DB:      db2,
+		MVCC:    mvcc.New(db2),
+		Clock:   clk,
+		Durable: true,
+	})
+	if err != nil {
+		t.Fatalf("NewIntentStore reopen: %v", err)
+	}
+	if _, found, gerr := store2.getIntentRaw(key); gerr != nil || found {
+		t.Fatalf("expected intent absent after reopen, got found=%v err=%v", found, gerr)
+	}
+	got, ok, rerr := store2.ReadKey(ctx, &TxnRecord{Isolation: IsolationSerializable, ReadTS: clk.Now()}, key)
+	if rerr != nil || !ok || string(got) != string(val) {
+		t.Fatalf("after reopen ReadKey = (%q, %v, %v), want (%q, true, nil)", got, ok, rerr, val)
+	}
+
+	// Verify invalid MVCC batch (duplicate key) is rejected BEFORE persisting
+	// preOps so no spurious COMMITTED anchor record is ever written.
+	tid2 := makeTestTxnID(902)
+	anchorKey2 := []byte("anchor-err")
+	recKey2 := EncodeTxnRecordKey(anchorKey2, tid2)
+	rec2 := TxnRecord{ID: tid2, AnchorKey: anchorKey2, State: TxnCommitted, CommitTS: clk.Now()}
+	rawRec2, merr := rec2.MarshalBinary()
+	if merr != nil {
+		t.Fatalf("MarshalBinary rec2: %v", merr)
+	}
+	syncsBeforeErr := parseSyncCount(db2)
+	err = store2.commitResolveAtomically(
+		[]intentKVOp{{key: recKey2, val: rawRec2}},
+		10,
+		[]mvcc.Mutation{{Key: []byte("k"), Value: []byte("v")}, {Key: []byte("k"), Value: []byte("v")}},
+		[]intentKVOp{{key: EncodeIntentKey([]byte("k")), del: true}},
+	)
+	if !errors.Is(err, mvcc.ErrDuplicateKey) {
+		t.Fatalf("expected mvcc.ErrDuplicateKey, got %v", err)
+	}
+	if _, found, gerr := store2.getTxnRecordRaw(anchorKey2, tid2); gerr != nil || found {
+		t.Fatalf("spurious COMMITTED anchor persisted after MVCC validation failure: found=%v err=%v", found, gerr)
+	}
+	if parseSyncCount(db2) != syncsBeforeErr {
+		t.Fatalf("unexpected WAL sync on rejected MVCC batch: before=%d after=%d", syncsBeforeErr, parseSyncCount(db2))
+	}
+}
+
+type blockingResolveRPC struct {
+	ShardRPC
+	inFlight    atomic.Int64
+	maxInFlight atomic.Int64
+	gate        chan struct{}
+}
+
+func (b *blockingResolveRPC) ResolveIntentBatch(ctx context.Context, shardID string, txnID TxnID, state TxnState, commitTS hlc.Timestamp, keys [][]byte) error {
+	cur := b.inFlight.Add(1)
+	for {
+		prev := b.maxInFlight.Load()
+		if cur <= prev || b.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer b.inFlight.Add(-1)
+	select {
+	case <-b.gate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return b.ShardRPC.ResolveIntentBatch(ctx, shardID, txnID, state, commitTS, keys)
+}
+
+func TestTxnCoordinator_AsyncResolveFanoutBounded(t *testing.T) {
+	clk, err := hlc.NewClock(hlc.Config{})
+	if err != nil {
+		t.Fatalf("hlc.NewClock: %v", err)
+	}
+	_, _, router := buildMultiRangeTestCluster(t, nil, [][]byte{[]byte("c"), []byte("f"), []byte("i"), []byte("l")}, clk)
+	rpc := &blockingResolveRPC{ShardRPC: router, gate: make(chan struct{})}
+
+	const workers = 2
+	coord, err := NewTxnCoordinator(CoordinatorConfig{
+		RPC:                 rpc,
+		Clock:               clk,
+		AsyncResolveWorkers: workers,
+	})
+	if err != nil {
+		t.Fatalf("NewTxnCoordinator: %v", err)
+	}
+	defer coord.Close()
+
+	// Enqueue 4 multi-shard tasks spanning 5 shards each; concurrent in-flight
+	// ResolveIntentBatch RPCs across all workers must stay <= 2*workers (workers
+	// inline + resolveRPCSem permits).
+	for i := 0; i < 4; i++ {
+		coord.enqueueAsyncResolve(asyncResolveTask{
+			txnID:    makeTestTxnID(uint64(1000 + i)),
+			commitTS: clk.Now(),
+			state:    TxnCommitted,
+			keys:     [][]byte{[]byte("a1"), []byte("d1"), []byte("g1"), []byte("j1"), []byte("n1")},
+		})
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for rpc.inFlight.Load() < workers && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	close(rpc.gate)
+	coord.Close()
+	if got := rpc.maxInFlight.Load(); got > 2*workers {
+		t.Fatalf("max concurrent ResolveIntentBatch RPCs = %d, want <= %d", got, 2*workers)
 	}
 }

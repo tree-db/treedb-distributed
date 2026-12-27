@@ -83,10 +83,11 @@ type TxnCoordinator struct {
 	refreshRPCs          atomic.Int64
 	serializationAborts  atomic.Int64
 
-	resolveMu dst.Mutex
-	resolveCh dst.Chan[asyncResolveTask]
-	closed    bool
-	workerWG  dst.WaitGroup
+	resolveMu     dst.Mutex
+	resolveCh     dst.Chan[asyncResolveTask]
+	resolveRPCSem dst.Chan[struct{}] // caps concurrent participant ResolveIntentBatch fan-out across all workers
+	closed        bool
+	workerWG      dst.WaitGroup
 }
 
 // NewTxnCoordinator validates cfg and starts the bounded async resolver pool.
@@ -155,6 +156,7 @@ func NewTxnCoordinator(cfg CoordinatorConfig) (*TxnCoordinator, error) {
 		maxCommitBumps: maxBumps,
 		idNonce:        nonce,
 		resolveCh:      dst.MakeChan[asyncResolveTask](w, qsize),
+		resolveRPCSem:  dst.MakeChan[struct{}](w, workers),
 	}
 
 	for i := 0; i < workers; i++ {
@@ -264,8 +266,31 @@ func (c *TxnCoordinator) executeResolveTask(ctx context.Context, task asyncResol
 		sids = append(sids, sid)
 	}
 	sort.Strings(sids)
-	for _, sid := range sids {
-		_ = c.rpc.ResolveIntentBatch(ctx, sid, task.txnID, resolvedState, resolvedCommitTS, byShard[sid])
+	if len(sids) == 1 {
+		_ = c.rpc.ResolveIntentBatch(ctx, sids[0], task.txnID, resolvedState, resolvedCommitTS, byShard[sids[0]])
+	} else if len(sids) > 1 {
+		// Execute the first shard inline on the current worker (which already
+		// holds 1 worker slot) and bound additional sibling shard fan-out
+		// through the coordinator-wide resolveRPCSem (non-blocking TrySend so
+		// total concurrent ResolveIntentBatch RPCs across all workers stay
+		// bounded without deadlocking when all workers fan out simultaneously).
+		var wg dst.WaitGroup
+		for _, sid := range sids[1:] {
+			if c.resolveRPCSem.TrySend(struct{}{}) {
+				sid := sid
+				keys := byShard[sid]
+				wg.Add(1)
+				c.world.Go(func() {
+					defer wg.Done()
+					defer func() { _, _ = c.resolveRPCSem.Recv() }()
+					_ = c.rpc.ResolveIntentBatch(ctx, sid, task.txnID, resolvedState, resolvedCommitTS, keys)
+				})
+			} else {
+				_ = c.rpc.ResolveIntentBatch(ctx, sid, task.txnID, resolvedState, resolvedCommitTS, byShard[sid])
+			}
+		}
+		_ = c.rpc.ResolveIntentBatch(ctx, sids[0], task.txnID, resolvedState, resolvedCommitTS, byShard[sids[0]])
+		wg.Wait()
 	}
 	c.asyncResolved.Add(1)
 }
