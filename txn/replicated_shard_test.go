@@ -1948,3 +1948,104 @@ func TestReplicatedTxnStore_Committed1PCRetrySurvivesRangeSplitBounds(t *testing
 		t.Fatalf("new uncommitted post-split txn err = %v, want ErrOutOfRangeBounds", err)
 	}
 }
+
+func TestReplicatedTxnStore_SplitReadTSCacheMergesExistingChildCache(t *testing.T) {
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-split-cache")))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{DB: db})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore: %v", err)
+	}
+
+	parent := rs.getOrCreateCacheEntry("range-1").cache
+	child := rs.getOrCreateCacheEntry("range-2").cache
+
+	t1 := hlc.Timestamp{WallTime: 100}
+	t2 := hlc.Timestamp{WallTime: 200}
+	t3 := hlc.Timestamp{WallTime: 300}
+	txA := TxnID{0x0A}
+	txB := TxnID{0x0B}
+
+	parent.RaiseLowWater(t1)
+	parent.RecordPoint([]byte("k-parent"), t3, txA)
+	parent.RecordPoint([]byte("k-shared"), t2, txA)
+	parent.RecordSpan([]byte("a"), []byte("d"), t3, txA)
+
+	child.RecordPoint([]byte("k-child"), t3, txB)
+	child.RecordPoint([]byte("k-shared"), t2, txB)
+	child.RecordSpan([]byte("m"), []byte("z"), t2, txB)
+
+	rs.SplitReadTSCache("range-1", "range-2")
+
+	if got := child.LowWater(); got != t1 {
+		t.Fatalf("child LowWater = %s, want %s", got, t1)
+	}
+	if got := child.MaxReadExcluding([]byte("k-parent"), TxnID{}); got != t3 {
+		t.Fatalf("child lost parent point fence: got %s, want %s", got, t3)
+	}
+	if got := child.MaxReadExcluding([]byte("k-child"), TxnID{}); got != t3 {
+		t.Fatalf("child lost own point fence: got %s, want %s", got, t3)
+	}
+	// Two distinct txns read k-shared at t2, so excluding txA must still report t2.
+	if got := child.MaxReadExcluding([]byte("k-shared"), txA); got != t2 {
+		t.Fatalf("child k-shared excl txA = %s, want %s", got, t2)
+	}
+	if got := child.MaxReadExcluding([]byte("b"), TxnID{}); got != t3 {
+		t.Fatalf("child lost parent span fence: got %s, want %s", got, t3)
+	}
+	if got := child.MaxReadExcluding([]byte("n"), TxnID{}); got != t2 {
+		t.Fatalf("child lost own span fence: got %s, want %s", got, t2)
+	}
+}
+
+func TestReplicatedTxnStore_ClockUpdateErrorRejectedBeforeReadProtection(t *testing.T) {
+	ctx := context.Background()
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-clock-err")))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	const partID = "range-1"
+	rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB: db,
+		IsLocalLeader: func(pid string) (bool, uint64) {
+			return pid == partID, 1
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore: %v", err)
+	}
+	host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "node-1",
+		SharedDB:    db,
+		RangeBounds: &replication.RangeBounds{},
+		Loglet:      &memTestLoglet{partitionID: partID, epoch: 1},
+		ApplyFunc:   rs.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost: %v", err)
+	}
+	defer func() { _ = host.Close() }()
+
+	base := rs.Clock().Now()
+	futureTS := hlc.Timestamp{WallTime: base.WallTime + int64(24*time.Hour)}
+	rec := &TxnRecord{ID: TxnID{0xCC, 0x01}, Isolation: IsolationSerializable, ReadTS: futureTS}
+
+	if _, _, _, err := rs.ExecuteReadKey(ctx, host, nil, rec, []byte("k1")); err == nil {
+		t.Fatalf("expected ExecuteReadKey to reject far-future ReadTS")
+	}
+	if _, _, _, err := rs.ExecuteScanSpanPage(ctx, host, nil, rec, []byte("a"), []byte("z"), 1024); err == nil {
+		t.Fatalf("expected ExecuteScanSpanPage to reject far-future ReadTS")
+	}
+	if err := rs.ExecuteRefreshReadSpans(ctx, host, nil, rec.ID, base, futureTS, [][]byte{[]byte("k1")}, nil); err == nil {
+		t.Fatalf("expected ExecuteRefreshReadSpans to reject far-future CommitTS")
+	}
+	cache := rs.getOrCreateCacheEntry(partID).cache
+	if got := cache.MaxReadExcluding([]byte("k1"), TxnID{}); !got.Less(futureTS) {
+		t.Fatalf("rejected future timestamp leaked into ReadTSCache: got %s >= %s", got, futureTS)
+	}
+}

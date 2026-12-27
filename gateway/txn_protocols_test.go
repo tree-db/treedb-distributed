@@ -1412,5 +1412,108 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 		if res := c.SimpleQuery(`DELETE FROM fk_parents WHERE id = 20`); res.err != nil {
 			t.Fatalf("expected DELETE unreferenced parent 20 to succeed: %v", res.err)
 		}
+
+		// 9. Unsupported SELECT projections return 0A000.
+		for _, q := range []string{
+			`SELECT COUNT(*) FROM multi_chk`,
+			`SELECT id AS alias FROM multi_chk`,
+			`SELECT qty + 1 FROM multi_chk`,
+			`SELECT *, id FROM multi_chk`,
+		} {
+			if res := c.SimpleQuery(q); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+				t.Fatalf("expected 0A000 for %q, got: %+v", q, res)
+			}
+		}
+
+		// 10. Non-PK WHERE predicates use typed equality and validate literal syntax.
+		if res := c.SimpleQuery(`CREATE TABLE typed_where (id TEXT PRIMARY KEY, qty INT, flag BOOL, amt NUMERIC)`); res.err != nil {
+			t.Fatalf("CREATE TABLE typed_where: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO typed_where (id, qty, flag, amt) VALUES ('a', 01, TRUE, 1.0)`); res.err != nil {
+			t.Fatalf("INSERT typed_where: %v", res.err)
+		}
+		for _, q := range []string{
+			`SELECT id FROM typed_where WHERE qty = 01`,
+			`SELECT id FROM typed_where WHERE qty = +1`,
+			`SELECT id FROM typed_where WHERE flag = TRUE`,
+			`SELECT id FROM typed_where WHERE amt = 1.00`,
+		} {
+			if res := c.SimpleQuery(q); res.err != nil || len(res.rows) != 1 || res.rows[0][0] != "a" {
+				t.Fatalf("expected row ['a'] for %q, got: %+v", q, res)
+			}
+		}
+		if res := c.SimpleQuery(`SELECT id FROM typed_where WHERE qty = 'bad'`); res.err == nil || !strings.Contains(res.err.Error(), "22P02") {
+			t.Fatalf("expected 22P02 for invalid typed WHERE literal, got: %+v", res)
+		}
+
+		// 11. Reverse FK check normalizes schema-qualified parent names (public.t vs t).
+		if res := c.SimpleQuery(`CREATE TABLE public.fk_pub_parents (id INT PRIMARY KEY)`); res.err != nil {
+			t.Fatalf("CREATE TABLE public.fk_pub_parents: %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE fk_pub_children (id INT PRIMARY KEY, pid INT REFERENCES fk_pub_parents(id))`); res.err != nil {
+			t.Fatalf("CREATE TABLE fk_pub_children: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO public.fk_pub_parents (id) VALUES (1)`); res.err != nil {
+			t.Fatalf("INSERT fk_pub_parents: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO fk_pub_children (id, pid) VALUES (1, 1)`); res.err != nil {
+			t.Fatalf("INSERT fk_pub_children: %v", res.err)
+		}
+		if res := c.SimpleQuery(`DELETE FROM public.fk_pub_parents WHERE id = 1`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for DELETE public.fk_pub_parents referenced via unqualified FK, got: %+v", res)
+		}
+
+		// 12. Floating-point CHECK evaluates NaN via typed comparator (does not skip).
+		if res := c.SimpleQuery(`CREATE TABLE nan_chk (id TEXT PRIMARY KEY, v DOUBLE PRECISION CHECK (v = 0))`); res.err != nil {
+			t.Fatalf("CREATE TABLE nan_chk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO nan_chk (id, v) VALUES ('n', 'NaN')`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for NaN failing CHECK (v = 0), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO nan_chk (id, v) VALUES ('z', 0)`); res.err != nil {
+			t.Fatalf("expected 0 to satisfy CHECK (v = 0): %v", res.err)
+		}
+
+		// 13. CREATE TABLE CHECK literal containing '(' preserves literal text.
+		if res := c.SimpleQuery(`CREATE TABLE paren_chk (id TEXT PRIMARY KEY, v TEXT CHECK (v = '('))`); res.err != nil {
+			t.Fatalf("CREATE TABLE paren_chk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO paren_chk (id, v) VALUES ('bad', '')`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for '' failing CHECK (v = '('), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO paren_chk (id, v) VALUES ('ok', '(')`); res.err != nil {
+			t.Fatalf("expected '(' to satisfy CHECK (v = '('): %v", res.err)
+		}
+
+		// 14. Scaled NUMERIC(10, 2) primary keys are rejected with 0A000.
+		if res := c.SimpleQuery(`CREATE TABLE scaled_pk (id NUMERIC(10, 2) PRIMARY KEY, v TEXT)`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for NUMERIC(10, 2) PRIMARY KEY, got: %+v", res)
+		}
+
+		// 15. Under SI (REPEATABLE READ), concurrent child insert and parent delete cannot both commit.
+		if res := c.SimpleQuery(`INSERT INTO fk_parents (id) VALUES (30)`); res.err != nil {
+			t.Fatalf("INSERT fk_parents(30): %v", res.err)
+		}
+		si1 := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = si1.Close() }()
+		si2 := dialPGTest(t, ln.Addr().String())
+		defer func() { _ = si2.Close() }()
+		if res := si1.SimpleQuery(`BEGIN ISOLATION LEVEL REPEATABLE READ`); res.err != nil {
+			t.Fatalf("si1 BEGIN: %v", res.err)
+		}
+		if res := si2.SimpleQuery(`BEGIN ISOLATION LEVEL REPEATABLE READ`); res.err != nil {
+			t.Fatalf("si2 BEGIN: %v", res.err)
+		}
+		if res := si1.SimpleQuery(`INSERT INTO fk_children (id, pid) VALUES (30, 30)`); res.err != nil {
+			t.Fatalf("si1 INSERT child: %v", res.err)
+		}
+		if res := si2.SimpleQuery(`DELETE FROM fk_parents WHERE id = 30`); res.err != nil {
+			t.Fatalf("si2 DELETE parent: %v", res.err)
+		}
+		c1Err := si1.SimpleQuery(`COMMIT`).err
+		c2Err := si2.SimpleQuery(`COMMIT`).err
+		if c1Err == nil && c2Err == nil {
+			t.Fatalf("expected fenced SI FK checks to prevent concurrent child insert + parent delete from both committing")
+		}
 	})
 }

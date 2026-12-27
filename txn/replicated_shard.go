@@ -366,6 +366,119 @@ func (c *ReadTSCache) LowWater() hlc.Timestamp {
 	return lw
 }
 
+// MergeFrom merges all low-water, point, and span entries from other into c
+// without dropping any existing read fences in c. It snapshots other before
+// locking c so concurrent merges cannot deadlock.
+func (c *ReadTSCache) MergeFrom(other *ReadTSCache) {
+	if c == nil || other == nil || c == other {
+		return
+	}
+	c.mergeFromSnapshot(other.Clone())
+}
+
+func (c *ReadTSCache) mergeFromSnapshot(src *ReadTSCache) {
+	if c == nil || src == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lowWater.Less(src.lowWater) {
+		c.lowWater = src.lowWater
+	}
+	for k, pe := range src.points {
+		if !c.lowWater.Less(pe.ts) {
+			continue
+		}
+		cur, ok := c.points[k]
+		if !ok {
+			if len(c.points) >= maxReadTSCacheEntries {
+				c.evictPointsLocked()
+				if !c.lowWater.Less(pe.ts) {
+					continue
+				}
+			}
+			c.points[k] = pe
+			continue
+		}
+		switch cmp := cur.ts.Compare(pe.ts); {
+		case cmp < 0:
+			prev := cur.ts
+			if cur.soleTxn == pe.soleTxn && !cur.hasMulti && !pe.hasMulti {
+				prev = pe.prevTS
+				if prev.Less(cur.prevTS) {
+					prev = cur.prevTS
+				}
+			} else if prev.Less(pe.prevTS) {
+				prev = pe.prevTS
+			}
+			merged := pe
+			merged.prevTS = prev
+			if pe.soleTxn != cur.soleTxn || cur.hasMulti {
+				merged.hasMulti = pe.hasMulti || (cur.hasMulti && !cur.ts.Less(pe.ts))
+			}
+			c.points[k] = merged
+		case cmp == 0:
+			if cur.soleTxn != pe.soleTxn || cur.hasMulti || pe.hasMulti {
+				cur.soleTxn = TxnID{}
+				cur.hasMulti = true
+			}
+			if cur.prevTS.Less(pe.prevTS) {
+				cur.prevTS = pe.prevTS
+			}
+			c.points[k] = cur
+		default:
+			if cur.soleTxn != pe.soleTxn || pe.hasMulti {
+				if cur.prevTS.Less(pe.ts) {
+					cur.prevTS = pe.ts
+				}
+			} else if cur.prevTS.Less(pe.prevTS) {
+				cur.prevTS = pe.prevTS
+			}
+			c.points[k] = cur
+		}
+	}
+	for _, sp := range src.spans {
+		if !c.lowWater.Less(sp.ts) {
+			continue
+		}
+		merged := false
+		for i := range c.spans {
+			cur := &c.spans[i]
+			if bytes.Equal(cur.start, sp.start) && bytes.Equal(cur.end, sp.end) {
+				switch cmp := cur.ts.Compare(sp.ts); {
+				case cmp < 0:
+					cur.ts = sp.ts
+					cur.soleTxn = sp.soleTxn
+				case cmp == 0 && cur.soleTxn != sp.soleTxn:
+					cur.soleTxn = TxnID{}
+				}
+				merged = true
+				break
+			}
+		}
+		if merged {
+			continue
+		}
+		if len(c.spans) >= maxReadTSSpanEntries {
+			for _, existing := range c.spans {
+				if c.lowWater.Less(existing.ts) {
+					c.lowWater = existing.ts
+				}
+			}
+			c.spans = c.spans[:0]
+			if !c.lowWater.Less(sp.ts) {
+				continue
+			}
+		}
+		c.spans = append(c.spans, readTSSpanEntry{
+			start:   bytes.Clone(sp.start),
+			end:     bytes.Clone(sp.end),
+			ts:      sp.ts,
+			soleTxn: sp.soleTxn,
+		})
+	}
+}
+
 // ReplicatedTxnStoreConfig configures a node-wide ReplicatedTxnStore mounted
 // over a RangeManager's SharedDB.
 type ReplicatedTxnStoreConfig struct {
@@ -539,7 +652,7 @@ func (rs *ReplicatedTxnStore) SplitReadTSCache(parentPartID, rightPartID string)
 	}
 	cloned := parent.cache.Clone()
 	if existing := rs.rangeCaches[rightPartID]; existing != nil {
-		existing.cache.RaiseLowWater(cloned.LowWater())
+		existing.cache.mergeFromSnapshot(cloned)
 		return
 	}
 	rs.rangeCaches[rightPartID] = &rangeReadCacheEntry{
@@ -1893,8 +2006,8 @@ func (rs *ReplicatedTxnStore) ExecuteReadKey(
 	}
 	if eff.ReadTS.IsZero() {
 		eff.ReadTS = rs.clock.Now()
-	} else {
-		_, _ = rs.clock.Update(eff.ReadTS)
+	} else if _, err := rs.clock.Update(eff.ReadTS); err != nil {
+		return nil, false, hlc.Timestamp{}, err
 	}
 	readMVCC, err := eff.ReadTS.ToMVCCUint64()
 	if err != nil {
@@ -2067,8 +2180,8 @@ func (rs *ReplicatedTxnStore) ExecuteScanSpanPage(
 	}
 	if eff.ReadTS.IsZero() {
 		eff.ReadTS = rs.clock.Now()
-	} else {
-		_, _ = rs.clock.Update(eff.ReadTS)
+	} else if _, err := rs.clock.Update(eff.ReadTS); err != nil {
+		return nil, nil, false, err
 	}
 	readMVCC, err := eff.ReadTS.ToMVCCUint64()
 	if err != nil {
@@ -2331,7 +2444,9 @@ func (rs *ReplicatedTxnStore) ExecuteRefreshReadSpans(
 	if !readTS.Less(commitTS) {
 		return nil
 	}
-	_, _ = rs.clock.Update(commitTS)
+	if _, err := rs.clock.Update(commitTS); err != nil {
+		return err
+	}
 	readMVCC, err := readTS.ToMVCCUint64()
 	if err != nil {
 		return err

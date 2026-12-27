@@ -667,6 +667,17 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 	outCols := sel.cols
 	if len(outCols) == 1 && outCols[0] == "*" {
 		outCols = def.Columns
+	} else {
+		for _, proj := range outCols {
+			if !slices.ContainsFunc(def.Columns, func(col string) bool {
+				return strings.EqualFold(col, proj)
+			}) {
+				return nil, &tdbsql.SQLStateError{
+					Code:    pgwire.SQLStateFeatureNotSupported,
+					Message: fmt.Sprintf("unsupported SELECT projection %q on table %q", proj, def.Name),
+				}
+			}
+		}
 	}
 	for _, term := range sel.orderBy {
 		if !slices.ContainsFunc(def.Columns, func(col string) bool {
@@ -709,6 +720,20 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 			matched = append(matched, row)
 		}
 	} else {
+		whereColLower := strings.ToLower(sel.whereCol)
+		whereColType := sqlColType(def, whereColLower)
+		if sel.whereCol != "" {
+			if whereColType == "int" {
+				if _, cerr := canonicalizeUniqueIndexValue(whereColLower, "int", sel.whereVal); cerr != nil {
+					if _, rank := parseNumericRank(sel.whereVal); rank == 0 {
+						whereColType = "numeric"
+					}
+				}
+			}
+			if _, verr := validateColumnValue(whereColLower, whereColType, sel.whereVal); verr != nil {
+				return nil, mapTxnErrToSQLState(verr)
+			}
+		}
 		prefix := sqlTablePrefix(def.Name)
 		entries, serr := tx.Scan(ctx, prefix, sqlPrefixUpper(prefix))
 		if serr != nil {
@@ -720,8 +745,15 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 				return nil, uerr
 			}
 			if sel.whereCol != "" {
-				ptr, present := row[strings.ToLower(sel.whereCol)]
-				if !present || ptr == nil || *ptr != sel.whereVal {
+				ptr, present := row[whereColLower]
+				if !present || ptr == nil {
+					continue
+				}
+				eq, eqErr := sqlValuesEqualTyped(whereColLower, whereColType, *ptr, sel.whereVal)
+				if eqErr != nil {
+					return nil, mapTxnErrToSQLState(eqErr)
+				}
+				if !eq {
 					continue
 				}
 			}
@@ -1743,7 +1775,7 @@ func (c *distributedSQLConn) enforceForeignKeysOnWrite(ctx context.Context, tx *
 			if nerr != nil {
 				return nerr
 			}
-			_, found, gerr := tx.Get(ctx, sqlRowKey(parentDef.Name, parentPK))
+			_, found, gerr := tx.GetFenced(ctx, sqlRowKey(parentDef.Name, parentPK))
 			if gerr != nil {
 				return gerr
 			}
@@ -1756,7 +1788,7 @@ func (c *distributedSQLConn) enforceForeignKeysOnWrite(ctx context.Context, tx *
 			continue
 		}
 		prefix := sqlTablePrefix(parentDef.Name)
-		entries, serr := tx.Scan(ctx, prefix, sqlPrefixUpper(prefix))
+		entries, serr := tx.ScanFenced(ctx, prefix, sqlPrefixUpper(prefix))
 		if serr != nil {
 			return serr
 		}
@@ -1799,8 +1831,9 @@ func (c *distributedSQLConn) enforceForeignKeysOnWrite(ctx context.Context, tx *
 }
 
 func (c *distributedSQLConn) enforceNoReferencingChildren(ctx context.Context, tx *txn.CoordinatorTx, parentDef *sqlTableDef, oldRow, newRow map[string]*string, isDelete bool) error {
+	parentNames := normalizeSchemaLookupNames(parentDef.Name)
 	schemaPrefix := []byte("sys/sql/schema/")
-	schemaEntries, serr := tx.Scan(ctx, schemaPrefix, sqlPrefixUpper(schemaPrefix))
+	schemaEntries, serr := tx.ScanFenced(ctx, schemaPrefix, sqlPrefixUpper(schemaPrefix))
 	if serr != nil {
 		return serr
 	}
@@ -1810,7 +1843,14 @@ func (c *distributedSQLConn) enforceNoReferencingChildren(ctx context.Context, t
 			continue
 		}
 		for _, fk := range childDef.ForeignKeys {
-			if !strings.EqualFold(fk.RefTable, parentDef.Name) {
+			matchesParent := false
+			for _, refCandidate := range normalizeSchemaLookupNames(fk.RefTable) {
+				if slices.Contains(parentNames, refCandidate) {
+					matchesParent = true
+					break
+				}
+			}
+			if !matchesParent {
 				continue
 			}
 			refCols := fk.RefColumns
@@ -1853,7 +1893,7 @@ func (c *distributedSQLConn) enforceNoReferencingChildren(ctx context.Context, t
 				continue
 			}
 			childPrefix := sqlTablePrefix(childDef.Name)
-			childRows, cerr := tx.Scan(ctx, childPrefix, sqlPrefixUpper(childPrefix))
+			childRows, cerr := tx.ScanFenced(ctx, childPrefix, sqlPrefixUpper(childPrefix))
 			if cerr != nil {
 				return cerr
 			}
@@ -2473,14 +2513,23 @@ func enforceTableChecks(def *sqlTableDef, row map[string]*string) error {
 					Message: fmt.Sprintf("invalid input syntax for floating-point column %q", colLower),
 				}
 			}
-			if math.IsNaN(af) || math.IsNaN(bf) {
-				continue
-			}
-			switch {
-			case af < bf:
-				cmp = -1
-			case af > bf:
-				cmp = 1
+			aNaN, bNaN := math.IsNaN(af), math.IsNaN(bf)
+			if aNaN || bNaN {
+				switch {
+				case aNaN && bNaN:
+					cmp = 0
+				case aNaN:
+					cmp = 1
+				default:
+					cmp = -1
+				}
+			} else {
+				switch {
+				case af < bf:
+					cmp = -1
+				case af > bf:
+					cmp = 1
+				}
 			}
 		case "numeric", "numeric_scaled":
 			ar, aRank := parseNumericRank(*ptr)
@@ -2550,12 +2599,15 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 		return nil, false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed CREATE TABLE"}
 	}
 	rawOpenIdx, rawCloseIdx, _ := findCreateTableBody(commentStripped)
+	if rawOpenIdx < 0 || rawCloseIdx <= rawOpenIdx {
+		return nil, false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed CREATE TABLE"}
+	}
 	ifNotExists := hasTokenSeq(sqlUpperWordTokens(sanitized[:openIdx]), "IF", "NOT", "EXISTS")
 	body := sanitized[openIdx+1 : closeIdx]
 	sanitizedParts := splitTopLevelCommas(body)
-	var rawParts []string
-	if rawOpenIdx >= 0 && rawCloseIdx > rawOpenIdx {
-		rawParts = splitTopLevelCommas(commentStripped[rawOpenIdx+1 : rawCloseIdx])
+	rawParts := splitTopLevelCommas(commentStripped[rawOpenIdx+1 : rawCloseIdx])
+	if len(rawParts) != len(sanitizedParts) {
+		return nil, false, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed CREATE TABLE"}
 	}
 	var cols []string
 	colTypes := make(map[string]string)
@@ -2569,10 +2621,7 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 		if clean == "" {
 			continue
 		}
-		rawClean := clean
-		if partIdx < len(rawParts) {
-			rawClean = strings.TrimSpace(rawParts[partIdx])
-		}
+		rawClean := strings.TrimSpace(rawParts[partIdx])
 		if clean[0] != '"' {
 			lead := strings.ToUpper(leadingIdentWord(clean))
 			switch lead {
@@ -2663,6 +2712,12 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 	}
 	if pk == "" {
 		pk = cols[0]
+	}
+	if colTypes[pk] == "numeric_scaled" {
+		return nil, false, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("PRIMARY KEY column %q of scaled numeric type is not supported in distributed SQL", pk),
+		}
 	}
 	for _, chk := range checks {
 		if !slices.Contains(cols, chk.Column) {
