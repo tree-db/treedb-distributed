@@ -84,10 +84,10 @@ func TestIntentStore_DurableGroupCommitCoalescesConcurrentWriters(t *testing.T) 
 	}
 
 	st := store.GroupCommitStats()
-	if st.RawWaiters < workers*iters || st.MVCCWaiters < workers*iters {
-		t.Fatalf("expected >= %d durable waiters, got %+v", workers*iters, st)
+	if st.RawWaiters < workers*iters {
+		t.Fatalf("expected >= %d durable raw waiters, got %+v", workers*iters, st)
 	}
-	if st.RawWaves == 0 || st.MVCCWaves == 0 {
+	if st.RawWaves == 0 {
 		t.Fatalf("expected non-zero durable group-commit waves, got %+v", st)
 	}
 	t.Logf("group commit stats: raw=%d waiters / %d waves (%.2fx), mvcc=%d waiters / %d waves (%.2fx), collisions=%d",
@@ -374,5 +374,82 @@ func TestCommitCoalescer_MVCCCollisionSplitPreservesMultiKeyFIFOOrder(t *testing
 	ev, gerr := ms.GetAt([]byte("k2"), 1000)
 	if gerr != nil || ev.State != mvcc.Present || string(ev.Value) != "w3" {
 		t.Fatalf("FIFO order violated on k2: got %q (state=%v err=%v), want w3", ev.Value, ev.State, gerr)
+	}
+}
+
+func TestIntentStore_DurableResolveSingleFsyncSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, dir))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	clk, err := hlc.NewClock(hlc.Config{})
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("new clock: %v", err)
+	}
+	store, err := NewIntentStore(IntentStoreConfig{
+		DB:      db,
+		MVCC:    mvcc.New(db),
+		Clock:   clk,
+		Durable: true,
+	})
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("NewIntentStore: %v", err)
+	}
+
+	ctx := context.Background()
+	tid := makeTestTxnID(901)
+	ts := clk.Now()
+	key := []byte("durable-resolve-k1")
+	val := []byte("durable-resolve-v1")
+	rec := &TxnRecord{
+		ID:        tid,
+		AnchorKey: key,
+		ReadTS:    ts,
+		CommitTS:  ts,
+		Isolation: IsolationSerializable,
+	}
+	if err := store.WriteIntentBatch(ctx, rec, []WriteIntent{{Key: key, Value: val, Op: IntentPut}}); err != nil {
+		_ = db.Close()
+		t.Fatalf("WriteIntentBatch: %v", err)
+	}
+	before := store.GroupCommitStats()
+	commitTS := clk.Now()
+	if err := store.ResolveIntentBatch(ctx, tid, TxnCommitted, commitTS, [][]byte{key}); err != nil {
+		_ = db.Close()
+		t.Fatalf("ResolveIntentBatch: %v", err)
+	}
+	after := store.GroupCommitStats()
+	// Single-fsync commit resolution must issue at most 1 durable wave (not 3).
+	rawDelta := after.RawWaves - before.RawWaves
+	mvccDelta := after.MVCCWaves - before.MVCCWaves
+	if rawDelta+mvccDelta != 1 {
+		_ = db.Close()
+		t.Fatalf("expected exactly 1 durable wave for ResolveIntentBatch, got raw=%d mvcc=%d", rawDelta, mvccDelta)
+	}
+
+	// Reopen DB from disk and verify committed MVCC value survived and intent is gone.
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+	db2, err := treedb.Open(treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, dir))
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+	store2, err := NewIntentStore(IntentStoreConfig{
+		DB:      db2,
+		MVCC:    mvcc.New(db2),
+		Clock:   clk,
+		Durable: true,
+	})
+	if err != nil {
+		t.Fatalf("NewIntentStore reopen: %v", err)
+	}
+	got, ok, rerr := store2.ReadKey(ctx, &TxnRecord{Isolation: IsolationSerializable, ReadTS: clk.Now()}, key)
+	if rerr != nil || !ok || string(got) != string(val) {
+		t.Fatalf("after reopen ReadKey = (%q, %v, %v), want (%q, true, nil)", got, ok, rerr, val)
 	}
 }

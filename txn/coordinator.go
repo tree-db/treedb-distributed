@@ -264,8 +264,20 @@ func (c *TxnCoordinator) executeResolveTask(ctx context.Context, task asyncResol
 		sids = append(sids, sid)
 	}
 	sort.Strings(sids)
-	for _, sid := range sids {
-		_ = c.rpc.ResolveIntentBatch(ctx, sid, task.txnID, resolvedState, resolvedCommitTS, byShard[sid])
+	if len(sids) == 1 {
+		_ = c.rpc.ResolveIntentBatch(ctx, sids[0], task.txnID, resolvedState, resolvedCommitTS, byShard[sids[0]])
+	} else if len(sids) > 1 {
+		var wg dst.WaitGroup
+		for _, sid := range sids {
+			sid := sid
+			keys := byShard[sid]
+			wg.Add(1)
+			c.world.Go(func() {
+				defer wg.Done()
+				_ = c.rpc.ResolveIntentBatch(ctx, sid, task.txnID, resolvedState, resolvedCommitTS, keys)
+			})
+		}
+		wg.Wait()
 	}
 	c.asyncResolved.Add(1)
 }

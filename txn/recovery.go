@@ -2133,25 +2133,30 @@ func (s *IntentStore) resolveIntentBatchExact(ctx context.Context, txnID TxnID, 
 			guard.Release()
 			return cerr
 		}
+		var preOps []intentKVOp
 		if rec != nil && !alreadyCommitted {
 			rec.State = TxnCommitted
 			rec.CommitTS = commitTS
 			rawRec, merr := rec.MarshalBinary()
-			if merr == nil {
-				merr = s.setRaw(EncodeTxnRecordKey(rec.AnchorKey, rec.ID), rawRec)
-			}
 			if merr != nil {
 				guard.Release()
 				return merr
 			}
+			preOps = append(preOps, intentKVOp{key: EncodeTxnRecordKey(rec.AnchorKey, rec.ID), val: rawRec})
 		}
-		if len(mutations) > 0 {
-			if cerr := s.commitMVCCIdempotent(commitMVCC, mutations); cerr != nil {
-				guard.Release()
-				return cerr
+		pendingMuts, perr := s.filterUncommittedMVCC(commitMVCC, mutations)
+		if perr != nil {
+			guard.Release()
+			return perr
+		}
+		var postOps []intentKVOp
+		if len(deleteKeys) > 0 {
+			postOps = make([]intentKVOp, len(deleteKeys))
+			for i, dk := range deleteKeys {
+				postOps[i] = intentKVOp{key: dk, del: true}
 			}
 		}
-		if err := s.deleteIntentKeysLocked(deleteKeys); err != nil {
+		if err := s.commitResolveAtomically(preOps, commitMVCC, pendingMuts, postOps); err != nil {
 			guard.Release()
 			return err
 		}

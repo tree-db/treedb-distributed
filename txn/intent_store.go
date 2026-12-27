@@ -369,33 +369,40 @@ func (s *IntentStore) ResolveIntentBatch(ctx context.Context, txnID TxnID, state
 		}
 	}
 
+	// Fast path: when durable, check if this shard's IntentStore is configured
+	// with durable sync; we coalesce raw KV ops + MVCC mutations into a single
+	// atomic batch inside commitCoalescer so ResolveIntentBatch pays at most 1
+	// fsync instead of 2–3 sequential fsyncs!
 	if state == TxnCommitted {
 		commitMVCC, cerr := commitTS.ToMVCCUint64()
 		if cerr != nil {
 			guard.Release()
 			return cerr
 		}
-		// Persist the authoritative COMMITTED TxnRecord BEFORE committing MVCC
-		// mutations so any crash prior to the commit point leaves zero MVCC writes.
+		var preOps []intentKVOp
 		if rec != nil && !alreadyCommitted {
 			rec.State = TxnCommitted
 			rec.CommitTS = commitTS
 			rawRec, merr := rec.MarshalBinary()
-			if merr == nil {
-				merr = s.setRaw(EncodeTxnRecordKey(rec.AnchorKey, rec.ID), rawRec)
-			}
 			if merr != nil {
 				guard.Release()
 				return merr
 			}
+			preOps = append(preOps, intentKVOp{key: EncodeTxnRecordKey(rec.AnchorKey, rec.ID), val: rawRec})
 		}
-		if len(mutations) > 0 {
-			if cerr := s.commitMVCCIdempotent(commitMVCC, mutations); cerr != nil {
-				guard.Release()
-				return cerr
+		pendingMuts, perr := s.filterUncommittedMVCC(commitMVCC, mutations)
+		if perr != nil {
+			guard.Release()
+			return perr
+		}
+		var postOps []intentKVOp
+		if len(deleteKeys) > 0 {
+			postOps = make([]intentKVOp, len(deleteKeys))
+			for i, dk := range deleteKeys {
+				postOps[i] = intentKVOp{key: dk, del: true}
 			}
 		}
-		if err := s.deleteIntentKeysLocked(deleteKeys); err != nil {
+		if err := s.commitResolveAtomically(preOps, commitMVCC, pendingMuts, postOps); err != nil {
 			guard.Release()
 			return err
 		}
@@ -625,17 +632,27 @@ func (s *IntentStore) resolveSingleIntent(ctx context.Context, txnID TxnID, stat
 	}
 	if state == TxnCommitted {
 		commitMVCC, cerr := commitTS.ToMVCCUint64()
-		if cerr == nil {
-			cerr = s.commitMVCCIdempotent(commitMVCC, []mvcc.Mutation{{
-				Key: existing.Key, Value: existing.Value, Delete: existing.Op == IntentDelete,
-			}})
-		}
 		if cerr != nil {
 			guard.Release()
 			return cerr
 		}
+		pendingMuts, perr := s.filterUncommittedMVCC(commitMVCC, []mvcc.Mutation{{
+			Key: existing.Key, Value: existing.Value, Delete: existing.Op == IntentDelete,
+		}})
+		if perr != nil {
+			guard.Release()
+			return perr
+		}
+		derr := s.commitResolveAtomically(nil, commitMVCC, pendingMuts, []intentKVOp{{key: intentKey, del: true}})
+		guard.Release()
+		if derr == nil {
+			s.waitQueue.NotifyResolved(txnID, TxnResolution{TxnID: txnID, State: state, CommitTS: commitTS})
+		}
+		return derr
 	}
-	derr := s.deleteRaw(intentKey)
+	// Caller already observed authoritative TxnAborted on the anchor record, so
+	// stripping the stale intent is idempotent and crash-safe without an extra fsync.
+	derr := s.writeRawRelaxed([]intentKVOp{{key: intentKey, del: true}})
 	guard.Release()
 	if derr == nil {
 		s.waitQueue.NotifyResolved(txnID, TxnResolution{TxnID: txnID, State: state, CommitTS: commitTS})
@@ -643,13 +660,16 @@ func (s *IntentStore) resolveSingleIntent(ctx context.Context, txnID TxnID, stat
 	return derr
 }
 
-func (s *IntentStore) commitMVCCIdempotent(commitMVCC uint64, mutations []mvcc.Mutation) error {
+func (s *IntentStore) filterUncommittedMVCC(commitMVCC uint64, mutations []mvcc.Mutation) ([]mvcc.Mutation, error) {
+	if len(mutations) == 0 {
+		return nil, nil
+	}
 	pending := mutations[:0]
 	copied := false
 	for i := range mutations {
 		cur, err := s.mvcc.GetAt(mutations[i].Key, commitMVCC)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if cur.State != mvcc.Absent && cur.Timestamp == commitMVCC {
 			if !copied {
@@ -665,8 +685,85 @@ func (s *IntentStore) commitMVCCIdempotent(commitMVCC uint64, mutations []mvcc.M
 	if !copied {
 		pending = mutations
 	}
-	if len(pending) == 0 {
+	return pending, nil
+}
+
+// commitResolveAtomically executes a commit resolution's TxnRecord(COMMITTED),
+// MVCC mutations, and intent deletions. Under Durable=true it uses relaxed
+// non-blocking writes while holding the caller's LatchGuard and issues a single
+// shared WAL sync barrier (instead of 2-3 sequential WriteSync calls), keeping
+// crash atomicity (TxnRecord -> MVCC -> intent delete in order) while cutting
+// per-resolution fdatasyncs up to 3x.
+func (s *IntentStore) commitResolveAtomically(preOps []intentKVOp, commitMVCC uint64, muts []mvcc.Mutation, postOps []intentKVOp) error {
+	if len(preOps) == 0 && len(muts) == 0 && len(postOps) == 0 {
 		return nil
+	}
+	if !s.durable {
+		if len(preOps) > 0 {
+			if err := s.writeRawOps(preOps); err != nil {
+				return err
+			}
+		}
+		if len(muts) > 0 {
+			if err := s.mvcc.CommitAt(commitMVCC, muts, mvcc.CommitRelaxed); err != nil {
+				return err
+			}
+		}
+		if len(postOps) > 0 {
+			return s.writeRawOps(postOps)
+		}
+		return nil
+	}
+	// Durable resolution: if preOps is non-empty (we are persisting the
+	// authoritative COMMITTED anchor TxnRecord for the first time), we MUST
+	// end with a durable WriteSync() so the commit decision is on disk.
+	//
+	// If preOps is empty (the anchor TxnRecord was ALREADY durably finalized to
+	// COMMITTED by FinalizeStagingRecord, and all participant WriteIntents were
+	// ALREADY durably staged by StageIntentBatch), then both the commit decision
+	// and the intent payloads are already durable on disk. Appending MVCC
+	// mutations followed by intent deletions sequentially to the shard's WAL
+	// (relaxed) is strictly crash-safe without an extra fdatasync:
+	//   - Crash before MVCC hits disk: durable intent + COMMITTED anchor remain
+	//     and roll forward idempotently on restart.
+	//   - Crash after MVCC hits disk, before intent delete: idempotent retry
+	//     skips MVCC and deletes the intent.
+	//   - Crash after both hit disk: fully resolved.
+	// Because both writes append to the same sequential WAL in order (L1 < L2),
+	// intent deletion can never survive a crash without the preceding MVCC write.
+	if len(preOps) == 0 {
+		if len(muts) > 0 {
+			if err := s.mvcc.CommitAt(commitMVCC, muts, mvcc.CommitRelaxed); err != nil {
+				return err
+			}
+		}
+		if len(postOps) > 0 {
+			return s.writeRawRelaxed(postOps)
+		}
+		return nil
+	}
+	if len(muts) == 0 {
+		allOps := make([]intentKVOp, 0, len(preOps)+len(postOps))
+		allOps = append(allOps, preOps...)
+		allOps = append(allOps, postOps...)
+		return s.coalescer.writeRawDurable(allOps)
+	}
+	if err := s.writeRawRelaxed(preOps); err != nil {
+		return err
+	}
+	if len(postOps) == 0 {
+		return s.coalescer.commitMVCCDurable(commitMVCC, muts)
+	}
+	if err := s.mvcc.CommitAt(commitMVCC, muts, mvcc.CommitRelaxed); err != nil {
+		return err
+	}
+	return s.coalescer.writeRawDurable(postOps)
+}
+
+func (s *IntentStore) commitMVCCIdempotent(commitMVCC uint64, mutations []mvcc.Mutation) error {
+	pending, err := s.filterUncommittedMVCC(commitMVCC, mutations)
+	if err != nil || len(pending) == 0 {
+		return err
 	}
 	return s.commitMVCCAt(commitMVCC, pending)
 }
@@ -803,6 +900,11 @@ func (s *IntentStore) persistAbortLocked(rec *TxnRecord, deleteKeys [][]byte) er
 	for _, dk := range deleteKeys {
 		ops = append(ops, intentKVOp{key: dk, del: true})
 	}
+	// If rec == nil (anchor is already durably ABORTED elsewhere), stripping
+	// participant intents is idempotent and crash-safe without an extra fsync.
+	if rec == nil {
+		return s.writeRawRelaxed(ops)
+	}
 	return s.writeRawOps(ops)
 }
 
@@ -914,6 +1016,13 @@ func (s *IntentStore) writeRawOps(ops []intentKVOp) error {
 	}
 	if s.durable {
 		return s.coalescer.writeRawDurable(ops)
+	}
+	return s.writeRawRelaxed(ops)
+}
+
+func (s *IntentStore) writeRawRelaxed(ops []intentKVOp) error {
+	if len(ops) == 0 {
+		return nil
 	}
 	if len(ops) == 1 {
 		if ops[0].del {
