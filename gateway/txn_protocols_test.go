@@ -1838,6 +1838,11 @@ func TestNativeWire_UnifiedDirectAndTxnMVCCStore(t *testing.T) {
 		t.Fatalf("ListCollections missing expected collections: %+v", seenColls)
 	}
 
+	// Refresh client's cached catalog version after implicit collection creation of "ledger".
+	if _, err := cli.CurrentCatalogVersion(ctx); err != nil {
+		t.Fatalf("CurrentCatalogVersion after implicit ledger create: %v", err)
+	}
+
 	// 4. Direct ReplaceBatch & DeleteBatch after transactional write -> transactional TxnGet sees updates!
 	matched, modified, err := cli.ReplaceBatch(ctx, "accounts", collections.DocumentFormatJSON,
 		[][]byte{[]byte("a3")},

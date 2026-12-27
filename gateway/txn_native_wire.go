@@ -504,24 +504,61 @@ func readNativeCatalogVersionInTx(ctx context.Context, tx *txn.CoordinatorTx) (u
 	return binary.BigEndian.Uint64(raw[:8]), nil
 }
 
-func writeNativeCatalogVersionInTx(tx *txn.CoordinatorTx, ver uint64) error {
+func encodeNativeCatalogVersionBE(ver uint64) []byte {
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], ver)
-	return tx.Put([]byte(nativeCatalogVerKeyStr), buf[:])
+	return buf[:]
 }
 
-func ensureNativeCollectionMetaInTx(ctx context.Context, tx *txn.CoordinatorTx, collName string) error {
+func writeNativeCatalogVersionInTx(tx *txn.CoordinatorTx, ver uint64) error {
+	return tx.Put([]byte(nativeCatalogVerKeyStr), encodeNativeCatalogVersionBE(ver))
+}
+
+func (h *NativeTxnHandler) bumpDurableCatalogVersion(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for attempt := 0; attempt < 8; attempt++ {
+		tx := h.coord.Begin(txn.IsolationSerializable)
+		cur, err := readNativeCatalogVersionInTx(ctx, tx)
+		if err != nil {
+			_ = tx.Abort(ctx)
+			if txn.IsRetryableConflict(err) {
+				continue
+			}
+			return err
+		}
+		next := cur + 1
+		if err := writeNativeCatalogVersionInTx(tx, next); err != nil {
+			_ = tx.Abort(ctx)
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			_ = tx.Abort(ctx)
+			if txn.IsRetryableConflict(err) {
+				continue
+			}
+			return err
+		}
+		h.advanceCatalogVersionCache(next)
+		return nil
+	}
+	return collections.ErrTxnConflict
+}
+
+func ensureNativeCollectionMetaInTx(ctx context.Context, tx *txn.CoordinatorTx, collName string) (bool, error) {
 	metaKey := []byte(nativeMetaKeyPrefix + collName)
 	_, exists, err := tx.Get(ctx, metaKey)
 	if err != nil {
-		return mapMongoTxnErr(err)
+		return false, mapMongoTxnErr(err)
 	}
 	if !exists {
 		if err := tx.Put(metaKey, nwEncodeMinimalCollectionMetaV5(collName)); err != nil {
-			return err
+			return false, err
 		}
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 func nwValidateCollectionName(name string) error {
@@ -1052,9 +1089,17 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 		wrote := false
 		if len(ids) > 0 {
 			if _, already := h.knownColls.Load(collName); !already {
-				if err := ensureNativeCollectionMetaInTx(ctx, tx, collName); err != nil {
+				created, err := ensureNativeCollectionMetaInTx(ctx, tx, collName)
+				if err != nil {
 					_ = tx.Abort(ctx)
 					return nativewire.ClusterSubmitResult{}, err
+				}
+				if created {
+					curCatVer++
+					if err := writeNativeCatalogVersionInTx(tx, curCatVer); err != nil {
+						_ = tx.Abort(ctx)
+						return nativewire.ClusterSubmitResult{}, err
+					}
 				}
 			}
 			for i := range ids {

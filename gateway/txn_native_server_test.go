@@ -418,6 +418,15 @@ func TestNativeMVCCServer_AutoreviewHardeningRegression(t *testing.T) {
 	); err != nil {
 		t.Fatalf("InsertBatch(bounded): %v", err)
 	}
+	// Implicit collection creation for "bounded" MUST advance the durable catalog version (1 -> 2),
+	// and mutations carrying the stale expected version 1 MUST now be rejected!
+	verAfterImplicit, err := handlerB.ReadCatalogVersion(ctx)
+	if err != nil || verAfterImplicit != 2 {
+		t.Fatalf("handlerB durable catalog version after implicit create = (%d, %v), want (2, nil)", verAfterImplicit, err)
+	}
+	if _, err := handlerA.SubmitCommandEntryV1(ctx, buildInsertEntry("idem-stale-after-implicit", 1, true, "k-stale2"), nativewire.ClusterRequestMetadata{AckPolicy: nativewire.AckVisible}); err == nil {
+		t.Fatalf("expected stale ExpectedCatalogVersion=1 to fail after implicit collection create advanced catalog version to 2")
+	}
 	scanRes, err := cli.OpenScan(ctx, "bounded", nativewire.CursorLimits{MaxItems: 100})
 	if err != nil {
 		t.Fatalf("OpenScan(bounded): %v", err)

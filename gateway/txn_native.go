@@ -37,6 +37,7 @@ type nativePreparedTxn struct {
 	byGroup         map[string]*preparedShardInfo
 	verifiedReads   map[string][][]byte // physical shardID -> ClusterTxnWriteVerifyRead keys protected until commit
 	committedGroups map[string]bool
+	createdMeta     bool
 }
 
 // NativeTxnHandler implements nativewire.ClusterMultiShardTxnProvider and
@@ -163,6 +164,7 @@ func (h *NativeTxnHandler) ExecuteBatch(ctx context.Context, isolation txn.Isola
 	}
 	tx := h.coord.Begin(isolation)
 	ensuredColls := make(map[string]struct{})
+	createdMeta := false
 	for _, op := range ops {
 		if err := nwValidateCollectionName(op.Collection); err != nil {
 			_ = tx.Abort(ctx)
@@ -188,9 +190,13 @@ func (h *NativeTxnHandler) ExecuteBatch(ctx context.Context, isolation txn.Isola
 			if _, already := h.knownColls.Load(op.Collection); !already {
 				if _, ok := ensuredColls[op.Collection]; !ok {
 					ensuredColls[op.Collection] = struct{}{}
-					if err := ensureNativeCollectionMetaInTx(ctx, tx, op.Collection); err != nil {
+					created, err := ensureNativeCollectionMetaInTx(ctx, tx, op.Collection)
+					if err != nil {
 						_ = tx.Abort(ctx)
 						return hlc.Timestamp{}, err
+					}
+					if created {
+						createdMeta = true
 					}
 				}
 			}
@@ -200,12 +206,28 @@ func (h *NativeTxnHandler) ExecuteBatch(ctx context.Context, isolation txn.Isola
 			}
 		}
 	}
+	var newCatVer uint64
+	if createdMeta {
+		curCatVer, cerr := readNativeCatalogVersionInTx(ctx, tx)
+		if cerr != nil {
+			_ = tx.Abort(ctx)
+			return hlc.Timestamp{}, mapMongoTxnErr(cerr)
+		}
+		newCatVer = curCatVer + 1
+		if err := writeNativeCatalogVersionInTx(tx, newCatVer); err != nil {
+			_ = tx.Abort(ctx)
+			return hlc.Timestamp{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		_ = tx.Abort(ctx)
 		return hlc.Timestamp{}, err
 	}
 	for coll := range ensuredColls {
 		h.knownColls.Store(coll, struct{}{})
+	}
+	if newCatVer > 0 {
+		h.advanceCatalogVersionCache(newCatVer)
 	}
 	return tx.CommitTS(), nil
 }
@@ -270,6 +292,7 @@ func (h *NativeTxnHandler) PrepareShardTransaction(
 	byShard := make(map[string]*shardStageBatch, 2)
 	verifiedByShard := make(map[string][][]byte)
 	ensuredColls := make(map[string]struct{})
+	createdMeta := false
 	var firstKey []byte
 	var firstShardID string
 
@@ -339,6 +362,7 @@ func (h *NativeTxnHandler) PrepareShardTransaction(
 						Value:     nwEncodeMinimalCollectionMetaV5(w.Collection),
 					})
 					msb.keys = append(msb.keys, metaKey)
+					createdMeta = true
 				}
 			}
 		}
@@ -457,6 +481,9 @@ func (h *NativeTxnHandler) PrepareShardTransaction(
 		st.byGroup[groupID] = &preparedShardInfo{
 			shards:   stagedShards,
 			commitTS: maxStagedTS,
+		}
+		if createdMeta {
+			st.createdMeta = true
 		}
 		if st.commitTS.Less(maxStagedTS) {
 			st.commitTS = maxStagedTS
@@ -610,16 +637,21 @@ func (h *NativeTxnHandler) CommitShardTransaction(ctx context.Context, txnID, gr
 			}
 		}
 	}
+	bumpCatalog := false
 	h.mu.Lock()
 	if cur := h.active[txnID]; cur != nil {
 		cur.committedGroups[groupID] = true
 		delete(cur.byGroup, groupID)
 		if len(cur.byGroup) == 0 && cur.decided {
+			bumpCatalog = cur.createdMeta
 			delete(h.active, txnID)
 			h.recordCompletedLocked(txnID)
 		}
 	}
 	h.mu.Unlock()
+	if bumpCatalog {
+		_ = h.bumpDurableCatalogVersion(ctx)
+	}
 	return nil
 }
 
