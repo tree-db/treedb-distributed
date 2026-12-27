@@ -162,6 +162,64 @@ func (c *metaRaftCluster) findFollower(leaderID uint64) (uint64, *controlplane.M
 	return 0, nil
 }
 
+func (c *metaRaftCluster) loadFromSurvivingLeader(ctx context.Context, exclude ...uint64) (uint64, *controlplane.MetaRaftStore, *controlplane.ClusterState, string) {
+	c.t.Helper()
+	for {
+		leaderID, leader := c.waitLeader(15*time.Second, exclude...)
+		got, tok, err := leader.Load(ctx)
+		if err == nil {
+			return leaderID, leader, got, tok
+		}
+		if !errors.Is(err, controlplane.ErrNotLeader) || ctx.Err() != nil {
+			c.t.Fatalf("surviving quorum Load (leader=%d): %v", leaderID, err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func (c *metaRaftCluster) casOnSurvivingLeader(
+	ctx context.Context,
+	expectedToken string,
+	next *controlplane.ClusterState,
+	verifyCommitted func(*controlplane.ClusterState) bool,
+	exclude ...uint64,
+) (uint64, *controlplane.MetaRaftStore, string) {
+	c.t.Helper()
+	for {
+		leaderID, leader := c.waitLeader(15*time.Second, exclude...)
+		tok, err := leader.CompareAndSwap(ctx, expectedToken, next)
+		if err == nil {
+			return leaderID, leader, tok
+		}
+		if !errors.Is(err, controlplane.ErrNotLeader) || ctx.Err() != nil {
+			c.t.Fatalf("surviving quorum CAS (leader=%d): %v", leaderID, err)
+		}
+		// Under -race + concurrent TreeDB dict training, the tight 60ms test
+		// election timeout can trigger a transient step-down right around a CAS.
+		// Re-resolve the surviving leader and check whether the CAS already
+		// committed before retrying.
+		curLeaderID, curLeader := c.waitLeader(15*time.Second, exclude...)
+		cur, curTok, loadErr := curLeader.Load(ctx)
+		if errors.Is(loadErr, controlplane.ErrNotLeader) && ctx.Err() == nil {
+			time.Sleep(15 * time.Millisecond)
+			continue
+		}
+		if expectedToken == "" && errors.Is(loadErr, controlplane.ErrNotFound) && ctx.Err() == nil {
+			continue
+		}
+		if loadErr != nil {
+			c.t.Fatalf("surviving quorum Load after ErrNotLeader (leader=%d): %v", curLeaderID, loadErr)
+		}
+		if curTok == expectedToken && ctx.Err() == nil {
+			continue
+		}
+		if verifyCommitted != nil && verifyCommitted(cur) {
+			return curLeaderID, curLeader, curTok
+		}
+		c.t.Fatalf("surviving quorum CAS observed unexpected token transition %q -> %q (state=%+v)", expectedToken, curTok, cur)
+	}
+}
+
 func TestMetaRaftStore_CASAndLeaderFailover(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -293,14 +351,9 @@ func TestMetaRaftStore_CASAndLeaderFailover(t *testing.T) {
 
 	// Kill the current leader and verify seamless re-election and intact state.
 	cluster.killNode(leaderID)
-	newLeaderID, newLeader := cluster.waitLeader(15*time.Second, leaderID)
+	newLeaderID, newLeader, loaded, loadedTok := cluster.loadFromSurvivingLeader(ctx, leaderID)
 	if newLeaderID == leaderID {
 		t.Fatalf("expected a different leader after killing node %d", leaderID)
-	}
-
-	loaded, loadedTok, err := newLeader.Load(ctx)
-	if err != nil {
-		t.Fatalf("new leader Load after failover: %v", err)
 	}
 	if loadedTok != tok2 {
 		t.Fatalf("new leader token %q != %q", loadedTok, tok2)
@@ -310,8 +363,16 @@ func TestMetaRaftStore_CASAndLeaderFailover(t *testing.T) {
 	}
 
 	// Stale token on new leader MUST still return ErrConflict.
-	if _, err := newLeader.CompareAndSwap(ctx, tok1, loaded); !errors.Is(err, controlplane.ErrConflict) {
-		t.Fatalf("expected ErrConflict for stale token on new leader, got %v", err)
+	for {
+		_, err := newLeader.CompareAndSwap(ctx, tok1, loaded)
+		if errors.Is(err, controlplane.ErrConflict) {
+			break
+		}
+		if !errors.Is(err, controlplane.ErrNotLeader) || ctx.Err() != nil {
+			t.Fatalf("expected ErrConflict for stale token on new leader, got %v", err)
+		}
+		_, newLeader = cluster.waitLeader(15*time.Second, leaderID)
+		time.Sleep(15 * time.Millisecond)
 	}
 
 	// Advance state on new leader using current token.
@@ -324,10 +385,9 @@ func TestMetaRaftStore_CASAndLeaderFailover(t *testing.T) {
 		State:         controlplane.PartitionActive,
 		Version:       1,
 	}
-	tok3, err := newLeader.CompareAndSwap(ctx, tok2, loaded)
-	if err != nil {
-		t.Fatalf("new leader CompareAndSwap: %v", err)
-	}
+	_, _, tok3 := cluster.casOnSurvivingLeader(ctx, tok2, loaded, func(cur *controlplane.ClusterState) bool {
+		return cur.Partitions["p-beta"] != nil
+	}, leaderID)
 	if tok3 == tok2 {
 		t.Fatalf("expected new token after failover CAS: tok2=%q tok3=%q", tok2, tok3)
 	}
@@ -351,36 +411,29 @@ func TestMetaRaftStore_FiveNodeQuorumFailover(t *testing.T) {
 	defer cancel()
 
 	cluster := startMemoryMetaRaftCluster(t, 5, nil, 0)
-	leader1ID, leader1 := cluster.waitLeader(15 * time.Second)
 
 	st := controlplane.NewClusterState()
 	st.Version = 1
 	st.Nodes["n1"] = &controlplane.NodeInfo{NodeID: "n1", AZ: "az-1", Role: controlplane.NodeRoleCombined, Health: controlplane.NodeHealthy}
-	tok1, err := leader1.CompareAndSwap(ctx, "", st)
-	if err != nil {
-		t.Fatalf("initial 5-node CAS: %v", err)
-	}
+	leader1ID, _, tok1 := cluster.casOnSurvivingLeader(ctx, "", st, func(cur *controlplane.ClusterState) bool {
+		return cur.Version == 1 && cur.Nodes["n1"] != nil
+	})
 
 	// Kill leader + one follower (2 of 5 dead -> 3-node majority survives).
 	followerID, _ := cluster.findFollower(leader1ID)
 	cluster.killNode(leader1ID)
 	cluster.killNode(followerID)
 
-	_, leader2 := cluster.waitLeader(15*time.Second, leader1ID, followerID)
-	got, gotTok, err := leader2.Load(ctx)
-	if err != nil {
-		t.Fatalf("5-node surviving quorum Load: %v", err)
-	}
+	_, _, got, gotTok := cluster.loadFromSurvivingLeader(ctx, leader1ID, followerID)
 	if gotTok != tok1 || got.Nodes["n1"] == nil {
 		t.Fatalf("state mismatch on surviving 3/5 quorum: tok=%q state=%+v", gotTok, got)
 	}
 
 	got.Version = 2
 	got.Nodes["n2"] = &controlplane.NodeInfo{NodeID: "n2", AZ: "az-2", Role: controlplane.NodeRoleCombined, Health: controlplane.NodeHealthy}
-	tok2, err := leader2.CompareAndSwap(ctx, tok1, got)
-	if err != nil {
-		t.Fatalf("5-node surviving quorum CAS: %v", err)
-	}
+	_, _, tok2 := cluster.casOnSurvivingLeader(ctx, tok1, got, func(cur *controlplane.ClusterState) bool {
+		return cur.Version == 2 && cur.Nodes["n2"] != nil
+	}, leader1ID, followerID)
 	if tok2 == tok1 {
 		t.Fatalf("expected token to advance on surviving 3/5 quorum")
 	}
