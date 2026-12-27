@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -14,6 +15,8 @@ import (
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/protocol/nativewire"
+
+	"github.com/tree-db/treedb-distributed/hlc"
 )
 
 // NativeMVCCServer serves the nativewire v1 protocol over a single authoritative
@@ -29,9 +32,13 @@ import (
 // linearizable MVCC read snapshot, while unsupported secondary-index/vector
 // commands fail closed with `ErrUnsupportedFeature`.
 type NativeMVCCServer struct {
-	handler *NativeTxnHandler
-	inner   *nativewire.Server
-	pipeLn  *nativePipeListener
+	handler      *NativeTxnHandler
+	inner        *nativewire.Server
+	pipeLn       *nativePipeListener
+	scanPageSize int
+
+	// Optional test hook invoked at the start of direct MVCC read handlers.
+	testBeforeReadHook func(context.Context) error
 
 	mu     sync.Mutex
 	conns  map[net.Conn]struct{}
@@ -52,9 +59,17 @@ func NewNativeMVCCServer(handler *NativeTxnHandler) (*NativeMVCCServer, error) {
 		inner: nativewire.NewServer(nativewire.ServerOptions{
 			ClusterSubmitter: handler,
 		}),
-		pipeLn: newNativePipeListener(),
-		conns:  make(map[net.Conn]struct{}),
+		pipeLn:       newNativePipeListener(),
+		scanPageSize: nwDefaultMaxScanDocs,
+		conns:        make(map[net.Conn]struct{}),
 	}, nil
+}
+
+func (s *NativeMVCCServer) effectiveScanPageSize() int {
+	if s != nil && s.scanPageSize > 0 {
+		return s.scanPageSize
+	}
+	return nwDefaultMaxScanDocs
 }
 
 // Serve accepts nativewire connections on ln until ctx is canceled or Close is called.
@@ -152,6 +167,11 @@ type nwFrameHeader struct {
 	BodyLen   uint64
 }
 
+type nwFrame struct {
+	hdr  nwFrameHeader
+	body []byte
+}
+
 func nwReadFrame(r io.Reader) (nwFrameHeader, []byte, error) {
 	var hdrBuf [nwFrameHeaderLenV1]byte
 	if _, err := io.ReadFull(r, hdrBuf[:]); err != nil {
@@ -226,7 +246,7 @@ func writeAllBytes(w io.Writer, p []byte) error {
 	return nil
 }
 
-func nwWriteErrorFrame(w io.Writer, req nwFrameHeader, code uint64, retryable bool, msg string) error {
+func nwBuildErrorBody(code uint64, retryable bool, msg string) []byte {
 	var payload []byte
 	payload = binary.AppendUvarint(payload, code)
 	if retryable {
@@ -235,12 +255,7 @@ func nwWriteErrorFrame(w io.Writer, req nwFrameHeader, code uint64, retryable bo
 		payload = append(payload, 0)
 	}
 	payload = nwAppendString(payload, msg)
-	body := nwAppendSection(nil, nwSecError, 0, payload)
-	return nwWriteFrame(w, nwFrameHeader{
-		Type:      nwFrameError,
-		StreamID:  req.StreamID,
-		RequestID: req.RequestID,
-	}, body)
+	return nwAppendSection(nil, nwSecError, 0, payload)
 }
 
 func nwErrorCodeFor(err error) (uint64, bool) {
@@ -265,12 +280,16 @@ func nwErrorCodeFor(err error) (uint64, bool) {
 }
 
 type nwMVCCCursor struct {
-	records   []collections.DocumentRecord
-	pos       int
-	truncated bool
+	collection string
+	snapTS     hlc.Timestamp
+	records    []collections.DocumentRecord
+	pos        int
+	hasMoreDB  bool
+	lastID     []byte
 }
 
 type nwMVCCConnState struct {
+	mu         sync.Mutex
 	nextHandle uint64
 	handles    map[uint64]string
 	nextCursor uint64
@@ -293,7 +312,9 @@ func (st *nwMVCCConnState) resolveCollectionRef(raw []byte) (string, error) {
 		if err != nil || n != len(raw[1:]) {
 			return "", errors.New("gateway: malformed collection handle ref")
 		}
+		st.mu.Lock()
 		name, ok := st.handles[handle]
+		st.mu.Unlock()
 		if !ok {
 			return "", collections.ErrCollectionNotFound
 		}
@@ -335,13 +356,34 @@ func (st *nwMVCCConnState) rewriteCollectionHandleToName(sections []nwSection) (
 	return body, true, nil
 }
 
+func (s *NativeMVCCServer) injectCatalogVersionStats(respBody []byte) []byte {
+	rsecs, serr := nwDecodeSections(respBody)
+	if serr != nil {
+		return respBody
+	}
+	rawMeta, ok, merr := nwSingletonSection(rsecs, nwSecResponseMeta)
+	if merr != nil || !ok {
+		return respBody
+	}
+	statsMap, derr := nwDecodeStringMap(rawMeta)
+	if derr != nil {
+		return respBody
+	}
+	if _, hasVer := statsMap["treedb.native_wire.catalog.version"]; hasVer {
+		return respBody
+	}
+	statsMap["treedb.native_wire.catalog.version"] = strconv.FormatUint(s.handler.CatalogVersion(), 10)
+	return nwAppendSection(nil, nwSecResponseMeta, 0, nwAppendStringMap(nil, statsMap))
+}
+
 func (s *NativeMVCCServer) serveConn(ctx context.Context, clientConn net.Conn) {
+	connCtx, connCancel := context.WithCancel(ctx)
 	pipeClient, pipeServer := net.Pipe()
-	defer func() {
+
+	if !s.pipeLn.Enqueue(pipeServer) {
+		connCancel()
 		_ = pipeClient.Close()
 		_ = pipeServer.Close()
-	}()
-	if !s.pipeLn.Enqueue(pipeServer) {
 		return
 	}
 
@@ -350,25 +392,111 @@ func (s *NativeMVCCServer) serveConn(ctx context.Context, clientConn net.Conn) {
 		cursors: make(map[uint64]*nwMVCCCursor),
 	}
 
-	forwardAndRelay := func(hdr nwFrameHeader, body []byte) error {
-		if err := nwWriteFrame(pipeClient, hdr, body); err != nil {
-			return err
-		}
-		respHdr, respBody, err := nwReadFrame(pipeClient)
-		if err != nil {
-			return err
-		}
-		return nwWriteFrame(clientConn, respHdr, respBody)
+	var (
+		writeMu sync.Mutex
+		statsMu sync.Mutex
+		statsID = make(map[uint64]struct{})
+
+		inFlightMu sync.Mutex
+		inFlight   = make(map[uint64]context.CancelFunc)
+
+		pipeWriteCh = make(chan nwFrame, 64)
+		writerWG    sync.WaitGroup
+		relayWG     sync.WaitGroup
+		reqWG       sync.WaitGroup
+	)
+
+	writeClient := func(hdr nwFrameHeader, body []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return nwWriteFrame(clientConn, hdr, body)
+	}
+	writeClientError := func(req nwFrameHeader, code uint64, retryable bool, msg string) error {
+		return writeClient(nwFrameHeader{
+			Type:      nwFrameError,
+			StreamID:  req.StreamID,
+			RequestID: req.RequestID,
+		}, nwBuildErrorBody(code, retryable, msg))
 	}
 
+	// Dedicated pipe writer goroutine so the client-read loop can enqueue
+	// forwarded requests and nwFrameCancel frames without blocking on inner
+	// server execution.
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		for f := range pipeWriteCh {
+			if err := nwWriteFrame(pipeClient, f.hdr, f.body); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Dedicated response-relay goroutine streaming frames from the embedded
+	// nativewire.Server back to clientConn without blocking the read loop.
+	relayWG.Add(1)
+	go func() {
+		defer relayWG.Done()
+		for {
+			respHdr, respBody, err := nwReadFrame(pipeClient)
+			if err != nil {
+				return
+			}
+			if respHdr.Type == nwFrameResponse {
+				statsMu.Lock()
+				_, isStats := statsID[respHdr.RequestID]
+				if isStats {
+					delete(statsID, respHdr.RequestID)
+				}
+				statsMu.Unlock()
+				if isStats {
+					respBody = s.injectCatalogVersionStats(respBody)
+				}
+			}
+			if err := writeClient(respHdr, respBody); err != nil {
+				_ = pipeClient.Close()
+				return
+			}
+		}
+	}()
+
+	enqueuePipe := func(hdr nwFrameHeader, body []byte) bool {
+		select {
+		case pipeWriteCh <- nwFrame{hdr: hdr, body: body}:
+			return true
+		case <-connCtx.Done():
+			return false
+		}
+	}
+
+	dispatchDirect := func(hdr nwFrameHeader, fn func(context.Context) error) {
+		reqCtx, reqCancel := context.WithCancel(connCtx)
+		inFlightMu.Lock()
+		inFlight[hdr.RequestID] = reqCancel
+		inFlightMu.Unlock()
+
+		reqWG.Add(1)
+		go func() {
+			defer reqWG.Done()
+			defer func() {
+				inFlightMu.Lock()
+				delete(inFlight, hdr.RequestID)
+				inFlightMu.Unlock()
+				reqCancel()
+			}()
+			_ = fn(reqCtx)
+		}()
+	}
+
+	goaway := false
 	for {
 		hdr, body, err := nwReadFrame(clientConn)
 		if err != nil {
-			return
+			break
 		}
 		if hdr.Flags&nwFrameFlagCompressed != 0 {
-			if werr := nwWriteErrorFrame(clientConn, hdr, nwErrUnsupportedFeature, false, "compressed frames are not negotiated on distributed MVCC nativewire"); werr != nil {
-				return
+			if werr := writeClientError(hdr, nwErrUnsupportedFeature, false, "compressed frames are not negotiated on distributed MVCC nativewire"); werr != nil {
+				break
 			}
 			continue
 		}
@@ -387,39 +515,44 @@ func (s *NativeMVCCServer) serveConn(ctx context.Context, clientConn net.Conn) {
 				}
 				body = filtered
 			}
-			if err := forwardAndRelay(hdr, body); err != nil {
-				return
+			if !enqueuePipe(hdr, body) {
+				goto cleanup
 			}
-		case nwFramePing, nwFrameGoaway:
-			if err := forwardAndRelay(hdr, body); err != nil {
-				return
+		case nwFramePing:
+			if !enqueuePipe(hdr, body) {
+				goto cleanup
 			}
-			if hdr.Type == nwFrameGoaway {
-				return
-			}
+		case nwFrameGoaway:
+			goaway = true
+			_ = enqueuePipe(hdr, body)
+			goto cleanup
 		case nwFrameCancel:
-			if err := nwWriteFrame(pipeClient, hdr, body); err != nil {
-				return
+			inFlightMu.Lock()
+			cancelFn := inFlight[hdr.RequestID]
+			inFlightMu.Unlock()
+			if cancelFn != nil {
+				cancelFn()
 			}
+			_ = enqueuePipe(hdr, body)
 		case nwFrameRequest:
 			sections, derr := nwDecodeSections(body)
 			if derr != nil {
-				if err := nwWriteErrorFrame(clientConn, hdr, nwErrMalformedFrame, false, derr.Error()); err != nil {
-					return
+				if err := writeClientError(hdr, nwErrMalformedFrame, false, derr.Error()); err != nil {
+					goto cleanup
 				}
 				continue
 			}
 			rawCmdHdr, ok, herr := nwSingletonSection(sections, nwSecCommandHeader)
 			if herr != nil || !ok {
-				if err := nwWriteErrorFrame(clientConn, hdr, nwErrInvalidCommand, false, "missing command header"); err != nil {
-					return
+				if err := writeClientError(hdr, nwErrInvalidCommand, false, "missing command header"); err != nil {
+					goto cleanup
 				}
 				continue
 			}
 			cmdID, cmdVer, _, cerr := nwDecodeCommandHeader(rawCmdHdr)
 			if cerr != nil {
-				if err := nwWriteErrorFrame(clientConn, hdr, nwErrInvalidCommand, false, cerr.Error()); err != nil {
-					return
+				if err := writeClientError(hdr, nwErrInvalidCommand, false, cerr.Error()); err != nil {
+					goto cleanup
 				}
 				continue
 			}
@@ -427,89 +560,87 @@ func (s *NativeMVCCServer) serveConn(ctx context.Context, clientConn net.Conn) {
 			switch cmdID {
 			case nwCmdGetMany:
 				if cmdVer != 1 {
-					if err := nwWriteErrorFrame(clientConn, hdr, nwErrUnsupportedFeature, false, "typed get_many v2 is not supported on distributed MVCC nativewire"); err != nil {
-						return
+					if err := writeClientError(hdr, nwErrUnsupportedFeature, false, "typed get_many v2 is not supported on distributed MVCC nativewire"); err != nil {
+						goto cleanup
 					}
 					continue
 				}
-				if err := s.handleGetMany(ctx, clientConn, hdr, st, sections); err != nil {
-					return
-				}
+				dispatchDirect(hdr, func(reqCtx context.Context) error {
+					return s.handleGetMany(reqCtx, writeClient, writeClientError, hdr, st, sections)
+				})
 			case nwCmdOpenScan:
-				if err := s.handleOpenScan(ctx, clientConn, hdr, st, sections); err != nil {
-					return
-				}
+				dispatchDirect(hdr, func(reqCtx context.Context) error {
+					return s.handleOpenScan(reqCtx, writeClient, writeClientError, hdr, st, sections)
+				})
 			case nwCmdCursorNext:
-				if err := s.handleCursorNext(clientConn, hdr, st, sections); err != nil {
-					return
-				}
+				dispatchDirect(hdr, func(reqCtx context.Context) error {
+					return s.handleCursorNext(reqCtx, writeClient, writeClientError, hdr, st, sections)
+				})
 			case nwCmdCursorClose:
-				if err := s.handleCursorClose(clientConn, hdr, st, sections); err != nil {
-					return
+				if err := s.handleCursorClose(writeClient, writeClientError, hdr, st, sections); err != nil {
+					goto cleanup
 				}
 			case nwCmdOpenCollection:
-				if err := s.handleOpenCollection(clientConn, hdr, st, sections); err != nil {
-					return
+				if err := s.handleOpenCollection(writeClient, writeClientError, hdr, st, sections); err != nil {
+					goto cleanup
 				}
 			case nwCmdCloseCollection:
-				if err := s.handleCloseCollection(clientConn, hdr, st, sections); err != nil {
-					return
+				if err := s.handleCloseCollection(writeClient, writeClientError, hdr, st, sections); err != nil {
+					goto cleanup
 				}
 			case nwCmdListCollections:
-				if err := s.handleListCollections(ctx, clientConn, hdr); err != nil {
-					return
-				}
+				dispatchDirect(hdr, func(reqCtx context.Context) error {
+					return s.handleListCollections(reqCtx, writeClient, writeClientError, hdr)
+				})
 			case nwCmdStats:
-				if err := nwWriteFrame(pipeClient, hdr, body); err != nil {
-					return
-				}
-				respHdr, respBody, rerr := nwReadFrame(pipeClient)
-				if rerr != nil {
-					return
-				}
-				if respHdr.Type == nwFrameResponse {
-					if rsecs, serr := nwDecodeSections(respBody); serr == nil {
-						if rawMeta, ok, merr := nwSingletonSection(rsecs, nwSecResponseMeta); merr == nil && ok {
-							if statsMap, derr := nwDecodeStringMap(rawMeta); derr == nil {
-								if _, hasVer := statsMap["treedb.native_wire.catalog.version"]; !hasVer {
-									statsMap["treedb.native_wire.catalog.version"] = strconv.FormatUint(s.handler.CatalogVersion(), 10)
-									respBody = nwAppendSection(nil, nwSecResponseMeta, 0, nwAppendStringMap(nil, statsMap))
-								}
-							}
-						}
-					}
-				}
-				if err := nwWriteFrame(clientConn, respHdr, respBody); err != nil {
-					return
+				statsMu.Lock()
+				statsID[hdr.RequestID] = struct{}{}
+				statsMu.Unlock()
+				if !enqueuePipe(hdr, body) {
+					goto cleanup
 				}
 			case nwCmdIndexLookup, nwCmdIndexRange, nwCmdListIndexes,
 				nwCmdDenseVectorSearch, nwCmdVectorStatus, nwCmdVectorSearchStrict,
 				nwCmdVectorSearchFast, nwCmdVectorPinSnapshot, nwCmdVectorSearchPin,
 				nwCmdVectorClosePin, nwCmdVectorInsert, nwCmdVectorReplace, nwCmdVectorDelete:
-				if err := nwWriteErrorFrame(clientConn, hdr, nwErrUnsupportedFeature, false,
+				if err := writeClientError(hdr, nwErrUnsupportedFeature, false,
 					fmt.Sprintf("nativewire command %d is not supported on distributed MVCC store", cmdID)); err != nil {
-					return
+					goto cleanup
 				}
 			default:
 				if rewritten, changed, rerr := st.rewriteCollectionHandleToName(sections); rerr != nil {
 					code, retry := nwErrorCodeFor(rerr)
-					if err := nwWriteErrorFrame(clientConn, hdr, code, retry, rerr.Error()); err != nil {
-						return
+					if err := writeClientError(hdr, code, retry, rerr.Error()); err != nil {
+						goto cleanup
 					}
 					continue
 				} else if changed {
 					body = rewritten
 				}
-				if err := forwardAndRelay(hdr, body); err != nil {
-					return
+				if !enqueuePipe(hdr, body) {
+					goto cleanup
 				}
 			}
 		default:
-			if err := nwWriteErrorFrame(clientConn, hdr, nwErrInvalidCommand, false, fmt.Sprintf("unexpected frame type %d", hdr.Type)); err != nil {
-				return
+			if err := writeClientError(hdr, nwErrInvalidCommand, false, fmt.Sprintf("unexpected frame type %d", hdr.Type)); err != nil {
+				goto cleanup
 			}
 		}
 	}
+
+cleanup:
+	close(pipeWriteCh)
+	if !goaway {
+		connCancel()
+		_ = pipeClient.Close()
+		_ = pipeServer.Close()
+	}
+	writerWG.Wait()
+	relayWG.Wait()
+	connCancel()
+	_ = pipeClient.Close()
+	_ = pipeServer.Close()
+	reqWG.Wait()
 }
 
 func nwReadMetaLinearizableSection() []byte {
@@ -519,37 +650,53 @@ func nwReadMetaLinearizableSection() []byte {
 	})
 }
 
-func (s *NativeMVCCServer) handleGetMany(ctx context.Context, w io.Writer, hdr nwFrameHeader, st *nwMVCCConnState, sections []nwSection) error {
+type nwWriteFrameFn func(hdr nwFrameHeader, body []byte) error
+type nwWriteErrFn func(req nwFrameHeader, code uint64, retryable bool, msg string) error
+
+func (s *NativeMVCCServer) handleGetMany(
+	ctx context.Context,
+	writeClient nwWriteFrameFn,
+	writeErr nwWriteErrFn,
+	hdr nwFrameHeader,
+	st *nwMVCCConnState,
+	sections []nwSection,
+) error {
+	if s.testBeforeReadHook != nil {
+		if err := s.testBeforeReadHook(ctx); err != nil {
+			code, retry := nwErrorCodeFor(err)
+			return writeErr(hdr, code, retry, err.Error())
+		}
+	}
 	rawRef, ok, err := nwSingletonSection(sections, nwSecCollectionRef)
 	if err != nil || !ok {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, "get_many missing collection_ref")
+		return writeErr(hdr, nwErrInvalidCommand, false, "get_many missing collection_ref")
 	}
 	collName, err := st.resolveCollectionRef(rawRef)
 	if err != nil {
 		code, retry := nwErrorCodeFor(err)
-		return nwWriteErrorFrame(w, hdr, code, retry, err.Error())
+		return writeErr(hdr, code, retry, err.Error())
 	}
 	rawIDs, ok, err := nwSingletonSection(sections, nwSecDocumentIDs)
 	if err != nil || !ok {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, "get_many missing document_ids")
+		return writeErr(hdr, nwErrInvalidCommand, false, "get_many missing document_ids")
 	}
 	ids, err := nwDecodeByteVector(rawIDs)
 	if err != nil {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, err.Error())
+		return writeErr(hdr, nwErrInvalidCommand, false, err.Error())
 	}
 	if rawPolicy, hasPolicy, perr := nwSingletonSection(sections, nwSecConsistencyPolicy); perr != nil {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, perr.Error())
+		return writeErr(hdr, nwErrInvalidCommand, false, perr.Error())
 	} else if hasPolicy {
 		pol, n, uerr := nwReadUvarint(rawPolicy)
 		if uerr != nil || n != len(rawPolicy) || pol < 1 || pol > 4 {
-			return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, "invalid consistency_policy")
+			return writeErr(hdr, nwErrInvalidCommand, false, "invalid consistency_policy")
 		}
 	}
 
 	docs, present, err := s.handler.GetDocuments(ctx, collName, ids)
 	if err != nil {
 		code, retry := nwErrorCodeFor(err)
-		return nwWriteErrorFrame(w, hdr, code, retry, err.Error())
+		return writeErr(hdr, code, retry, err.Error())
 	}
 
 	presence := make([]byte, (len(present)+7)/8)
@@ -562,7 +709,7 @@ func (s *NativeMVCCServer) handleGetMany(ctx context.Context, w io.Writer, hdr n
 	body = nwAppendSection(body, nwSecPresenceBitmap, 0, presence)
 	body = nwAppendSection(body, nwSecDocuments, 0, nwAppendByteVector(nil, docs...))
 	body = nwAppendSection(body, nwSecResponseMeta, 0, nwReadMetaLinearizableSection())
-	return nwWriteFrame(w, nwFrameHeader{
+	return writeClient(nwFrameHeader{
 		Type:      nwFrameResponse,
 		StreamID:  hdr.StreamID,
 		RequestID: hdr.RequestID,
@@ -616,7 +763,14 @@ func nwEncodeCursorMeta(cursorID uint64, items, totalBytes int, hasMore bool) []
 	return dst
 }
 
-func nwWriteScanBatchResponse(w io.Writer, hdr nwFrameHeader, batch []collections.DocumentRecord, cursorID uint64, totalBytes int, hasMore, truncated bool) error {
+func nwWriteScanBatchResponse(
+	writeClient nwWriteFrameFn,
+	hdr nwFrameHeader,
+	batch []collections.DocumentRecord,
+	cursorID uint64,
+	totalBytes int,
+	hasMore, truncated bool,
+) error {
 	ids := make([][]byte, len(batch))
 	docs := make([][]byte, len(batch))
 	for i := range batch {
@@ -631,160 +785,264 @@ func nwWriteScanBatchResponse(w io.Writer, hdr nwFrameHeader, batch []collection
 		body = nwAppendSection(body, nwSecTruncated, 0, []byte{1})
 	}
 	body = nwAppendSection(body, nwSecResponseMeta, 0, nwReadMetaLinearizableSection())
-	return nwWriteFrame(w, nwFrameHeader{
+	return writeClient(nwFrameHeader{
 		Type:      nwFrameResponse,
 		StreamID:  hdr.StreamID,
 		RequestID: hdr.RequestID,
 	}, body)
 }
 
-func (s *NativeMVCCServer) handleOpenScan(ctx context.Context, w io.Writer, hdr nwFrameHeader, st *nwMVCCConnState, sections []nwSection) error {
+func (s *NativeMVCCServer) handleOpenScan(
+	ctx context.Context,
+	writeClient nwWriteFrameFn,
+	writeErr nwWriteErrFn,
+	hdr nwFrameHeader,
+	st *nwMVCCConnState,
+	sections []nwSection,
+) error {
+	if s.testBeforeReadHook != nil {
+		if err := s.testBeforeReadHook(ctx); err != nil {
+			code, retry := nwErrorCodeFor(err)
+			return writeErr(hdr, code, retry, err.Error())
+		}
+	}
 	if _, hasFilter, err := nwSingletonSection(sections, nwSecTier1Payload); err != nil {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, err.Error())
+		return writeErr(hdr, nwErrInvalidCommand, false, err.Error())
 	} else if hasFilter {
-		return nwWriteErrorFrame(w, hdr, nwErrUnsupportedFeature, false, "filtered open_scan is not supported on distributed MVCC nativewire")
+		return writeErr(hdr, nwErrUnsupportedFeature, false, "filtered open_scan is not supported on distributed MVCC nativewire")
 	}
 	rawRef, ok, err := nwSingletonSection(sections, nwSecCollectionRef)
 	if err != nil || !ok {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, "open_scan missing collection_ref")
+		return writeErr(hdr, nwErrInvalidCommand, false, "open_scan missing collection_ref")
 	}
 	collName, err := st.resolveCollectionRef(rawRef)
 	if err != nil {
 		code, retry := nwErrorCodeFor(err)
-		return nwWriteErrorFrame(w, hdr, code, retry, err.Error())
+		return writeErr(hdr, code, retry, err.Error())
 	}
 	maxItems, maxBytes, err := nwDecodeCursorLimits(sections)
 	if err != nil {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, err.Error())
+		return writeErr(hdr, nwErrInvalidCommand, false, err.Error())
 	}
-	records, truncated, err := s.handler.ScanDocuments(ctx, collName, nwDefaultMaxScanDocs)
+	records, hasMoreDB, snapTS, err := s.handler.ScanDocumentsFrom(ctx, collName, nil, hlc.Timestamp{}, s.effectiveScanPageSize())
 	if err != nil {
 		code, retry := nwErrorCodeFor(err)
-		return nwWriteErrorFrame(w, hdr, code, retry, err.Error())
+		return writeErr(hdr, code, retry, err.Error())
 	}
 	end, totalBytes := nwSplitScanBatch(records, 0, maxItems, maxBytes)
 	var cursorID uint64
-	hasMore := end < len(records)
+	hasMore := end < len(records) || hasMoreDB
 	if hasMore {
+		var lastID []byte
+		if len(records) > 0 {
+			lastID = bytes.Clone(records[len(records)-1].ID)
+		}
+		st.mu.Lock()
 		st.nextCursor++
 		cursorID = st.nextCursor
 		st.cursors[cursorID] = &nwMVCCCursor{
-			records:   records,
-			pos:       end,
-			truncated: truncated,
+			collection: collName,
+			snapTS:     snapTS,
+			records:    records,
+			pos:        end,
+			hasMoreDB:  hasMoreDB,
+			lastID:     lastID,
 		}
+		st.mu.Unlock()
 	}
-	return nwWriteScanBatchResponse(w, hdr, records[:end], cursorID, totalBytes, hasMore, truncated)
+	return nwWriteScanBatchResponse(writeClient, hdr, records[:end], cursorID, totalBytes, hasMore, false)
 }
 
-func (s *NativeMVCCServer) handleCursorNext(w io.Writer, hdr nwFrameHeader, st *nwMVCCConnState, sections []nwSection) error {
+func (s *NativeMVCCServer) handleCursorNext(
+	ctx context.Context,
+	writeClient nwWriteFrameFn,
+	writeErr nwWriteErrFn,
+	hdr nwFrameHeader,
+	st *nwMVCCConnState,
+	sections []nwSection,
+) error {
+	if s.testBeforeReadHook != nil {
+		if err := s.testBeforeReadHook(ctx); err != nil {
+			code, retry := nwErrorCodeFor(err)
+			return writeErr(hdr, code, retry, err.Error())
+		}
+	}
 	rawRef, ok, err := nwSingletonSection(sections, nwSecCursorRef)
 	if err != nil || !ok {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, "cursor_next missing cursor_ref")
+		return writeErr(hdr, nwErrInvalidCommand, false, "cursor_next missing cursor_ref")
 	}
 	cursorID, n, err := nwReadUvarint(rawRef)
 	if err != nil || n != len(rawRef) || cursorID == 0 {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, "invalid cursor_ref")
+		return writeErr(hdr, nwErrInvalidCommand, false, "invalid cursor_ref")
 	}
 	maxItems, maxBytes, err := nwDecodeCursorLimits(sections)
 	if err != nil {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, err.Error())
+		return writeErr(hdr, nwErrInvalidCommand, false, err.Error())
 	}
+
+	st.mu.Lock()
 	cur, ok := st.cursors[cursorID]
 	if !ok {
-		return nwWriteErrorFrame(w, hdr, nwErrCursorNotFound, false, fmt.Sprintf("cursor %d not found", cursorID))
+		st.mu.Unlock()
+		return writeErr(hdr, nwErrCursorNotFound, false, fmt.Sprintf("cursor %d not found", cursorID))
 	}
+	// Detach cursor while serving this batch so concurrent calls cannot race on cur.
+	delete(st.cursors, cursorID)
+	st.mu.Unlock()
+
+	if cur.pos >= len(cur.records) && cur.hasMoreDB {
+		nextRecs, moreDB, _, ferr := s.handler.ScanDocumentsFrom(ctx, cur.collection, cur.lastID, cur.snapTS, s.effectiveScanPageSize())
+		if ferr != nil {
+			// Restore cursor on transient error so caller can retry or close.
+			st.mu.Lock()
+			st.cursors[cursorID] = cur
+			st.mu.Unlock()
+			code, retry := nwErrorCodeFor(ferr)
+			return writeErr(hdr, code, retry, ferr.Error())
+		}
+		cur.records = nextRecs
+		cur.pos = 0
+		cur.hasMoreDB = moreDB
+		if len(nextRecs) > 0 {
+			cur.lastID = bytes.Clone(nextRecs[len(nextRecs)-1].ID)
+		}
+	}
+
 	end, totalBytes := nwSplitScanBatch(cur.records, cur.pos, maxItems, maxBytes)
 	batch := cur.records[cur.pos:end]
 	cur.pos = end
-	hasMore := cur.pos < len(cur.records)
+	hasMore := cur.pos < len(cur.records) || cur.hasMoreDB
 	outCursorID := cursorID
-	if !hasMore {
-		delete(st.cursors, cursorID)
+	if hasMore {
+		st.mu.Lock()
+		st.cursors[cursorID] = cur
+		st.mu.Unlock()
+	} else {
 		outCursorID = 0
 	}
-	return nwWriteScanBatchResponse(w, hdr, batch, outCursorID, totalBytes, hasMore, cur.truncated)
+	return nwWriteScanBatchResponse(writeClient, hdr, batch, outCursorID, totalBytes, hasMore, false)
 }
 
-func (s *NativeMVCCServer) handleCursorClose(w io.Writer, hdr nwFrameHeader, st *nwMVCCConnState, sections []nwSection) error {
+func (s *NativeMVCCServer) handleCursorClose(
+	writeClient nwWriteFrameFn,
+	writeErr nwWriteErrFn,
+	hdr nwFrameHeader,
+	st *nwMVCCConnState,
+	sections []nwSection,
+) error {
 	rawRef, ok, err := nwSingletonSection(sections, nwSecCursorRef)
 	if err != nil || !ok {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, "cursor_close missing cursor_ref")
+		return writeErr(hdr, nwErrInvalidCommand, false, "cursor_close missing cursor_ref")
 	}
 	cursorID, n, err := nwReadUvarint(rawRef)
 	if err != nil || n != len(rawRef) || cursorID == 0 {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, "invalid cursor_ref")
+		return writeErr(hdr, nwErrInvalidCommand, false, "invalid cursor_ref")
 	}
-	if _, ok := st.cursors[cursorID]; !ok {
-		return nwWriteErrorFrame(w, hdr, nwErrCursorNotFound, false, fmt.Sprintf("cursor %d not found", cursorID))
+	st.mu.Lock()
+	_, ok = st.cursors[cursorID]
+	if ok {
+		delete(st.cursors, cursorID)
 	}
-	delete(st.cursors, cursorID)
-	return nwWriteFrame(w, nwFrameHeader{
+	st.mu.Unlock()
+	if !ok {
+		return writeErr(hdr, nwErrCursorNotFound, false, fmt.Sprintf("cursor %d not found", cursorID))
+	}
+	return writeClient(nwFrameHeader{
 		Type:      nwFrameResponse,
 		StreamID:  hdr.StreamID,
 		RequestID: hdr.RequestID,
 	}, nil)
 }
 
-func (s *NativeMVCCServer) handleOpenCollection(w io.Writer, hdr nwFrameHeader, st *nwMVCCConnState, sections []nwSection) error {
+func (s *NativeMVCCServer) handleOpenCollection(
+	writeClient nwWriteFrameFn,
+	writeErr nwWriteErrFn,
+	hdr nwFrameHeader,
+	st *nwMVCCConnState,
+	sections []nwSection,
+) error {
 	rawRef, ok, err := nwSingletonSection(sections, nwSecCollectionRef)
 	if err != nil || !ok {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, "open_collection missing collection_ref")
+		return writeErr(hdr, nwErrInvalidCommand, false, "open_collection missing collection_ref")
 	}
 	name, err := nwDecodeCollectionNameRef(rawRef)
 	if err != nil {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, err.Error())
+		return writeErr(hdr, nwErrInvalidCommand, false, err.Error())
 	}
+	st.mu.Lock()
 	st.nextHandle++
 	handle := st.nextHandle
 	st.handles[handle] = name
+	st.mu.Unlock()
 	body := nwAppendSection(nil, nwSecCollectionHandle, 0, binary.AppendUvarint(nil, handle))
-	return nwWriteFrame(w, nwFrameHeader{
+	return writeClient(nwFrameHeader{
 		Type:      nwFrameResponse,
 		StreamID:  hdr.StreamID,
 		RequestID: hdr.RequestID,
 	}, body)
 }
 
-func (s *NativeMVCCServer) handleCloseCollection(w io.Writer, hdr nwFrameHeader, st *nwMVCCConnState, sections []nwSection) error {
+func (s *NativeMVCCServer) handleCloseCollection(
+	writeClient nwWriteFrameFn,
+	writeErr nwWriteErrFn,
+	hdr nwFrameHeader,
+	st *nwMVCCConnState,
+	sections []nwSection,
+) error {
 	var handle uint64
 	if rawRef, ok, err := nwSingletonSection(sections, nwSecCollectionRef); err == nil && ok {
 		if len(rawRef) < 2 || rawRef[0] != nwCollectionRefTagHandle {
-			return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, "close_collection requires collection handle ref")
+			return writeErr(hdr, nwErrInvalidCommand, false, "close_collection requires collection handle ref")
 		}
 		h, n, uerr := nwReadUvarint(rawRef[1:])
 		if uerr != nil || n != len(rawRef[1:]) {
-			return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, "invalid collection handle ref")
+			return writeErr(hdr, nwErrInvalidCommand, false, "invalid collection handle ref")
 		}
 		handle = h
 	} else if rawHandle, ok, err := nwSingletonSection(sections, nwSecCollectionHandle); err == nil && ok {
 		h, n, uerr := nwReadUvarint(rawHandle)
 		if uerr != nil || n != len(rawHandle) {
-			return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, "invalid collection_handle")
+			return writeErr(hdr, nwErrInvalidCommand, false, "invalid collection_handle")
 		}
 		handle = h
 	} else {
-		return nwWriteErrorFrame(w, hdr, nwErrInvalidCommand, false, "close_collection missing collection handle")
+		return writeErr(hdr, nwErrInvalidCommand, false, "close_collection missing collection handle")
 	}
-	if _, ok := st.handles[handle]; !ok {
-		return nwWriteErrorFrame(w, hdr, nwErrCollectionNotFound, false, fmt.Sprintf("collection handle %d not found", handle))
+	st.mu.Lock()
+	_, ok := st.handles[handle]
+	if ok {
+		delete(st.handles, handle)
 	}
-	delete(st.handles, handle)
-	return nwWriteFrame(w, nwFrameHeader{
+	st.mu.Unlock()
+	if !ok {
+		return writeErr(hdr, nwErrCollectionNotFound, false, fmt.Sprintf("collection handle %d not found", handle))
+	}
+	return writeClient(nwFrameHeader{
 		Type:      nwFrameResponse,
 		StreamID:  hdr.StreamID,
 		RequestID: hdr.RequestID,
 	}, nil)
 }
 
-func (s *NativeMVCCServer) handleListCollections(ctx context.Context, w io.Writer, hdr nwFrameHeader) error {
+func (s *NativeMVCCServer) handleListCollections(
+	ctx context.Context,
+	writeClient nwWriteFrameFn,
+	writeErr nwWriteErrFn,
+	hdr nwFrameHeader,
+) error {
+	if s.testBeforeReadHook != nil {
+		if err := s.testBeforeReadHook(ctx); err != nil {
+			code, retry := nwErrorCodeFor(err)
+			return writeErr(hdr, code, retry, err.Error())
+		}
+	}
 	metas, err := s.handler.ListCollections(ctx)
 	if err != nil {
 		code, retry := nwErrorCodeFor(err)
-		return nwWriteErrorFrame(w, hdr, code, retry, err.Error())
+		return writeErr(hdr, code, retry, err.Error())
 	}
 	body := nwAppendSection(nil, nwSecCollectionMeta, 0, nwAppendByteVector(nil, metas...))
-	return nwWriteFrame(w, nwFrameHeader{
+	return writeClient(nwFrameHeader{
 		Type:      nwFrameResponse,
 		StreamID:  hdr.StreamID,
 		RequestID: hdr.RequestID,

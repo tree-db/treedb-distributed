@@ -16,6 +16,7 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/protocol/nativewire"
 
+	"github.com/tree-db/treedb-distributed/hlc"
 	"github.com/tree-db/treedb-distributed/txn"
 )
 
@@ -1164,23 +1165,59 @@ func (h *NativeTxnHandler) GetDocuments(ctx context.Context, collection string, 
 // authoritative TxnCoordinator MVCC store at a single linearizable SERIALIZABLE
 // snapshot.
 func (h *NativeTxnHandler) ScanDocuments(ctx context.Context, collection string, maxDocs int) ([]collections.DocumentRecord, bool, error) {
+	records, hasMore, _, err := h.ScanDocumentsFrom(ctx, collection, nil, hlc.Timestamp{}, maxDocs)
+	return records, hasMore, err
+}
+
+// ScanDocumentsFrom scans up to maxDocs committed documents in collection
+// strictly after afterID (or from the start of the collection when afterID is
+// empty) at snapTS (or at a fresh linearizable SERIALIZABLE snapshot when
+// snapTS is zero). It returns the fetched records, whether additional documents
+// exist beyond this page at the same snapshot, and the snapshot ReadTS to reuse
+// for subsequent CursorNext continuation calls.
+func (h *NativeTxnHandler) ScanDocumentsFrom(
+	ctx context.Context,
+	collection string,
+	afterID []byte,
+	snapTS hlc.Timestamp,
+	maxDocs int,
+) ([]collections.DocumentRecord, bool, hlc.Timestamp, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	prefix, err := h.collPrefixForCollection(collection)
 	if err != nil {
-		return nil, false, err
+		return nil, false, hlc.Timestamp{}, err
 	}
-	tx := h.coord.BeginReadOnly(txn.IsolationSerializable)
+	upper := sqlPrefixUpper(prefix)
+	start := prefix
+	if len(afterID) > 0 {
+		start = make([]byte, len(prefix)+len(afterID)+1)
+		copy(start, prefix)
+		copy(start[len(prefix):], afterID)
+		start[len(start)-1] = 0x00
+	}
+	if len(upper) > 0 && bytes.Compare(start, upper) >= 0 {
+		return nil, false, snapTS, nil
+	}
+
+	var tx *txn.CoordinatorTx
+	if snapTS.IsZero() {
+		tx = h.coord.BeginReadOnly(txn.IsolationSerializable)
+	} else {
+		tx = h.coord.BeginReadOnlyAt(snapTS)
+	}
 	defer func() { _ = tx.Abort(ctx) }()
-	entries, err := tx.Scan(ctx, prefix, sqlPrefixUpper(prefix))
+
+	entries, err := tx.Scan(ctx, start, upper)
 	if err != nil {
-		return nil, false, mapMongoTxnErr(err)
+		return nil, false, hlc.Timestamp{}, mapMongoTxnErr(err)
 	}
-	truncated := false
+	readTS := tx.ReadTS()
+	hasMore := false
 	if maxDocs > 0 && len(entries) > maxDocs {
 		entries = entries[:maxDocs]
-		truncated = true
+		hasMore = true
 	}
 	records := make([]collections.DocumentRecord, 0, len(entries))
 	for _, e := range entries {
@@ -1193,7 +1230,7 @@ func (h *NativeTxnHandler) ScanDocuments(ctx context.Context, collection string,
 			Document: e.Value,
 		})
 	}
-	return records, truncated, nil
+	return records, hasMore, readTS, nil
 }
 
 // ListCollections returns encoded nativewire CollectionMeta blobs for all
