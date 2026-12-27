@@ -2175,13 +2175,14 @@ func (rs *ReplicatedTxnStore) resolveConflictReplicated(
 }
 
 // updateClockWithSkewWait updates rs.clock with ts, reconciling bounded
-// promotion-floor-induced skew rejections on lagging peers: when a promoted
-// peer raised its ReadTSCache floor to physical + MaxOffset, a valid timestamp
-// just above that floor can exceed a lagging peer's physical + MaxOffset while
-// remaining within <= 2*MaxOffset (+ 1ms MVCC tick margin). In that bounded
-// window we sleep until the local physical clock catches up (respecting ctx
-// cancellation/deadline) and retry Clock.Update; far-future timestamps exceeding
-// the window are rejected immediately before any read protection is recorded.
+// promotion-floor- and merge-fence-induced skew rejections on lagging peers:
+// when a promoted or merged peer raised its ReadTSCache floor up to
+// physical + 2*MaxOffset, a valid timestamp just above that floor can exceed a
+// lagging peer's physical + MaxOffset while remaining within <= 3*MaxOffset
+// (+ 1ms MVCC tick margin). In that bounded window we sleep until the local
+// physical clock catches up (respecting ctx cancellation/deadline) and retry
+// Clock.Update; far-future timestamps exceeding the window are rejected
+// immediately before any read protection is recorded.
 func (rs *ReplicatedTxnStore) updateClockWithSkewWait(ctx context.Context, ts hlc.Timestamp) (hlc.Timestamp, error) {
 	if rs.clock == nil || ts.IsZero() {
 		return ts, nil
@@ -2205,7 +2206,7 @@ func (rs *ReplicatedTxnStore) updateClockWithSkewWait(ctx context.Context, ts hl
 		if ts.WallTime <= physNow {
 			continue
 		}
-		maxAllowedSkew := 2*maxOffset.Nanoseconds() + int64(time.Millisecond)
+		maxAllowedSkew := 3*maxOffset.Nanoseconds() + int64(time.Millisecond)
 		if physNow <= math.MaxInt64-maxAllowedSkew && ts.WallTime > physNow+maxAllowedSkew {
 			return hlc.Timestamp{}, err
 		}

@@ -2901,6 +2901,22 @@ func TestReplicatedTxnStore_PromotionDerivedTimestampOnLaggingPeer(t *testing.T)
 		t.Fatalf("ExecuteRefreshReadSpans with promotion-derived ts failed after catch-up: %v", err)
 	}
 
+	// Post-merge-fence timestamp (~2.5*MaxOffset ahead of lagging Peer B) MUST
+	// also succeed cleanly after Peer B's physical clock catches up!
+	mergeFenceTS := nextMVCCSafeTimestamp(rsA.CaptureMergeReadFence("range-2"))
+	if _, uerr := clkB.Update(mergeFenceTS); !errors.Is(uerr, hlc.ErrClockSkewExceeded) {
+		t.Fatalf("expected raw clkB.Update(mergeFenceTS) to fail with ErrClockSkewExceeded, got %v", uerr)
+	}
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		// Advance Peer B by 400ms so mergeFenceTS (~600ms ahead of B) falls within B + MaxOffset (250ms).
+		srcB.wallNano.Add(int64(400 * time.Millisecond))
+	}()
+	recMerge := &TxnRecord{ID: TxnID{0xD1, 0x04}, Isolation: IsolationSerializable, ReadTS: mergeFenceTS}
+	if _, _, _, err := rsB.ExecuteReadKey(readCtx, hostB, nil, recMerge, []byte("k-merge-fence")); err != nil {
+		t.Fatalf("ExecuteReadKey with post-merge-fence ts (~2.5*MaxOffset) failed after catch-up: %v", err)
+	}
+
 	// (b) Far-future timestamps (+10s and year 2100) MUST be rejected IMMEDIATELY
 	// without sleeping or recording any read protection.
 	for _, tc := range []struct {
