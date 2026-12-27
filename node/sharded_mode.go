@@ -25,6 +25,7 @@ import (
 
 	"github.com/tree-db/treedb-distributed/controlplane"
 	"github.com/tree-db/treedb-distributed/gateway"
+	"github.com/tree-db/treedb-distributed/hlc"
 	"github.com/tree-db/treedb-distributed/loglet/safekeeper"
 	"github.com/tree-db/treedb-distributed/rangedir"
 	"github.com/tree-db/treedb-distributed/transport/tcp"
@@ -113,23 +114,31 @@ func extractMultiRangeRoutingKey(payload []byte) ([]byte, bool) {
 
 func (n *Node) initMultiRangeMode(ctx context.Context, normCfg NodeConfig) error {
 	rm, err := NewRangeManager(ctx, RangeManagerConfig{
-		NodeID:             normCfg.NodeID,
-		OwnerID:            normCfg.OwnerID,
-		DataDir:            normCfg.DataDir,
-		RaftAddr:           normCfg.RaftAddr,
-		P2PStreamAddr:      normCfg.P2PStreamAddr,
-		Peers:              normCfg.Peers,
-		PeerStreamAddrs:    normCfg.PeerStreamAddrs,
-		DBOptions:          n.hostDBOptions(),
-		DefaultDBProfile:   n.dbProfile(),
-		WALOptions:         safekeeper.DiskWALOptions{DisableSync: normCfg.DisableWALSync},
-		TickInterval:       normCfg.TickInterval,
-		ElectionTick:       normCfg.ElectionTick,
-		HeartbeatTick:      normCfg.HeartbeatTick,
-		PollInterval:       normCfg.PollInterval,
-		ApplyFuncFactory:   n.makeMultiRangeApplyFunc,
-		CanBatchApply:      canBatchKVCommand,
-		ExtractRoutingKey:  extractMultiRangeRoutingKey,
+		NodeID:            normCfg.NodeID,
+		OwnerID:           normCfg.OwnerID,
+		DataDir:           normCfg.DataDir,
+		RaftAddr:          normCfg.RaftAddr,
+		P2PStreamAddr:     normCfg.P2PStreamAddr,
+		Peers:             normCfg.Peers,
+		PeerStreamAddrs:   normCfg.PeerStreamAddrs,
+		DBOptions:         n.hostDBOptions(),
+		DefaultDBProfile:  n.dbProfile(),
+		WALOptions:        safekeeper.DiskWALOptions{DisableSync: normCfg.DisableWALSync},
+		TickInterval:      normCfg.TickInterval,
+		ElectionTick:      normCfg.ElectionTick,
+		HeartbeatTick:     normCfg.HeartbeatTick,
+		PollInterval:      normCfg.PollInterval,
+		ApplyFuncFactory:  n.makeMultiRangeApplyFunc,
+		CanBatchApply:     canBatchKVCommand,
+		ExtractRoutingKey: extractMultiRangeRoutingKey,
+		OnBeforeMergePublish: func(leftPartID, rightPartID string, rightReadFenceWall int64, rightReadFenceLogical uint32) {
+			if n.replicatedTxn != nil {
+				n.replicatedTxn.InstallMergeReadFence(leftPartID, rightPartID, hlc.Timestamp{
+					WallTime: rightReadFenceWall,
+					Logical:  rightReadFenceLogical,
+				})
+			}
+		},
 		TLS:                normCfg.TLS,
 		EnableWANLanes:     normCfg.WANLanes,
 		MaxBulkBytesPerSec: normCfg.WANMaxBulkBytesPerSec,
@@ -192,6 +201,13 @@ func (n *Node) initMultiRangeMode(ctx context.Context, normCfg NodeConfig) error
 		Directory: dir,
 		Cache:     cache,
 		Registry:  rm,
+		MergeReadFenceProvider: func(rightPartID string) (int64, uint32) {
+			if n.replicatedTxn == nil {
+				return 0, 0
+			}
+			ts := n.replicatedTxn.CaptureMergeReadFence(rightPartID)
+			return ts.WallTime, ts.Logical
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("node: init split coordinator: %w", err)
@@ -2069,15 +2085,21 @@ func (n *Node) handleV1RangesExecMergeBarrier(w http.ResponseWriter, r *http.Req
 		n.writeRangeAdminError(w, err)
 		return
 	}
+	var rightFence hlc.Timestamp
+	if n.replicatedTxn != nil {
+		rightFence = n.replicatedTxn.CaptureMergeReadFence(rightID.PartitionID())
+	}
 	payload := virtuallog.MergeBarrierPayload{
-		LeftPartitionID:  leftID.PartitionID(),
-		RightPartitionID: rightID.PartitionID(),
-		RightRangeID:     uint64(rightID),
-		RightStartKey:    append([]byte(nil), req.Right.StartKey...),
-		RightEndKey:      append([]byte(nil), req.Right.EndKey...),
-		RightSealedEpoch: rightSealedWM.Epoch,
-		RightSealedIndex: rightSealedWM.Index,
-		NextRangeEpoch:   req.NextRangeEpoch,
+		LeftPartitionID:       leftID.PartitionID(),
+		RightPartitionID:      rightID.PartitionID(),
+		RightRangeID:          uint64(rightID),
+		RightStartKey:         append([]byte(nil), req.Right.StartKey...),
+		RightEndKey:           append([]byte(nil), req.Right.EndKey...),
+		RightSealedEpoch:      rightSealedWM.Epoch,
+		RightSealedIndex:      rightSealedWM.Index,
+		RightReadFenceWall:    rightFence.WallTime,
+		RightReadFenceLogical: rightFence.Logical,
+		NextRangeEpoch:        req.NextRangeEpoch,
 	}
 	applyRes, err := leftHost.ProposeMergeBarrier(r.Context(), payload)
 	if err != nil {

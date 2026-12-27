@@ -52,7 +52,13 @@ type SplitCoordinatorConfig struct {
 	Registry       RangeHostRegistry
 	ReplicaAligner func(ctx context.Context, left, right RangeDescriptor) (RangeDescriptor, RangeDescriptor, error)
 	OnBarrierStep  func(ctx context.Context, step BarrierStep, rangeID RangeID) error
-	World          *dst.World
+	// MergeReadFenceProvider optionally captures a conservative ReadTSCache
+	// fence timestamp (WallTime, Logical) from rightPartitionID immediately
+	// after FreezeForMerge seals the right range so it can be carried in
+	// MergeBarrierPayload and installed on leftPartitionID before admitting
+	// writes to absorbed keys.
+	MergeReadFenceProvider func(rightPartitionID string) (wall int64, logical uint32)
+	World                  *dst.World
 }
 
 // SplitOutcome reports the result of a committed AdminSplit operation.
@@ -74,12 +80,13 @@ type MergeOutcome struct {
 // SplitCoordinator orchestrates crash-idempotent online O(1) SplitBarrier and
 // MergeBarrier transitions across PartitionHosts and the _meta Directory.
 type SplitCoordinator struct {
-	dir            *Directory
-	cache          *RangeCache
-	registry       RangeHostRegistry
-	replicaAligner func(ctx context.Context, left, right RangeDescriptor) (RangeDescriptor, RangeDescriptor, error)
-	onBarrierStep  func(ctx context.Context, step BarrierStep, rangeID RangeID) error
-	world          *dst.World
+	dir                    *Directory
+	cache                  *RangeCache
+	registry               RangeHostRegistry
+	replicaAligner         func(ctx context.Context, left, right RangeDescriptor) (RangeDescriptor, RangeDescriptor, error)
+	onBarrierStep          func(ctx context.Context, step BarrierStep, rangeID RangeID) error
+	mergeReadFenceProvider func(rightPartitionID string) (wall int64, logical uint32)
+	world                  *dst.World
 
 	mu dst.Mutex
 }
@@ -93,12 +100,13 @@ func NewSplitCoordinator(cfg SplitCoordinatorConfig) (*SplitCoordinator, error) 
 		return nil, fmt.Errorf("%w: SplitCoordinator requires non-nil Registry", ErrInvalidRangeLayout)
 	}
 	return &SplitCoordinator{
-		dir:            cfg.Directory,
-		cache:          cfg.Cache,
-		registry:       cfg.Registry,
-		replicaAligner: cfg.ReplicaAligner,
-		onBarrierStep:  cfg.OnBarrierStep,
-		world:          dst.Or(cfg.World),
+		dir:                    cfg.Directory,
+		cache:                  cfg.Cache,
+		registry:               cfg.Registry,
+		replicaAligner:         cfg.ReplicaAligner,
+		onBarrierStep:          cfg.OnBarrierStep,
+		mergeReadFenceProvider: cfg.MergeReadFenceProvider,
+		world:                  dst.Or(cfg.World),
 	}, nil
 }
 
@@ -307,16 +315,26 @@ func (sc *SplitCoordinator) executeMergeLocked(ctx context.Context, leftID, righ
 	}
 
 	// Step 2: Commit MergeBarrier on leftHost carrying R_right's sealed
-	// watermark so followers refuse to expand R_left before R_right drains.
+	// watermark so followers refuse to expand R_left before R_right drains,
+	// plus R_right's conservative post-freeze ReadTSCache fence.
+	var (
+		rightFenceWall    int64
+		rightFenceLogical uint32
+	)
+	if sc.mergeReadFenceProvider != nil {
+		rightFenceWall, rightFenceLogical = sc.mergeReadFenceProvider(rightID.PartitionID())
+	}
 	payload := virtuallog.MergeBarrierPayload{
-		LeftPartitionID:  leftID.PartitionID(),
-		RightPartitionID: rightID.PartitionID(),
-		RightRangeID:     uint64(rightID),
-		RightStartKey:    cloneCanonicalKey(rightDesc.StartKey),
-		RightEndKey:      cloneCanonicalKey(rightDesc.EndKey),
-		RightSealedEpoch: rightSealedWM.Epoch,
-		RightSealedIndex: rightSealedWM.Index,
-		NextRangeEpoch:   nextEpoch,
+		LeftPartitionID:       leftID.PartitionID(),
+		RightPartitionID:      rightID.PartitionID(),
+		RightRangeID:          uint64(rightID),
+		RightStartKey:         cloneCanonicalKey(rightDesc.StartKey),
+		RightEndKey:           cloneCanonicalKey(rightDesc.EndKey),
+		RightSealedEpoch:      rightSealedWM.Epoch,
+		RightSealedIndex:      rightSealedWM.Index,
+		RightReadFenceWall:    rightFenceWall,
+		RightReadFenceLogical: rightFenceLogical,
+		NextRangeEpoch:        nextEpoch,
 	}
 	applyRes, err := leftHost.ProposeMergeBarrier(ctx, payload)
 	if err != nil {

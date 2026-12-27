@@ -93,6 +93,12 @@ type PartitionHostConfig struct {
 	// strictly outside dbMu and opMu).
 	OnSplitApplied func(left, right RangeBoundsDescriptor)
 
+	// OnBeforeMergePublish optionally registers a fast leaf-lock callback
+	// invoked immediately before a MergeBarrier publishes expanded bounds on
+	// R_left so callers can install R_right's ReadTSCache fence before any write
+	// to the absorbed key span is admitted.
+	OnBeforeMergePublish func(leftPartitionID, rightPartitionID string, rightReadFenceWall int64, rightReadFenceLogical uint32)
+
 	// ApplyFunc applies committed command envelopes during cold-mount tail
 	// replay, catch-up before applying a newer index, and as the default when
 	// Propose is called with a nil applyFn.
@@ -237,6 +243,7 @@ type PartitionHost struct {
 	requireMetaPublishOnBarrier bool
 	onSplitApplied              func(left, right RangeBoundsDescriptor)
 	onMergeApplied              func(merged RangeBoundsDescriptor, retiredRightPartID string)
+	onBeforeMergePublish        func(leftPartitionID, rightPartitionID string, rightReadFenceWall int64, rightReadFenceLogical uint32)
 	rangeSnapshotSource         RangeSnapshotSource
 	rangeInstallMu              dst.Mutex
 
@@ -590,6 +597,7 @@ func openPartitionHost(ctx context.Context, cfg PartitionHostConfig, role Role) 
 		extractRoutingKey:           cfg.ExtractRoutingKey,
 		requireMetaPublishOnBarrier: cfg.RequireMetaPublishOnBarrier,
 		onSplitApplied:              cfg.OnSplitApplied,
+		onBeforeMergePublish:        cfg.OnBeforeMergePublish,
 		rangeSnapshotSource:         cfg.RangeSnapshotSource,
 		db:                          db,
 		remoteHandle:                remoteHandle,
@@ -2809,6 +2817,14 @@ func (h *PartitionHost) replayFromLoglet(ctx context.Context, loglet Loglet, max
 			return nil
 		}
 	}
+}
+
+// IsClosed reports whether Close has been initiated on this PartitionHost.
+func (h *PartitionHost) IsClosed() bool {
+	if h == nil {
+		return true
+	}
+	return h.closedFlag.Load()
 }
 
 // Close stops any active background tailer, closes the VirtualLog (and its
