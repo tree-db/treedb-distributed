@@ -1226,7 +1226,7 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 	if err := c.enforceForeignKeysOnWrite(ctx, tx, def, newRow); err != nil {
 		return 0, err
 	}
-	if err := c.enforceNoReferencingChildren(ctx, tx, def, oldRow, newRow, false); err != nil {
+	if err := c.enforceNoReferencingChildren(ctx, tx, def, oldKey, oldRow, newRow, false); err != nil {
 		return 0, err
 	}
 	for _, col := range def.Columns {
@@ -1355,7 +1355,7 @@ func (c *distributedSQLConn) execDelete(ctx context.Context, tx *txn.Coordinator
 	if uerr := json.Unmarshal(raw, &oldRow); uerr != nil {
 		return 0, uerr
 	}
-	if err := c.enforceNoReferencingChildren(ctx, tx, def, oldRow, nil, true); err != nil {
+	if err := c.enforceNoReferencingChildren(ctx, tx, def, key, oldRow, nil, true); err != nil {
 		return 0, err
 	}
 	if err := tx.Delete(key); err != nil {
@@ -1893,7 +1893,7 @@ func (c *distributedSQLConn) enforceForeignKeysOnWrite(ctx context.Context, tx *
 	return nil
 }
 
-func (c *distributedSQLConn) enforceNoReferencingChildren(ctx context.Context, tx *txn.CoordinatorTx, parentDef *sqlTableDef, oldRow, newRow map[string]*string, isDelete bool) error {
+func (c *distributedSQLConn) enforceNoReferencingChildren(ctx context.Context, tx *txn.CoordinatorTx, parentDef *sqlTableDef, selfRowKey []byte, oldRow, newRow map[string]*string, isDelete bool) error {
 	parentNames := normalizeSchemaLookupNames(parentDef.Name)
 	schemaPrefix := []byte("sys/sql/schema/")
 	schemaEntries, serr := tx.ScanFenced(ctx, schemaPrefix, sqlPrefixUpper(schemaPrefix))
@@ -1904,6 +1904,13 @@ func (c *distributedSQLConn) enforceNoReferencingChildren(ctx context.Context, t
 		var childDef sqlTableDef
 		if uerr := json.Unmarshal(se.Value, &childDef); uerr != nil {
 			continue
+		}
+		isSelfTable := false
+		for _, childCandidate := range normalizeSchemaLookupNames(childDef.Name) {
+			if slices.Contains(parentNames, childCandidate) {
+				isSelfTable = true
+				break
+			}
 		}
 		for _, fk := range childDef.ForeignKeys {
 			matchesParent := false
@@ -1961,6 +1968,32 @@ func (c *distributedSQLConn) enforceNoReferencingChildren(ctx context.Context, t
 				return cerr
 			}
 			for _, ce := range childRows {
+				if isSelfTable && len(selfRowKey) > 0 && bytes.Equal(ce.Key, selfRowKey) {
+					if isDelete {
+						continue
+					}
+					stillRefsOld := true
+					for i, cc := range fk.Columns {
+						ccLower := strings.ToLower(cc)
+						nPtr, nPresent := newRow[ccLower]
+						if !nPresent || nPtr == nil {
+							stillRefsOld = false
+							break
+						}
+						rcLower := strings.ToLower(refCols[i])
+						eq, eqErr := sqlValuesEqualTyped(rcLower, sqlColType(parentDef, rcLower), *nPtr, oldVals[i])
+						if eqErr != nil {
+							return eqErr
+						}
+						if !eq {
+							stillRefsOld = false
+							break
+						}
+					}
+					if !stillRefsOld {
+						continue
+					}
+				}
 				var cRow map[string]*string
 				if uerr := json.Unmarshal(ce.Value, &cRow); uerr != nil {
 					return uerr
@@ -3270,7 +3303,14 @@ func parseInsert(q string, args []driver.NamedValue) (table string, cols []strin
 		return "", nil, nil, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "malformed INSERT VALUES"}
 	}
 	for _, v := range splitTopLevelCommas(vpart[lp+1 : rp]) {
-		rv, rerr := resolveSQLScalarExpr(v, args)
+		expr := strings.TrimSpace(v)
+		if !isSupportedSQLScalarLiteralOrParam(expr) {
+			return "", nil, nil, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateFeatureNotSupported,
+				Message: fmt.Sprintf("unsupported INSERT VALUES expression %q: only scalar literals and parameters are supported", expr),
+			}
+		}
+		rv, rerr := resolveSQLScalarExpr(expr, args)
 		if rerr != nil {
 			return "", nil, nil, rerr
 		}

@@ -1553,5 +1553,27 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 		if res := c.SimpleQuery(`INSERT INTO self_fk (id, parent_id) VALUES (3, 99)`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
 			t.Fatalf("expected 23503 for self-referencing INSERT (3, 99), got: %+v", res)
 		}
+
+		// 18. Unsupported INSERT/UPDATE expressions return 0A000.
+		if res := c.SimpleQuery(`INSERT INTO dflt_items (id, status) VALUES ('bad-expr', upper('hello'))`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for INSERT upper('hello'), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO dflt_items (id, qty) VALUES ('bad-math', 1 + 1)`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for INSERT 1 + 1, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`UPDATE dflt_items SET status = upper('hello') WHERE id = 'a'`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for UPDATE upper('hello'), got: %+v", res)
+		}
+
+		// 19. Deleting a self-referencing row succeeds when no other row references it, and fails when another row does.
+		if res := c.SimpleQuery(`DELETE FROM self_fk WHERE id = 1`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 deleting self-ref row 1 while row 2 references it, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`DELETE FROM self_fk WHERE id = 2`); res.err != nil {
+			t.Fatalf("DELETE self_fk row 2: %v", res.err)
+		}
+		if res := c.SimpleQuery(`DELETE FROM self_fk WHERE id = 1`); res.err != nil {
+			t.Fatalf("expected DELETE self-referencing row 1 to succeed with no other child, got: %v", res.err)
+		}
 	})
 }
