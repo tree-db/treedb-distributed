@@ -344,6 +344,28 @@ func (c *ReadTSCache) RecordSpan(start, end []byte, ts hlc.Timestamp, txnID TxnI
 	c.mu.Unlock()
 }
 
+// MaxTimestamp returns the highest read timestamp recorded anywhere in c
+// (across lowWater, point entries, and span entries).
+func (c *ReadTSCache) MaxTimestamp() hlc.Timestamp {
+	if c == nil {
+		return hlc.Timestamp{}
+	}
+	c.mu.RLock()
+	best := c.lowWater
+	for _, e := range c.points {
+		if best.Less(e.ts) {
+			best = e.ts
+		}
+	}
+	for i := range c.spans {
+		if best.Less(c.spans[i].ts) {
+			best = c.spans[i].ts
+		}
+	}
+	c.mu.RUnlock()
+	return best
+}
+
 // MaxReadExcluding returns the highest read timestamp recorded for key by any
 // transaction other than excludeTxn (or by unknown/evicted readers).
 func (c *ReadTSCache) MaxReadExcluding(key []byte, excludeTxn TxnID) hlc.Timestamp {

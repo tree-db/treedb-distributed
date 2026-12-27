@@ -36,9 +36,12 @@ const (
 	// lost-reply HTTP retries and post-failover retries of CommitSingleRange
 	// return the original CommitTS idempotently instead of colliding with their
 	// own committed MVCC writes.
-	ReplicatedTxn1PCKeyPrefix     = "\x00sys/txn_1pc/"
-	replicatedTxn1PCRingKeyPrefix = "\x00sys/txn_1pc_ring/"
-	replicatedTxn1PCRetention     = uint64(4096)
+	ReplicatedTxn1PCKeyPrefix       = "\x00sys/txn_1pc/"
+	replicatedTxn1PCGlobalKeyPrefix = "\x00sys/txn_1pc_global/t/"
+	replicatedTxn1PCRingKeyPrefix   = "\x00sys/txn_1pc_ring/"
+	replicatedTxn1PCRetention       = uint64(4096)
+
+	ambiguousProposeDrainTimeout = 30 * time.Second
 
 	replicatedTxnAppliedRecordLen = 1 + 8 + 8 + 16 + hlc.EncodedBytesLen
 	replicatedTxnAppliedVersionV1 = byte(1)
@@ -77,6 +80,7 @@ const (
 	ReplicatedOpProbeOrPreventIntent
 	ReplicatedOpFinalizeStagingRecord
 	ReplicatedOpPushTxnRecord
+	ReplicatedOpFence
 )
 
 // ReplicatedTxnCommand is the deterministic Raft payload for all durable
@@ -132,6 +136,7 @@ const (
 	errKindRangeSplit        = "range_split"
 	errKindOutOfRange        = "out_of_range"
 	errKindLeaderTermChanged = "leader_term_changed"
+	errKindClockSkew         = "clock_skew"
 	errKindGeneric           = "generic"
 )
 
@@ -195,6 +200,8 @@ func classifyBaseTxnErr(err error) string {
 		return errKindOutOfRange
 	case errors.Is(err, ErrLeaderTermChanged):
 		return errKindLeaderTermChanged
+	case errors.Is(err, hlc.ErrClockSkewExceeded):
+		return errKindClockSkew
 	case errors.Is(err, ErrInvalidRecord):
 		return errKindInvalidRecord
 	case errors.Is(err, ErrInvalidConfig):
@@ -228,6 +235,11 @@ func baseErrFromKind(kind, msg string) error {
 		return ErrOutOfRangeBounds
 	case errKindLeaderTermChanged:
 		return ErrLeaderTermChanged
+	case errKindClockSkew:
+		if msg != "" {
+			return fmt.Errorf("%w: %s", hlc.ErrClockSkewExceeded, msg)
+		}
+		return hlc.ErrClockSkewExceeded
 	case errKindInvalidRecord:
 		if msg != "" {
 			return fmt.Errorf("%w: %s", ErrInvalidRecord, msg)
@@ -532,6 +544,8 @@ type ReplicatedTxnStore struct {
 
 	nonce   string
 	propSeq atomic.Uint64
+
+	drainWG sync.WaitGroup
 }
 
 // NewReplicatedTxnStore constructs a node-wide ReplicatedTxnStore over cfg.DB.
@@ -664,6 +678,75 @@ func (rs *ReplicatedTxnStore) SplitReadTSCache(parentPartID, rightPartID string)
 	}
 }
 
+// CaptureMergeReadFence computes the conservative ReadTSCache fence for
+// rightPartID after FreezeForMerge seals the right range:
+//
+//	max(rightCache.MaxTimestamp(), promotionReadTSFloor())
+//
+// Anchoring at least promotionReadTSFloor() ensures the fence covers reads
+// served by a different node that was leading rightPartID before merge, while
+// MaxTimestamp() preserves any higher local read timestamps.
+func (rs *ReplicatedTxnStore) CaptureMergeReadFence(rightPartID string) hlc.Timestamp {
+	if rs == nil {
+		return hlc.Timestamp{}
+	}
+	fence := rs.promotionReadTSFloor()
+	if rightPartID == "" {
+		return fence
+	}
+	rs.cacheMu.Lock()
+	entry := rs.rangeCaches[rightPartID]
+	rs.cacheMu.Unlock()
+	if entry != nil && entry.cache != nil {
+		if maxTS := entry.cache.MaxTimestamp(); fence.Less(maxTS) {
+			fence = maxTS
+		}
+	}
+	return fence
+}
+
+// InstallMergeReadFence installs rightPartID's carried ReadTSCache fence onto
+// leftPartID BEFORE writes to the expanded merged range are admitted. It merges
+// any local rightPartID cache entries into leftPartID and raises leftPartID's
+// low-water floor to at least fence (falling back to promotionReadTSFloor when
+// fence is zero).
+func (rs *ReplicatedTxnStore) InstallMergeReadFence(leftPartID, rightPartID string, fence hlc.Timestamp) {
+	if rs == nil || leftPartID == "" {
+		return
+	}
+	if fence.IsZero() {
+		fence = rs.promotionReadTSFloor()
+	}
+	rs.cacheMu.Lock()
+	leftEntry := rs.rangeCaches[leftPartID]
+	if leftEntry == nil {
+		leftEntry = &rangeReadCacheEntry{cache: NewReadTSCache()}
+		rs.rangeCaches[leftPartID] = leftEntry
+	}
+	var rightSnap *ReadTSCache
+	if rightPartID != "" && rightPartID != leftPartID {
+		if rightEntry := rs.rangeCaches[rightPartID]; rightEntry != nil && rightEntry.cache != nil {
+			rightSnap = rightEntry.cache.Clone()
+		}
+	}
+	rs.cacheMu.Unlock()
+
+	if rightSnap != nil {
+		leftEntry.cache.mergeFromSnapshot(rightSnap)
+	}
+	leftEntry.cache.RaiseLowWater(fence)
+}
+
+// WaitAmbiguousDrains blocks until all background ambiguous-cancellation latch
+// drains started by ExecuteCommitSingleRange / ExecuteStageIntentBatch have
+// released their latches and exited.
+func (rs *ReplicatedTxnStore) WaitAmbiguousDrains() {
+	if rs == nil {
+		return
+	}
+	rs.drainWG.Wait()
+}
+
 // MarkNotLeader clears the primary-primed bit for partID so that if this node
 // later regains Raft leadership (even after a zero-write term on another node),
 // its next read or write re-syncs linearizably and bumps ReadTSCache low-water.
@@ -743,6 +826,9 @@ func checkCommandBounds(bounds replication.RangeBounds, cmd *ReplicatedTxnComman
 
 	case ReplicatedOpFinalizeStagingRecord, ReplicatedOpPushTxnRecord:
 		return bounds.ContainsKey(cmd.AnchorKey)
+
+	case ReplicatedOpFence:
+		return true
 
 	default:
 		return false
@@ -837,6 +923,8 @@ func (rs *ReplicatedTxnStore) Apply(_ treedb.Batch, env replication.CommandEnvel
 		out, err = rs.applyFinalizeStagingRecord(&cmd)
 	case ReplicatedOpPushTxnRecord:
 		out, err = rs.applyPushTxnRecord(&cmd)
+	case ReplicatedOpFence:
+		out = ReplicatedTxnOutcome{}
 	default:
 		out = ReplicatedTxnOutcome{
 			Err: EncodeTxnError(fmt.Errorf("%w: unknown replicated txn op %d", ErrInvalidRecord, cmd.Op)),
@@ -1068,6 +1156,13 @@ func encodeSingleRange1PCKey(partitionID string, txnID TxnID) []byte {
 	return out
 }
 
+func encodeGlobal1PCKey(txnID TxnID) []byte {
+	out := make([]byte, 0, len(replicatedTxn1PCGlobalKeyPrefix)+len(txnID))
+	out = append(out, replicatedTxn1PCGlobalKeyPrefix...)
+	out = append(out, txnID[:]...)
+	return out
+}
+
 func encodeSingleRange1PCRingSeqKey(partitionID string) []byte {
 	out := make([]byte, 0, len(replicatedTxn1PCRingKeyPrefix)+len(partitionID)+4)
 	out = append(out, replicatedTxn1PCRingKeyPrefix...)
@@ -1127,12 +1222,52 @@ func (rs *ReplicatedTxnStore) lookup1PC(partitionID string, txnID TxnID) (hlc.Ti
 	return ts, st, nil
 }
 
-func (rs *ReplicatedTxnStore) lookupCommitted1PC(partitionID string, txnID TxnID) (hlc.Timestamp, bool, error) {
-	ts, st, err := rs.lookup1PC(partitionID, txnID)
-	if err != nil || st != singleRange1PCCommitted {
+func (rs *ReplicatedTxnStore) lookupGlobalCommitted1PC(txnID TxnID) (hlc.Timestamp, bool, error) {
+	if txnID.IsZero() {
+		return hlc.Timestamp{}, false, nil
+	}
+	raw, err := rs.store.db.Get(encodeGlobal1PCKey(txnID))
+	if err != nil {
+		if errors.Is(err, treedb.ErrKeyNotFound) {
+			return hlc.Timestamp{}, false, nil
+		}
 		return hlc.Timestamp{}, false, err
 	}
+	if len(raw) == 0 {
+		return hlc.Timestamp{}, false, nil
+	}
+	if len(raw) != replicatedTxn1PCRecordLen {
+		return hlc.Timestamp{}, false, fmt.Errorf("%w: global 1PC marker len %d", ErrInvalidRecord, len(raw))
+	}
+	if singleRange1PCState(raw[0]) != singleRange1PCCommitted {
+		return hlc.Timestamp{}, false, nil
+	}
+	ts, derr := hlc.DecodeBytes(raw[1:])
+	if derr != nil {
+		return hlc.Timestamp{}, false, derr
+	}
 	return ts, true, nil
+}
+
+func (rs *ReplicatedTxnStore) lookupCommitted1PC(partitionID string, txnID TxnID) (hlc.Timestamp, bool, error) {
+	ts, st, err := rs.lookup1PC(partitionID, txnID)
+	if err != nil {
+		return hlc.Timestamp{}, false, err
+	}
+	if st == singleRange1PCCommitted {
+		return ts, true, nil
+	}
+	return rs.lookupGlobalCommitted1PC(txnID)
+}
+
+// LookupCommitted1PC checks whether txnID has a durable committed 1PC outcome
+// (either under partitionID or in the bounded SharedDB committed-only index
+// after merge retirement). Pending entries are never returned.
+func (rs *ReplicatedTxnStore) LookupCommitted1PC(partitionID string, txnID TxnID) (hlc.Timestamp, bool, error) {
+	if rs == nil || rs.store == nil || txnID.IsZero() {
+		return hlc.Timestamp{}, false, nil
+	}
+	return rs.lookupCommitted1PC(partitionID, txnID)
 }
 
 func (rs *ReplicatedTxnStore) persist1PCPending(partitionID string, txnID TxnID, commitTS hlc.Timestamp, markerKey, markerVal []byte) error {
@@ -1160,10 +1295,16 @@ func (rs *ReplicatedTxnStore) persist1PCPending(partitionID string, txnID TxnID,
 			var evictedID TxnID
 			copy(evictedID[:], oldSlot)
 			if evictedID != txnID && !evictedID.IsZero() {
-				ops = append(ops, intentKVOp{
-					key: encodeSingleRange1PCKey(partitionID, evictedID),
-					del: true,
-				})
+				ops = append(ops,
+					intentKVOp{
+						key: encodeSingleRange1PCKey(partitionID, evictedID),
+						del: true,
+					},
+					intentKVOp{
+						key: encodeGlobal1PCKey(evictedID),
+						del: true,
+					},
+				)
 			}
 		}
 		nextSeqBuf := make([]byte, 8)
@@ -1184,8 +1325,10 @@ func (rs *ReplicatedTxnStore) mark1PCCommitted(partitionID string, txnID TxnID, 
 	if partitionID == "" || txnID.IsZero() {
 		return nil
 	}
+	val := encodeSingleRange1PCVal(singleRange1PCCommitted, commitTS)
 	return rs.store.writeRawOps([]intentKVOp{
-		{key: encodeSingleRange1PCKey(partitionID, txnID), val: encodeSingleRange1PCVal(singleRange1PCCommitted, commitTS)},
+		{key: encodeSingleRange1PCKey(partitionID, txnID), val: val},
+		{key: encodeGlobal1PCKey(txnID), val: val},
 	})
 }
 
@@ -1243,6 +1386,10 @@ func (rs *ReplicatedTxnStore) applyCommitSingleRange(wm replication.Watermark, c
 			}
 		}
 		return ReplicatedTxnOutcome{CommitTS: prevTS}, nil
+	} else if globalTS, globalFound, gerr := rs.lookupGlobalCommitted1PC(txnRec.ID); gerr != nil {
+		return classifyApplyErr(gerr)
+	} else if globalFound {
+		return ReplicatedTxnOutcome{CommitTS: globalTS}, nil
 	}
 
 	// Crash-idempotency fallback marker for exact (PartitionID, Epoch, Index, TxnID).
@@ -1992,6 +2139,173 @@ func (rs *ReplicatedTxnStore) resolveConflictReplicated(
 	return holderRec, nil
 }
 
+// updateClockWithSkewWait updates rs.clock with ts, reconciling bounded
+// promotion-floor-induced skew rejections on lagging peers: when a promoted
+// peer raised its ReadTSCache floor to physical + MaxOffset, a valid timestamp
+// just above that floor can exceed a lagging peer's physical + MaxOffset while
+// remaining within <= 2*MaxOffset (+ 1ms MVCC tick margin). In that bounded
+// window we sleep until the local physical clock catches up (respecting ctx
+// cancellation/deadline) and retry Clock.Update; far-future timestamps exceeding
+// the window are rejected immediately before any read protection is recorded.
+func (rs *ReplicatedTxnStore) updateClockWithSkewWait(ctx context.Context, ts hlc.Timestamp) (hlc.Timestamp, error) {
+	if rs.clock == nil || ts.IsZero() {
+		return ts, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		updated, err := rs.clock.Update(ts)
+		if err == nil {
+			return updated, nil
+		}
+		if !errors.Is(err, hlc.ErrClockSkewExceeded) {
+			return hlc.Timestamp{}, err
+		}
+		maxOffset := rs.clock.MaxOffset()
+		if maxOffset <= 0 {
+			return hlc.Timestamp{}, err
+		}
+		physNow := rs.clock.PhysicalNow().WallTime
+		if ts.WallTime <= physNow {
+			continue
+		}
+		maxAllowedSkew := 2*maxOffset.Nanoseconds() + int64(time.Millisecond)
+		if physNow <= math.MaxInt64-maxAllowedSkew && ts.WallTime > physNow+maxAllowedSkew {
+			return hlc.Timestamp{}, err
+		}
+		waitNanos := (ts.WallTime - physNow) - maxOffset.Nanoseconds()
+		if waitNanos < int64(time.Millisecond) {
+			waitNanos = int64(time.Millisecond)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return hlc.Timestamp{}, ctxErr
+		}
+		timer := rs.world.NewTimer(time.Duration(waitNanos))
+		var ctxDone bool
+		dst.Select2(rs.world,
+			dst.OnRecv(timer.C, func(_ time.Time, _ bool) {}),
+			dst.OnRecv(dst.Done(ctx), func(_ struct{}, _ bool) { ctxDone = true }),
+		)
+		timer.Stop()
+		if ctxDone {
+			return hlc.Timestamp{}, ctx.Err()
+		}
+	}
+}
+
+// isDefinitePreSubmitProposeErr reports whether err from ProposeWithRangeCheck
+// proves the proposal was rejected before Raft enqueue or cannot apply on this
+// primary in validatedTerm, allowing immediate exclusive write latch release.
+func isDefinitePreSubmitProposeErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	return errors.Is(err, virtuallog.ErrNotLeader) ||
+		errors.Is(err, virtuallog.ErrReadOnlyReplica) ||
+		errors.Is(err, virtuallog.ErrFenced) ||
+		errors.Is(err, virtuallog.ErrEpochSealed) ||
+		errors.Is(err, virtuallog.ErrRangeEpochMismatch) ||
+		errors.Is(err, virtuallog.ErrRangeRetired) ||
+		errors.Is(err, virtuallog.ErrPendingBarrierUnpublished) ||
+		errors.Is(err, virtuallog.ErrClosed) ||
+		errors.Is(err, virtuallog.ErrNoActiveLoglet) ||
+		errors.Is(err, virtuallog.ErrInvalidConfig) ||
+		errors.Is(err, virtuallog.ErrStaleEpoch) ||
+		errors.Is(err, ErrOutOfRangeBounds) ||
+		errors.Is(err, replication.ErrOutOfRangeBounds) ||
+		errors.Is(err, ErrLeaderTermChanged)
+}
+
+// releaseLatchAfterAmbiguousPropose transfers exclusive write latch ownership
+// to a bounded background drain when ProposeWithRangeCheck returns an ambiguous
+// cancellation/deadline error after the proposal may have been enqueued into
+// Raft. Conflicting readers/writers stay fenced until either:
+//  1. A follow-up deterministic ReplicatedOpFence barrier applies in Raft FIFO
+//     order (proving any earlier enqueued proposal has already applied),
+//  2. Leadership/term changes or the range retires/closes (proving the
+//     ExpectedTerm-fenced proposal cannot violate this primary's ReadTSCache),
+//  3. Or the bounded drain timeout expires (in which case we MarkNotLeader so
+//     the next read/write re-primes ReadTSCache linearizably).
+func (rs *ReplicatedTxnStore) releaseLatchAfterAmbiguousPropose(
+	host *virtuallog.PartitionHost,
+	partID string,
+	validatedTerm uint64,
+	guard LatchGuard,
+) {
+	if host == nil {
+		guard.Release()
+		return
+	}
+	fencePayload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
+		Op:           ReplicatedOpFence,
+		ExpectedTerm: validatedTerm,
+	})
+	if err != nil {
+		rs.MarkNotLeader(partID)
+		guard.Release()
+		return
+	}
+	idemKey := rs.nextIdemKey("fence", TxnID{})
+	rs.drainWG.Add(1)
+	go func() {
+		defer rs.drainWG.Done()
+		defer guard.Release()
+
+		if host.IsClosed() || host.Role() != virtuallog.RolePrimary || host.IsRetired() {
+			return
+		}
+		if rs.isLocalLeader != nil {
+			isLead, curTerm := rs.isLocalLeader(partID)
+			if !isLead || (validatedTerm > 0 && curTerm > validatedTerm) {
+				return
+			}
+		}
+
+		drainCtx, cancel := dst.WithTimeout(rs.world, context.Background(), ambiguousProposeDrainTimeout)
+		defer cancel()
+
+		// Cancel drainCtx promptly if host begins closing, retires, steps down,
+		// or advances past validatedTerm so host.Close() never blocks on
+		// appendMu waiting for a stalled proposal.
+		stopWatch := dst.MakeChan[struct{}](rs.world, 0)
+		var watchWG sync.WaitGroup
+		watchWG.Add(1)
+		go func() {
+			defer watchWG.Done()
+			ticker := rs.world.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				var stopped bool
+				dst.Select2(rs.world,
+					dst.OnRecv(stopWatch, func(_ struct{}, _ bool) { stopped = true }),
+					dst.OnRecv(ticker.C, func(_ time.Time, _ bool) {}),
+				)
+				if stopped {
+					return
+				}
+				if host.IsClosed() || host.IsRetired() || host.Role() != virtuallog.RolePrimary {
+					cancel()
+					return
+				}
+				if rs.isLocalLeader != nil {
+					if isLead, curTerm := rs.isLocalLeader(partID); !isLead || (validatedTerm > 0 && curTerm > validatedTerm) {
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+
+		_, perr := host.Propose(drainCtx, idemKey, fencePayload, nil)
+		stopWatch.Close()
+		watchWG.Wait()
+		if perr != nil && !isDefinitePreSubmitProposeErr(perr) && !host.IsClosed() {
+			rs.MarkNotLeader(partID)
+		}
+	}()
+}
+
 // ExecuteReadKey serves a linearizable transactional point read on the owning
 // range primary while protecting the read timestamp in the range's ReadTSCache.
 func (rs *ReplicatedTxnStore) ExecuteReadKey(
@@ -2010,7 +2324,7 @@ func (rs *ReplicatedTxnStore) ExecuteReadKey(
 	}
 	if eff.ReadTS.IsZero() {
 		eff.ReadTS = rs.clock.Now()
-	} else if _, err := rs.clock.Update(eff.ReadTS); err != nil {
+	} else if _, err := rs.updateClockWithSkewWait(ctx, eff.ReadTS); err != nil {
 		return nil, false, hlc.Timestamp{}, err
 	}
 	readMVCC, err := eff.ReadTS.ToMVCCUint64()
@@ -2184,7 +2498,7 @@ func (rs *ReplicatedTxnStore) ExecuteScanSpanPage(
 	}
 	if eff.ReadTS.IsZero() {
 		eff.ReadTS = rs.clock.Now()
-	} else if _, err := rs.clock.Update(eff.ReadTS); err != nil {
+	} else if _, err := rs.updateClockWithSkewWait(ctx, eff.ReadTS); err != nil {
 		return nil, nil, false, err
 	}
 	readMVCC, err := eff.ReadTS.ToMVCCUint64()
@@ -2448,7 +2762,7 @@ func (rs *ReplicatedTxnStore) ExecuteRefreshReadSpans(
 	if !readTS.Less(commitTS) {
 		return nil
 	}
-	if _, err := rs.clock.Update(commitTS); err != nil {
+	if _, err := rs.updateClockWithSkewWait(ctx, commitTS); err != nil {
 		return err
 	}
 	readMVCC, err := readTS.ToMVCCUint64()
@@ -2677,9 +2991,17 @@ func (rs *ReplicatedTxnStore) ExecuteStageIntentBatch(
 			return hlc.Timestamp{}, err
 		}
 
+		if ctx != nil && ctx.Err() != nil {
+			guard.Release()
+			return hlc.Timestamp{}, ctx.Err()
+		}
 		res, perr := host.ProposeWithRangeCheck(ctx, rangeEpoch, norm[0].Key, rs.nextIdemKey("stage", txnRec.ID), payload, nil)
 		if perr != nil {
-			guard.Release()
+			if isDefinitePreSubmitProposeErr(perr) {
+				guard.Release()
+			} else {
+				rs.releaseLatchAfterAmbiguousPropose(host, partID, validatedTerm, guard)
+			}
 			return hlc.Timestamp{}, perr
 		}
 		outcome, derr := decodeReplicatedOutcome(res.Response)
@@ -2912,6 +3234,10 @@ func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
 			return hlc.Timestamp{}, err
 		}
 
+		if ctx != nil && ctx.Err() != nil {
+			guard.Release()
+			return hlc.Timestamp{}, ctx.Err()
+		}
 		// Include input commitTS and validatedTerm in the proposal idempotency
 		// key so identical lost-reply HTTP retries deduplicate cleanly while
 		// CommitTSBumpedError retries (higher req.CommitTS) and post-term-change
@@ -2921,7 +3247,11 @@ func (rs *ReplicatedTxnStore) ExecuteCommitSingleRange(
 			txnRec.ID.String(), txnRec.Epoch, commitTS.WallTime, commitTS.Logical, validatedTerm, conflictRetry)
 		res, perr := host.ProposeWithRangeCheck(ctx, rangeEpoch, norm[0].Key, idemKey, payload, nil)
 		if perr != nil {
-			guard.Release()
+			if isDefinitePreSubmitProposeErr(perr) {
+				guard.Release()
+			} else {
+				rs.releaseLatchAfterAmbiguousPropose(host, partID, validatedTerm, guard)
+			}
 			return hlc.Timestamp{}, perr
 		}
 		outcome, derr := decodeReplicatedOutcome(res.Response)

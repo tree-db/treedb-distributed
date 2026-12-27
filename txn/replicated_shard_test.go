@@ -2058,3 +2058,750 @@ func TestReplicatedTxnStore_ClockUpdateErrorRejectedBeforeReadProtection(t *test
 		t.Fatalf("rejected future timestamp leaked into ReadTSCache: got %s >= %s", got, futureTS)
 	}
 }
+
+// gatedAmbiguousLoglet wraps memTestLoglet to simulate a Raft proposal that
+// may have been enqueued before the caller's context cancels: the first
+// non-fence Append blocks on gateCh; if ctx cancels first, Append returns
+// ctx.Err() while still committing the entry once gateCh closes, and any
+// subsequent Append (such as ReplicatedOpFence) orders strictly behind gateCh.
+type gatedAmbiguousLoglet struct {
+	*memTestLoglet
+	gateCh         chan struct{}
+	firstEntered   chan struct{}
+	firstCommitted chan struct{}
+	enteredOnce    sync.Once
+	committedOnce  sync.Once
+	gateFirst      atomic.Bool
+}
+
+func (g *gatedAmbiguousLoglet) Append(ctx context.Context, env replication.CommandEnvelope) (replication.Watermark, error) {
+	if g.gateFirst.CompareAndSwap(true, false) {
+		g.enteredOnce.Do(func() { close(g.firstEntered) })
+		select {
+		case <-g.gateCh:
+			wm, err := g.memTestLoglet.Append(ctx, env)
+			g.committedOnce.Do(func() { close(g.firstCommitted) })
+			return wm, err
+		case <-ctx.Done():
+			// Simulate an enqueued Raft proposal that still commits once gateCh closes.
+			envCopy := env
+			envCopy.Payload = bytes.Clone(env.Payload)
+			go func() {
+				<-g.gateCh
+				_, _ = g.memTestLoglet.Append(context.Background(), envCopy)
+				g.committedOnce.Do(func() { close(g.firstCommitted) })
+			}()
+			return replication.Watermark{}, ctx.Err()
+		}
+	}
+	// Order any follow-up barrier/proposal strictly AFTER the enqueued first
+	// proposal commits (matching Raft FIFO log ordering).
+	select {
+	case <-g.firstCommitted:
+		return g.memTestLoglet.Append(ctx, env)
+	case <-ctx.Done():
+		return replication.Watermark{}, ctx.Err()
+	}
+}
+
+func TestReplicatedTxnStore_AmbiguousProposeCancellationKeepsLatchFenced(t *testing.T) {
+	t.Run("commit_single_range_fenced_until_apply", func(t *testing.T) {
+		ctx := context.Background()
+		db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-ambig-1pc")))
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		const partID = "range-1"
+		rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+			DB: db,
+			IsLocalLeader: func(pid string) (bool, uint64) {
+				return pid == partID, 1
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewReplicatedTxnStore: %v", err)
+		}
+		loglet := &gatedAmbiguousLoglet{
+			memTestLoglet:  &memTestLoglet{partitionID: partID, epoch: 1},
+			gateCh:         make(chan struct{}),
+			firstEntered:   make(chan struct{}),
+			firstCommitted: make(chan struct{}),
+		}
+		loglet.gateFirst.Store(true)
+
+		host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID: partID,
+			OwnerID:     "node-1",
+			SharedDB:    db,
+			RangeBounds: &replication.RangeBounds{},
+			Loglet:      loglet,
+			ApplyFunc:   rs.Apply,
+		})
+		if err != nil {
+			t.Fatalf("OpenPartitionHost: %v", err)
+		}
+		defer func() { _ = host.Close() }()
+
+		key := []byte("k-ambig")
+		baseTS := rs.Clock().Now()
+		// Prime leader cache before starting gated proposal.
+		if _, _, _, err := rs.ExecuteReadKey(ctx, host, nil, &TxnRecord{ID: TxnID{0x01}, Isolation: IsolationSerializable, ReadTS: baseTS}, key); err != nil {
+			t.Fatalf("prime ExecuteReadKey: %v", err)
+		}
+
+		writeTS := nextMVCCSafeTimestamp(rs.ReadTSCacheLowWater(partID))
+		writeCtx, cancelWrite := context.WithCancel(ctx)
+		writeDone := make(chan error, 1)
+		go func() {
+			_, werr := rs.ExecuteCommitSingleRange(writeCtx, host, nil,
+				&TxnRecord{ID: TxnID{0xA1}, AnchorKey: key, Isolation: IsolationSerializable, ReadTS: writeTS, CommitTS: writeTS},
+				[]WriteIntent{{TxnID: TxnID{0xA1}, AnchorKey: key, Key: key, Value: []byte("v-committed"), Op: IntentPut}},
+				nil, nil, false)
+			writeDone <- werr
+		}()
+
+		<-loglet.firstEntered
+		cancelWrite()
+		if werr := <-writeDone; !errors.Is(werr, context.Canceled) {
+			t.Fatalf("ExecuteCommitSingleRange err = %v, want context.Canceled", werr)
+		}
+
+		// A conflicting read on the same key MUST stay fenced while gateCh is still closed.
+		readTS := nextMVCCSafeTimestamp(writeTS)
+		type readRes struct {
+			val   []byte
+			found bool
+			err   error
+		}
+		readDone := make(chan readRes, 1)
+		go func() {
+			v, f, _, rerr := rs.ExecuteReadKey(ctx, host, nil,
+				&TxnRecord{ID: TxnID{0xA2}, Isolation: IsolationSerializable, ReadTS: readTS}, key)
+			readDone <- readRes{val: v, found: f, err: rerr}
+		}()
+
+		select {
+		case r := <-readDone:
+			t.Fatalf("conflicting read bypassed ambiguous write latch before proposal applied: got (%q, %v, %v)", r.val, r.found, r.err)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		// Release gate: the ambiguous proposal commits, then the background
+		// ReplicatedOpFence barrier applies strictly after it and releases the latch.
+		close(loglet.gateCh)
+
+		select {
+		case r := <-readDone:
+			if r.err != nil || !r.found || !bytes.Equal(r.val, []byte("v-committed")) {
+				t.Fatalf("post-drain ExecuteReadKey = (%q, %v, %v), want (v-committed, true, nil)", r.val, r.found, r.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for conflicting read to unblock after proposal applied")
+		}
+		rs.WaitAmbiguousDrains()
+	})
+
+	t.Run("stage_intent_batch_fenced_until_term_change", func(t *testing.T) {
+		ctx := context.Background()
+		db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-ambig-stage")))
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		const partID = "range-1"
+		var curTerm atomic.Uint64
+		curTerm.Store(1)
+		rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+			DB: db,
+			IsLocalLeader: func(pid string) (bool, uint64) {
+				return pid == partID, curTerm.Load()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewReplicatedTxnStore: %v", err)
+		}
+		loglet := &gatedAmbiguousLoglet{
+			memTestLoglet:  &memTestLoglet{partitionID: partID, epoch: 1},
+			gateCh:         make(chan struct{}),
+			firstEntered:   make(chan struct{}),
+			firstCommitted: make(chan struct{}),
+		}
+		loglet.gateFirst.Store(true)
+
+		host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID: partID,
+			OwnerID:     "node-1",
+			SharedDB:    db,
+			RangeBounds: &replication.RangeBounds{},
+			Loglet:      loglet,
+			ApplyFunc:   rs.Apply,
+		})
+		if err != nil {
+			t.Fatalf("OpenPartitionHost: %v", err)
+		}
+		defer func() { _ = host.Close() }()
+
+		key := []byte("k-stage-ambig")
+		if _, _, _, err := rs.ExecuteReadKey(ctx, host, nil, &TxnRecord{ID: TxnID{0x01}, Isolation: IsolationSerializable, ReadTS: rs.Clock().Now()}, key); err != nil {
+			t.Fatalf("prime ExecuteReadKey: %v", err)
+		}
+
+		stageTS := nextMVCCSafeTimestamp(rs.ReadTSCacheLowWater(partID))
+		stageCtx, cancelStage := context.WithCancel(ctx)
+		stageDone := make(chan error, 1)
+		go func() {
+			_, serr := rs.ExecuteStageIntentBatch(stageCtx, host, nil,
+				&TxnRecord{ID: TxnID{0xB1}, AnchorKey: key, Isolation: IsolationSerializable, ReadTS: stageTS, CommitTS: stageTS},
+				[]WriteIntent{{TxnID: TxnID{0xB1}, AnchorKey: key, Key: key, Value: []byte("staged"), Op: IntentPut}},
+				true)
+			stageDone <- serr
+		}()
+
+		<-loglet.firstEntered
+		cancelStage()
+		if serr := <-stageDone; !errors.Is(serr, context.Canceled) {
+			t.Fatalf("ExecuteStageIntentBatch err = %v, want context.Canceled", serr)
+		}
+
+		// Conflicting read must stay blocked while term == 1 and gateCh is closed.
+		readDone := make(chan error, 1)
+		go func() {
+			_, _, _, rerr := rs.ExecuteReadKey(ctx, host, nil,
+				&TxnRecord{ID: TxnID{0xB2}, Isolation: IsolationSerializable, ReadTS: nextMVCCSafeTimestamp(stageTS)}, key)
+			readDone <- rerr
+		}()
+		select {
+		case rerr := <-readDone:
+			t.Fatalf("conflicting read bypassed ambiguous stage latch: %v", rerr)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		// Advancing Raft term proves the ExpectedTerm=1 proposal cannot apply.
+		curTerm.Store(2)
+		select {
+		case rerr := <-readDone:
+			if rerr != nil {
+				t.Fatalf("ExecuteReadKey after term change: %v", rerr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for latch release after term change")
+		}
+		rs.WaitAmbiguousDrains()
+		close(loglet.gateCh)
+	})
+
+	t.Run("close_unblocks_without_leaking_latches", func(t *testing.T) {
+		ctx := context.Background()
+		db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-ambig-close")))
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		const partID = "range-1"
+		rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+			DB: db,
+			IsLocalLeader: func(pid string) (bool, uint64) {
+				return pid == partID, 1
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewReplicatedTxnStore: %v", err)
+		}
+		loglet := &gatedAmbiguousLoglet{
+			memTestLoglet:  &memTestLoglet{partitionID: partID, epoch: 1},
+			gateCh:         make(chan struct{}),
+			firstEntered:   make(chan struct{}),
+			firstCommitted: make(chan struct{}),
+		}
+		loglet.gateFirst.Store(true)
+
+		host, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID: partID,
+			OwnerID:     "node-1",
+			SharedDB:    db,
+			RangeBounds: &replication.RangeBounds{},
+			Loglet:      loglet,
+			ApplyFunc:   rs.Apply,
+		})
+		if err != nil {
+			t.Fatalf("OpenPartitionHost: %v", err)
+		}
+
+		key := []byte("k-close-ambig")
+		if _, _, _, err := rs.ExecuteReadKey(ctx, host, nil, &TxnRecord{ID: TxnID{0x01}, Isolation: IsolationSerializable, ReadTS: rs.Clock().Now()}, key); err != nil {
+			t.Fatalf("prime ExecuteReadKey: %v", err)
+		}
+		writeTS := nextMVCCSafeTimestamp(rs.ReadTSCacheLowWater(partID))
+		writeCtx, cancelWrite := context.WithCancel(ctx)
+		writeDone := make(chan error, 1)
+		go func() {
+			_, werr := rs.ExecuteCommitSingleRange(writeCtx, host, nil,
+				&TxnRecord{ID: TxnID{0xC1}, AnchorKey: key, Isolation: IsolationSerializable, ReadTS: writeTS, CommitTS: writeTS},
+				[]WriteIntent{{TxnID: TxnID{0xC1}, AnchorKey: key, Key: key, Value: []byte("v"), Op: IntentPut}},
+				nil, nil, false)
+			writeDone <- werr
+		}()
+		<-loglet.firstEntered
+		cancelWrite()
+		if werr := <-writeDone; !errors.Is(werr, context.Canceled) {
+			t.Fatalf("ExecuteCommitSingleRange err = %v, want context.Canceled", werr)
+		}
+
+		// Closing host MUST unblock the background drain cleanly and promptly.
+		closeDone := make(chan error, 1)
+		go func() {
+			cerr := host.Close()
+			rs.WaitAmbiguousDrains()
+			closeDone <- cerr
+		}()
+		select {
+		case cerr := <-closeDone:
+			if cerr != nil {
+				t.Fatalf("host.Close: %v", cerr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("host.Close / WaitAmbiguousDrains deadlocked on ambiguous latch drain")
+		}
+		close(loglet.gateCh)
+	})
+}
+
+func TestReplicatedTxnStore_MergeCarriesRightReadFenceAcrossDifferentLeaders(t *testing.T) {
+	ctx := context.Background()
+	const maxOffset = 250 * time.Millisecond
+	baseWall := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC).UnixNano()
+
+	// Node B (prior leader of range-2) leads Node A (leader of range-1) by 100ms (< MaxOffset).
+	srcA := &promotionTestClockSource{uncertaintyNano: int64(maxOffset)}
+	srcA.wallNano.Store(baseWall)
+	clkA, err := hlc.NewClock(hlc.Config{Source: srcA, MaxOffset: maxOffset})
+	if err != nil {
+		t.Fatalf("NewClock A: %v", err)
+	}
+	srcB := &promotionTestClockSource{uncertaintyNano: int64(maxOffset)}
+	srcB.wallNano.Store(baseWall + int64(100*time.Millisecond))
+	clkB, err := hlc.NewClock(hlc.Config{Source: srcB, MaxOffset: maxOffset})
+	if err != nil {
+		t.Fatalf("NewClock B: %v", err)
+	}
+
+	dbA, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-merge-a")))
+	if err != nil {
+		t.Fatalf("treedb.Open A: %v", err)
+	}
+	defer func() { _ = dbA.Close() }()
+	dbB, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-merge-b")))
+	if err != nil {
+		t.Fatalf("treedb.Open B: %v", err)
+	}
+	defer func() { _ = dbB.Close() }()
+
+	var leftHost, rightHostA *virtuallog.PartitionHost
+	rsA, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB:    dbA,
+		Clock: clkA,
+		BoundsForPartition: func(partID string) (replication.RangeBounds, bool) {
+			if partID == "range-1" && leftHost != nil {
+				return leftHost.RangeBounds()
+			}
+			if partID == "range-2" && rightHostA != nil {
+				return rightHostA.RangeBounds()
+			}
+			return replication.RangeBounds{}, false
+		},
+		IsLocalLeader: func(pid string) (bool, uint64) { return true, 1 },
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore A: %v", err)
+	}
+	rsB, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB:    dbB,
+		Clock: clkB,
+		IsLocalLeader: func(pid string) (bool, uint64) {
+			return pid == "range-2", 1
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore B: %v", err)
+	}
+
+	leftBounds := replication.RangeBounds{StartKey: []byte("a"), EndKey: []byte("m")}
+	rightBounds := replication.RangeBounds{StartKey: []byte("m"), EndKey: nil}
+
+	leftHost, err = virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "range-1",
+		OwnerID:     "node-a",
+		SharedDB:    dbA,
+		RangeBounds: &leftBounds,
+		RangeEpoch:  1,
+		Loglet:      &memTestLoglet{partitionID: "range-1", epoch: 1},
+		ApplyFunc:   rsA.Apply,
+		OnBeforeMergePublish: func(leftPartID, rightPartID string, wall int64, logical uint32) {
+			rsA.InstallMergeReadFence(leftPartID, rightPartID, hlc.Timestamp{WallTime: wall, Logical: logical})
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost left: %v", err)
+	}
+	defer func() { _ = leftHost.Close() }()
+
+	rightHostA, err = virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "range-2",
+		OwnerID:     "node-a",
+		SharedDB:    dbA,
+		RangeBounds: &rightBounds,
+		RangeEpoch:  1,
+		Loglet:      &memTestLoglet{partitionID: "range-2", epoch: 1},
+		ApplyFunc:   rsA.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost rightA: %v", err)
+	}
+	defer func() { _ = rightHostA.Close() }()
+
+	rightHostB, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "range-2",
+		OwnerID:     "node-b",
+		SharedDB:    dbB,
+		RangeBounds: &rightBounds,
+		RangeEpoch:  1,
+		Loglet:      &memTestLoglet{partitionID: "range-2", epoch: 1},
+		ApplyFunc:   rsB.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost rightB: %v", err)
+	}
+	defer func() { _ = rightHostB.Close() }()
+
+	// Prime Node A's left range BEFORE the read on Node B, and advance clocks so
+	// Node A's existing left lowWater is BELOW Node B's read ts_R!
+	if _, _, _, err := rsA.ExecuteReadKey(ctx, leftHost, nil, &TxnRecord{ID: TxnID{0x01}, Isolation: IsolationSerializable, ReadTS: clkA.Now()}, []byte("b/init")); err != nil {
+		t.Fatalf("prime leftHost: %v", err)
+	}
+	// Advance wall clocks by 500ms so range-1's old lowWater (base+250ms) is stale relative to ts_R!
+	srcA.wallNano.Add(int64(500 * time.Millisecond))
+	srcB.wallNano.Add(int64(500 * time.Millisecond))
+
+	// Node B serves a linearizable read on absorbed key "m/key" at ts_R!
+	tsR := clkB.Now()
+	if _, _, _, err := rsB.ExecuteReadKey(ctx, rightHostB, nil, &TxnRecord{ID: TxnID{0x02}, Isolation: IsolationSerializable, ReadTS: tsR}, []byte("m/key")); err != nil {
+		t.Fatalf("Node B ExecuteReadKey on range-2: %v", err)
+	}
+
+	// Now merge range-2 into range-1 on Node A (note: Node A's local range-2 cache is EMPTY!).
+	sealedWM, err := rightHostA.FreezeForMerge(ctx, "range-1", 1)
+	if err != nil {
+		t.Fatalf("FreezeForMerge: %v", err)
+	}
+	fence := rsA.CaptureMergeReadFence("range-2")
+	if fence.Less(tsR) {
+		t.Fatalf("CaptureMergeReadFence = %s < ts_R %s", fence, tsR)
+	}
+	if _, err := leftHost.ProposeMergeBarrier(ctx, virtuallog.MergeBarrierPayload{
+		LeftPartitionID:       "range-1",
+		RightPartitionID:      "range-2",
+		RightRangeID:          2,
+		RightStartKey:         []byte("m"),
+		RightEndKey:           nil,
+		RightSealedEpoch:      sealedWM.Epoch,
+		RightSealedIndex:      sealedWM.Index,
+		RightReadFenceWall:    fence.WallTime,
+		RightReadFenceLogical: fence.Logical,
+		NextRangeEpoch:        2,
+	}); err != nil {
+		t.Fatalf("ProposeMergeBarrier: %v", err)
+	}
+
+	// A subsequent write to absorbed key "m/key" on surviving range-1 with an
+	// old commitTS <= ts_R MUST commit strictly above ts_R!
+	staleTS := clkA.Now() // <= ts_R because Node A lags Node B by 100ms
+	if !staleTS.Less(tsR) {
+		t.Fatalf("expected staleTS %s < ts_R %s", staleTS, tsR)
+	}
+	commitTS, err := rsA.ExecuteCommitSingleRange(ctx, leftHost, nil,
+		&TxnRecord{ID: TxnID{0x03}, AnchorKey: []byte("m/key"), Isolation: IsolationSerializable, ReadTS: staleTS, CommitTS: staleTS},
+		[]WriteIntent{{TxnID: TxnID{0x03}, AnchorKey: []byte("m/key"), Key: []byte("m/key"), Value: []byte("post-merge"), Op: IntentPut}},
+		nil, nil, false)
+	if err != nil {
+		t.Fatalf("post-merge ExecuteCommitSingleRange: %v", err)
+	}
+	if !tsR.Less(commitTS) {
+		t.Fatalf("post-merge write committed at %s <= pre-merge right read ts_R %s", commitTS, tsR)
+	}
+}
+
+func TestReplicatedTxnStore_Committed1PCOutcomeSurvivesMergeRetirement(t *testing.T) {
+	ctx := context.Background()
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-1pc-merge")))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	var leftHost, rightHost *virtuallog.PartitionHost
+	rs, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB: db,
+		BoundsForPartition: func(partID string) (replication.RangeBounds, bool) {
+			if partID == "range-1" && leftHost != nil {
+				return leftHost.RangeBounds()
+			}
+			if partID == "range-2" && rightHost != nil {
+				return rightHost.RangeBounds()
+			}
+			return replication.RangeBounds{}, false
+		},
+		IsLocalLeader: func(pid string) (bool, uint64) { return true, 1 },
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore: %v", err)
+	}
+
+	leftBounds := replication.RangeBounds{StartKey: []byte("a"), EndKey: []byte("m")}
+	rightBounds := replication.RangeBounds{StartKey: []byte("m"), EndKey: nil}
+
+	leftHost, err = virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "range-1",
+		OwnerID:     "node-1",
+		SharedDB:    db,
+		RangeBounds: &leftBounds,
+		RangeEpoch:  1,
+		Loglet:      &memTestLoglet{partitionID: "range-1", epoch: 1},
+		ApplyFunc:   rs.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost left: %v", err)
+	}
+	defer func() { _ = leftHost.Close() }()
+
+	rightHost, err = virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: "range-2",
+		OwnerID:     "node-1",
+		SharedDB:    db,
+		RangeBounds: &rightBounds,
+		RangeEpoch:  1,
+		Loglet:      &memTestLoglet{partitionID: "range-2", epoch: 1},
+		ApplyFunc:   rs.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost right: %v", err)
+	}
+	defer func() { _ = rightHost.Close() }()
+
+	// 1. Commit a 1PC transaction on range-2.
+	key := []byte("m/lost-reply")
+	txnID := TxnID{0xE1, 0x01}
+	baseTS := rs.Clock().Now()
+	rec := &TxnRecord{ID: txnID, AnchorKey: key, Isolation: IsolationSerializable, ReadTS: baseTS, CommitTS: baseTS}
+	writes := []WriteIntent{{TxnID: txnID, AnchorKey: key, Key: key, Value: []byte("v1"), Op: IntentPut}}
+
+	origCommitTS, err := rs.ExecuteCommitSingleRange(ctx, rightHost, nil, rec, writes, nil, nil, false)
+	if err != nil {
+		t.Fatalf("initial ExecuteCommitSingleRange on range-2: %v", err)
+	}
+
+	// Verify a pending-only 1PC record is NEVER returned by LookupCommitted1PC.
+	pendingID := TxnID{0xE1, 0x02}
+	if err := rs.persist1PCPending("range-2", pendingID, origCommitTS, nil, nil); err != nil {
+		t.Fatalf("persist1PCPending: %v", err)
+	}
+	if _, found, err := rs.LookupCommitted1PC("range-2", pendingID); err != nil || found {
+		t.Fatalf("LookupCommitted1PC returned pending entry: found=%v err=%v", found, err)
+	}
+	if _, found, err := rs.LookupCommitted1PC("range-1", pendingID); err != nil || found {
+		t.Fatalf("LookupCommitted1PC on left returned pending entry: found=%v err=%v", found, err)
+	}
+
+	// 2. Simulate lost 1PC reply followed by merge retirement of range-2 into range-1.
+	sealedWM, err := rightHost.FreezeForMerge(ctx, "range-1", 1)
+	if err != nil {
+		t.Fatalf("FreezeForMerge: %v", err)
+	}
+	mergeRes, err := leftHost.ProposeMergeBarrier(ctx, virtuallog.MergeBarrierPayload{
+		LeftPartitionID:  "range-1",
+		RightPartitionID: "range-2",
+		RightRangeID:     2,
+		RightStartKey:    []byte("m"),
+		RightEndKey:      nil,
+		RightSealedEpoch: sealedWM.Epoch,
+		RightSealedIndex: sealedWM.Index,
+		NextRangeEpoch:   2,
+	})
+	if err != nil {
+		t.Fatalf("ProposeMergeBarrier: %v", err)
+	}
+	rightHost.MarkMergedInto(mergeRes.Merged)
+
+	// 3. Outcome-only lookup for retired range-2 returns exact origCommitTS.
+	gotRetired, found, err := rs.LookupCommitted1PC("range-2", txnID)
+	if err != nil || !found || gotRetired != origCommitTS {
+		t.Fatalf("LookupCommitted1PC(range-2) = (%s, %v, %v), want (%s, true, nil)", gotRetired, found, err, origCommitTS)
+	}
+
+	// 4. Retrying ExecuteCommitSingleRange on surviving merged range-1 recovers
+	//    the exact original CommitTS instead of returning ErrWriteTooOld!
+	retryTS, err := rs.ExecuteCommitSingleRange(ctx, leftHost, nil, rec, writes, nil, nil, false)
+	if err != nil || retryTS != origCommitTS {
+		t.Fatalf("post-merge retry ExecuteCommitSingleRange on range-1 = (%s, %v), want (%s, nil)", retryTS, err, origCommitTS)
+	}
+
+	// 5. Replaying Apply on surviving range-1 also recovers exact origCommitTS.
+	dupPayload, err := EncodeReplicatedTxnCommand(ReplicatedTxnCommand{
+		Op:      ReplicatedOpCommitSingleRange,
+		NowTS:   nextMVCCSafeTimestamp(origCommitTS),
+		Txn:     rec,
+		Intents: writes,
+	})
+	if err != nil {
+		t.Fatalf("encode dup cmd: %v", err)
+	}
+	rawResp, err := rs.Apply(nil, replication.CommandEnvelope{
+		Watermark: replication.Watermark{PartitionID: "range-1", Epoch: 1, Index: 99, Term: 1},
+		Payload:   dupPayload,
+	})
+	if err != nil {
+		t.Fatalf("post-merge Apply error: %v", err)
+	}
+	out, err := decodeReplicatedOutcome(rawResp)
+	if err != nil || out.Err != nil || out.CommitTS != origCommitTS {
+		t.Fatalf("post-merge Apply outcome = (%+v, %v), want CommitTS=%s err=nil", out, err, origCommitTS)
+	}
+}
+
+func TestReplicatedTxnStore_PromotionDerivedTimestampOnLaggingPeer(t *testing.T) {
+	ctx := context.Background()
+	const maxOffset = 250 * time.Millisecond
+	const lag = 100 * time.Millisecond
+	baseWall := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC).UnixNano()
+
+	// Peer A leads Peer B by 100ms (< MaxOffset=250ms).
+	srcA := &promotionTestClockSource{uncertaintyNano: int64(maxOffset)}
+	srcA.wallNano.Store(baseWall + int64(lag))
+	clkA, err := hlc.NewClock(hlc.Config{Source: srcA, MaxOffset: maxOffset})
+	if err != nil {
+		t.Fatalf("NewClock A: %v", err)
+	}
+	srcB := &promotionTestClockSource{uncertaintyNano: int64(maxOffset)}
+	srcB.wallNano.Store(baseWall)
+	clkB, err := hlc.NewClock(hlc.Config{Source: srcB, MaxOffset: maxOffset})
+	if err != nil {
+		t.Fatalf("NewClock B: %v", err)
+	}
+
+	dbA, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-lag-a")))
+	if err != nil {
+		t.Fatalf("treedb.Open A: %v", err)
+	}
+	defer func() { _ = dbA.Close() }()
+	dbB, err := treedb.Open(treedb.OptionsFor(treedb.ProfileFast, filepath.Join(t.TempDir(), "db-lag-b")))
+	if err != nil {
+		t.Fatalf("treedb.Open B: %v", err)
+	}
+	defer func() { _ = dbB.Close() }()
+
+	const partID = "range-1"
+	rsA, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{DB: dbA, Clock: clkA})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore A: %v", err)
+	}
+	rsB, err := NewReplicatedTxnStore(ReplicatedTxnStoreConfig{
+		DB:    dbB,
+		Clock: clkB,
+		IsLocalLeader: func(pid string) (bool, uint64) {
+			return pid == partID, 1
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReplicatedTxnStore B: %v", err)
+	}
+	hostB, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: partID,
+		OwnerID:     "node-b",
+		SharedDB:    dbB,
+		RangeBounds: &replication.RangeBounds{},
+		Loglet:      &memTestLoglet{partitionID: partID, epoch: 1},
+		ApplyFunc:   rsB.Apply,
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost B: %v", err)
+	}
+	defer func() { _ = hostB.Close() }()
+
+	// (a) Promotion-derived timestamp on Peer A exceeds Peer B's phys + MaxOffset
+	// by ~100ms, yet lies within the bounded 2*MaxOffset promotion window.
+	promoTS := nextMVCCSafeTimestamp(rsA.promotionReadTSFloor())
+	if _, uerr := clkB.Update(promoTS); !errors.Is(uerr, hlc.ErrClockSkewExceeded) {
+		t.Fatalf("expected raw clkB.Update(promoTS) to fail with ErrClockSkewExceeded, got %v", uerr)
+	}
+
+	// Simulate Peer B's physical clock advancing past the 100ms lag shortly after.
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		srcB.wallNano.Add(int64(110 * time.Millisecond))
+	}()
+
+	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	rec := &TxnRecord{ID: TxnID{0xD1, 0x01}, Isolation: IsolationSerializable, ReadTS: promoTS}
+	if _, _, _, err := rsB.ExecuteReadKey(readCtx, hostB, nil, rec, []byte("k1")); err != nil {
+		t.Fatalf("ExecuteReadKey with promotion-derived ts failed after catch-up: %v", err)
+	}
+
+	// Test ExecuteScanSpanPage and ExecuteRefreshReadSpans with a fresh promotion-derived ts.
+	srcA.wallNano.Add(int64(200 * time.Millisecond))
+	srcB.wallNano.Add(int64(200 * time.Millisecond))
+	promoTS2 := nextMVCCSafeTimestamp(rsA.promotionReadTSFloor())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		srcB.wallNano.Add(int64(110 * time.Millisecond))
+	}()
+	rec2 := &TxnRecord{ID: TxnID{0xD1, 0x02}, Isolation: IsolationSerializable, ReadTS: promoTS2}
+	if _, _, _, err := rsB.ExecuteScanSpanPage(readCtx, hostB, nil, rec2, []byte("a"), []byte("z"), 1024); err != nil {
+		t.Fatalf("ExecuteScanSpanPage with promotion-derived ts failed after catch-up: %v", err)
+	}
+
+	srcA.wallNano.Add(int64(200 * time.Millisecond))
+	srcB.wallNano.Add(int64(200 * time.Millisecond))
+	promoTS3 := nextMVCCSafeTimestamp(rsA.promotionReadTSFloor())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		srcB.wallNano.Add(int64(110 * time.Millisecond))
+	}()
+	if err := rsB.ExecuteRefreshReadSpans(readCtx, hostB, nil, TxnID{0xD1, 0x03}, promoTS2, promoTS3, [][]byte{[]byte("k1")}, nil); err != nil {
+		t.Fatalf("ExecuteRefreshReadSpans with promotion-derived ts failed after catch-up: %v", err)
+	}
+
+	// (b) Far-future timestamps (+10s and year 2100) MUST be rejected IMMEDIATELY
+	// without sleeping or recording any read protection.
+	for _, tc := range []struct {
+		name string
+		ts   hlc.Timestamp
+	}{
+		{name: "plus_10s", ts: hlc.Timestamp{WallTime: srcB.wallNano.Load() + int64(10*time.Second)}},
+		{name: "year_2100", ts: hlc.Timestamp{WallTime: time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			badRec := &TxnRecord{ID: TxnID{0xD2}, Isolation: IsolationSerializable, ReadTS: tc.ts}
+			if _, _, _, err := rsB.ExecuteReadKey(ctx, hostB, nil, badRec, []byte("k-bad")); !errors.Is(err, hlc.ErrClockSkewExceeded) {
+				t.Fatalf("ExecuteReadKey(%s) err = %v, want ErrClockSkewExceeded", tc.name, err)
+			}
+			if _, _, _, err := rsB.ExecuteScanSpanPage(ctx, hostB, nil, badRec, []byte("a"), []byte("z"), 1024); !errors.Is(err, hlc.ErrClockSkewExceeded) {
+				t.Fatalf("ExecuteScanSpanPage(%s) err = %v, want ErrClockSkewExceeded", tc.name, err)
+			}
+			if err := rsB.ExecuteRefreshReadSpans(ctx, hostB, nil, badRec.ID, promoTS3, tc.ts, [][]byte{[]byte("k-bad")}, nil); !errors.Is(err, hlc.ErrClockSkewExceeded) {
+				t.Fatalf("ExecuteRefreshReadSpans(%s) err = %v, want ErrClockSkewExceeded", tc.name, err)
+			}
+			if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+				t.Fatalf("far-future rejection (%s) slept unexpectedly: %s", tc.name, elapsed)
+			}
+			cache := rsB.getOrCreateCacheEntry(partID).cache
+			if got := cache.MaxReadExcluding([]byte("k-bad"), TxnID{}); !got.Less(tc.ts) {
+				t.Fatalf("rejected %s timestamp leaked into ReadTSCache: got %s >= %s", tc.name, got, tc.ts)
+			}
+		})
+	}
+}

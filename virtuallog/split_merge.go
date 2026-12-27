@@ -116,14 +116,16 @@ type SplitBarrierPayload struct {
 // lagging followers fail closed with ErrRightRangeNotDrained until R_right has
 // drained all committed records into SharedDB before R_left expands over [B, C).
 type MergeBarrierPayload struct {
-	LeftPartitionID  string `json:"left_partition_id"`
-	RightPartitionID string `json:"right_partition_id"`
-	RightRangeID     uint64 `json:"right_range_id"`
-	RightStartKey    []byte `json:"right_start_key"`
-	RightEndKey      []byte `json:"right_end_key,omitempty"`
-	RightSealedEpoch uint64 `json:"right_sealed_epoch,omitempty"`
-	RightSealedIndex uint64 `json:"right_sealed_index,omitempty"`
-	NextRangeEpoch   uint64 `json:"next_range_epoch"`
+	LeftPartitionID       string `json:"left_partition_id"`
+	RightPartitionID      string `json:"right_partition_id"`
+	RightRangeID          uint64 `json:"right_range_id"`
+	RightStartKey         []byte `json:"right_start_key"`
+	RightEndKey           []byte `json:"right_end_key,omitempty"`
+	RightSealedEpoch      uint64 `json:"right_sealed_epoch,omitempty"`
+	RightSealedIndex      uint64 `json:"right_sealed_index,omitempty"`
+	RightReadFenceWall    int64  `json:"right_read_fence_wall,omitempty"`
+	RightReadFenceLogical uint32 `json:"right_read_fence_logical,omitempty"`
+	NextRangeEpoch        uint64 `json:"next_range_epoch"`
 }
 
 // FrozenMergeState is persisted on R_right when FreezeForMerge seals and drains
@@ -612,6 +614,16 @@ func (h *PartitionHost) SetSplitAppliedHook(fn func(left, right RangeBoundsDescr
 func (h *PartitionHost) SetMergeAppliedHook(fn func(merged RangeBoundsDescriptor, retiredRightPartID string)) {
 	h.opMu.Lock()
 	h.onMergeApplied = fn
+	h.opMu.Unlock()
+}
+
+// SetBeforeMergePublishHook registers an optional fast leaf-lock callback
+// invoked immediately BEFORE MergeBarrier publishes expanded bounds on R_left
+// so callers can install R_right's ReadTSCache fence before any write to the
+// absorbed key span is admitted.
+func (h *PartitionHost) SetBeforeMergePublishHook(fn func(leftPartitionID, rightPartitionID string, rightReadFenceWall int64, rightReadFenceLogical uint32)) {
+	h.opMu.Lock()
+	h.onBeforeMergePublish = fn
 	h.opMu.Unlock()
 }
 
@@ -1613,6 +1625,12 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 	h.applier = newApplier
 	h.applierOpts = newApplierOpts
 	h.rangeBounds = mergedBounds.Clone()
+	// Install any carried right-range read fence BEFORE publishing expanded
+	// bounds so no write to the absorbed key span can slip in below R_right's
+	// pre-merge read timestamps.
+	if h.onBeforeMergePublish != nil {
+		h.onBeforeMergePublish(h.partitionID, p.RightPartitionID, p.RightReadFenceWall, p.RightReadFenceLogical)
+	}
 	// Publish expanded bounds, new epoch, hint, and pending state BEFORE
 	// releasing dbMu so readers observing the merge barrier watermark also
 	// observe the updated ownership state together.

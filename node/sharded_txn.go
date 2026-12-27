@@ -338,6 +338,25 @@ func (n *Node) handleInternalTxn(w http.ResponseWriter, r *http.Request) {
 			writeBodyDecodeError(w, err)
 			return
 		}
+		// Outcome-only lookup for retired/unmounted partitions: if a lost-reply
+		// 1PC retry arrives after the original right range was retired by a
+		// merge, return the durable committed CommitTS immediately without
+		// admitting new writes or returning ErrWriteTooOld.
+		if req.Txn != nil && !req.Txn.ID.IsZero() {
+			if rangeID, perr := parseShardRangeID(req.ShardID); perr == nil {
+				if _, isLead := n.localRangeLeaderHost(rangeID); !isLead {
+					existing := n.rangeMgr.Host(rangeID)
+					retiredOrGone := (existing != nil && existing.IsRetired()) ||
+						(existing == nil && n.rangeCache != nil && !n.rangeExistsInCache(rangeID))
+					if retiredOrGone {
+						if prevTS, found, lerr := n.replicatedTxn.LookupCommitted1PC(rangeID.PartitionID(), req.Txn.ID); lerr == nil && found {
+							writeJSON(w, http.StatusOK, internalTxnCommitTSResp{CommitTS: prevTS})
+							return
+						}
+					}
+				}
+			}
+		}
 		host, ok := n.requireLocalTxnLeader(w, req.ShardID)
 		if !ok {
 			return
@@ -1226,44 +1245,88 @@ func (r *clusterShardRPC) StageIntentBatch(ctx context.Context, shardID string, 
 }
 
 func (r *clusterShardRPC) CommitSingleRange(ctx context.Context, shardID string, txnRec *txn.TxnRecord, writes []txn.WriteIntent, readKeys [][]byte, readSpans []txn.KeySpan) (hlc.Timestamp, error) {
-	var (
-		localTS  hlc.Timestamp
-		ranLocal bool
-		resp     internalTxnCommitTSResp
-	)
 	hasRemoteReads := txnRec != nil && len(txnRec.Participants) > 0
-	err := r.callShard(
-		ctx,
-		shardID,
-		nil,
-		"commit-single-range",
-		func(host *virtuallog.PartitionHost) error {
-			var lerr error
-			localTS, lerr = r.node.replicatedTxn.ExecuteCommitSingleRange(ctx, host, r, txnRec, writes, readKeys, readSpans, hasRemoteReads)
-			if lerr == nil {
-				ranLocal = true
+	curShardID := shardID
+	for mergeFollow := 0; mergeFollow < 3; mergeFollow++ {
+		var (
+			localTS  hlc.Timestamp
+			ranLocal bool
+			resp     internalTxnCommitTSResp
+		)
+		err := r.callShard(
+			ctx,
+			curShardID,
+			nil,
+			"commit-single-range",
+			func(host *virtuallog.PartitionHost) error {
+				var lerr error
+				localTS, lerr = r.node.replicatedTxn.ExecuteCommitSingleRange(ctx, host, r, txnRec, writes, readKeys, readSpans, hasRemoteReads)
+				if lerr == nil {
+					ranLocal = true
+				}
+				return lerr
+			},
+			func(sid string) any {
+				return internalTxnCommitSingleRangeReq{
+					ShardID:   sid,
+					Txn:       txnRec,
+					Writes:    writes,
+					ReadKeys:  readKeys,
+					ReadSpans: readSpans,
+				}
+			},
+			&resp,
+			func() *txn.EncodedTxnError { return resp.TxnErr },
+		)
+		if err == nil {
+			if ranLocal {
+				return localTS, nil
 			}
-			return lerr
-		},
-		func(curShardID string) any {
-			return internalTxnCommitSingleRangeReq{
-				ShardID:   curShardID,
-				Txn:       txnRec,
-				Writes:    writes,
-				ReadKeys:  readKeys,
-				ReadSpans: readSpans,
-			}
-		},
-		&resp,
-		func() *txn.EncodedTxnError { return resp.TxnErr },
-	)
-	if err != nil {
-		return hlc.Timestamp{}, err
+			return resp.CommitTS, nil
+		}
+		if !errors.Is(err, txn.ErrRangeSplit) || len(writes) == 0 {
+			return hlc.Timestamp{}, err
+		}
+		// After a merge retires the original right range, every write/read key
+		// and span still belongs to ONE surviving merged range; follow it so
+		// lost-reply 1PC retries recover their exact CommitTS seamlessly while
+		// genuine splits (keys spanning >1 shard) still return ErrRangeSplit.
+		nextShardID, sameSingle := r.singleShardForCommit(writes, readKeys, readSpans)
+		if !sameSingle || nextShardID == "" || nextShardID == curShardID {
+			return hlc.Timestamp{}, err
+		}
+		curShardID = nextShardID
 	}
-	if ranLocal {
-		return localTS, nil
+	return hlc.Timestamp{}, txn.ErrRangeSplit
+}
+
+func (r *clusterShardRPC) singleShardForCommit(writes []txn.WriteIntent, readKeys [][]byte, readSpans []txn.KeySpan) (string, bool) {
+	if len(writes) == 0 {
+		return "", false
 	}
-	return resp.CommitTS, nil
+	target, err := r.RouteKey(writes[0].Key)
+	if err != nil || target == "" {
+		return "", false
+	}
+	for i := 1; i < len(writes); i++ {
+		sid, err := r.RouteKey(writes[i].Key)
+		if err != nil || sid != target {
+			return "", false
+		}
+	}
+	for _, rk := range readKeys {
+		sid, err := r.RouteKey(rk)
+		if err != nil || sid != target {
+			return "", false
+		}
+	}
+	for _, sp := range readSpans {
+		routes, err := r.RouteSpan(sp.Start, sp.End)
+		if err != nil || len(routes) != 1 || routes[0].ShardID != target {
+			return "", false
+		}
+	}
+	return target, true
 }
 
 func (r *clusterShardRPC) ResolveIntentBatch(ctx context.Context, shardID string, txnID txn.TxnID, state txn.TxnState, commitTS hlc.Timestamp, keys [][]byte) error {
