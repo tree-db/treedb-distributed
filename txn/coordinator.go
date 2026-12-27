@@ -706,6 +706,9 @@ func (tx *CoordinatorTx) ScanLimit(ctx context.Context, start, end []byte, limit
 		if err != nil {
 			return nil, false, err
 		}
+		sort.Slice(routes, func(i, j int) bool {
+			return bytes.Compare(routes[i].Start, routes[j].Start) < 0
+		})
 		rec := tx.readRecord()
 		var (
 			merged    []KVEntry
