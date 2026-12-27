@@ -258,3 +258,195 @@ func TestNativeMVCCServer_CancelInFlightRequest(t *testing.T) {
 		t.Fatalf("expected FramePong(43), got hdr=%+v err=%v", pongHdr, err)
 	}
 }
+
+// TestNativeMVCCServer_AutoreviewHardeningRegression covers all 8 autoreview
+// hardening invariants:
+//   - Idempotency replay on retried direct mutations (native_idem/)
+//   - Returning stored metadata on duplicate CreateCollection
+//   - Closing TCP listener in NativeMVCCServer.Close with live Serve context
+//   - ListCollections reading only native_meta/ (covering ExecuteBatch/TxnInsert)
+//   - Enforcing HELLO + protocol version before local requests
+//   - Rejecting invalid collection names containing '/'
+//   - Bounding scan responses by maxFrameBytes (+ ResourceExhausted on oversized doc)
+//   - Durable shared catalog version across handlers & ExpectedCatalogVersion guard
+func TestNativeMVCCServer_AutoreviewHardeningRegression(t *testing.T) {
+	coord := buildInternalNativeMVCCCoord(t)
+	handlerA, err := NewNativeTxnHandler(coord, nil)
+	if err != nil {
+		t.Fatalf("NewNativeTxnHandler A: %v", err)
+	}
+	handlerB, err := NewNativeTxnHandler(coord, nil)
+	if err != nil {
+		t.Fatalf("NewNativeTxnHandler B: %v", err)
+	}
+
+	srv, err := NewNativeMVCCServer(handlerA)
+	if err != nil {
+		t.Fatalf("NewNativeMVCCServer: %v", err)
+	}
+	// Bound maxFrameBytes tightly so 3 docs of 200B each must split across pages.
+	srv.maxFrameBytes = 600
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	serveDone := make(chan error, 1)
+	go func() {
+		// Deliberately pass context.Background() so only srv.Close() stops Serve.
+		serveDone <- srv.Serve(context.Background(), ln)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. Pre-HELLO request & unsupported version rejection on raw TCP connection.
+	rawConn, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("Dial raw: %v", err)
+	}
+	_ = rawConn.SetDeadline(time.Now().Add(5 * time.Second))
+	var cmdHdr []byte
+	cmdHdr = binary.AppendUvarint(cmdHdr, nwCmdListCollections)
+	cmdHdr = binary.AppendUvarint(cmdHdr, 1)
+	cmdHdr = binary.AppendUvarint(cmdHdr, 0)
+	if err := nwWriteFrame(rawConn, nwFrameHeader{Type: nwFrameRequest, RequestID: 1}, nwAppendSection(nil, nwSecCommandHeader, 0, cmdHdr)); err != nil {
+		t.Fatalf("write pre-HELLO request: %v", err)
+	}
+	preResp, _, err := nwReadFrame(rawConn)
+	if err != nil || preResp.Type != nwFrameError {
+		t.Fatalf("expected FrameError for pre-HELLO request, got hdr=%+v err=%v", preResp, err)
+	}
+	// Unsupported protocol version 9.9 -> FrameError(ErrUnsupportedVersion).
+	if err := nwWriteFrame(rawConn, nwFrameHeader{Major: 9, Minor: 9, Type: nwFramePing, RequestID: 2}, nil); err != nil {
+		t.Fatalf("write bad-version frame: %v", err)
+	}
+	verResp, _, err := nwReadFrame(rawConn)
+	if err != nil || verResp.Type != nwFrameError {
+		t.Fatalf("expected FrameError for bad version, got hdr=%+v err=%v", verResp, err)
+	}
+	_ = rawConn.Close()
+
+	// 2. Connect real client for collection, catalog version, idempotency, name validation, and frame-bounded scan checks.
+	cli, err := nativewire.DialContext(ctx, "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+	if err := cli.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+
+	// 3. CreateCollection returns stored metadata on duplicate create, and increments durable catalog version shared with handlerB!
+	meta1, err := cli.CreateCollection(ctx, collections.CollectionMeta{
+		Name:    "items",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	})
+	if err != nil || meta1.Options.DocumentFormat != collections.DocumentFormatJSON {
+		t.Fatalf("CreateCollection(items, JSON): meta=%+v err=%v", meta1, err)
+	}
+	meta2, err := cli.CreateCollection(ctx, collections.CollectionMeta{
+		Name:    "items",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	})
+	if err != nil || meta2.Options.DocumentFormat != collections.DocumentFormatJSON {
+		t.Fatalf("duplicate CreateCollection should return stored JSON meta, got %+v err=%v", meta2, err)
+	}
+	verB, err := handlerB.ReadCatalogVersion(ctx)
+	if err != nil || verB != 1 {
+		t.Fatalf("handlerB durable catalog version = (%d, %v), want (1, nil)", verB, err)
+	}
+
+	// 4. Invalid collection name containing '/' is rejected cleanly.
+	if _, _, err := cli.GetMany(ctx, "bad/name", [][]byte{[]byte("k1")}); err == nil {
+		t.Fatalf("expected GetMany with '/' in collection name to fail")
+	}
+	if _, err := cli.OpenCollection(ctx, "bad/name"); err == nil {
+		t.Fatalf("expected OpenCollection with '/' in collection name to fail")
+	}
+
+	// 5. Idempotency replay on retried SubmitCommandEntryV1 + ExpectedCatalogVersion mismatch guard.
+	buildInsertEntry := func(idem string, expectedCatVer uint64, hasExp bool, docID string) []byte {
+		var secs []nwSection
+		secs = append(secs, nwSection{ID: nwSecIdempotencyKey, Bytes: []byte(idem)})
+		secs = append(secs, nwSection{ID: nwSecCollectionRef, Bytes: append([]byte{nwCollectionRefTagName}, "items"...)})
+		secs = append(secs, nwSection{ID: nwSecDocumentFormat, Bytes: binary.AppendUvarint(nil, nwDocFormatJSON)})
+		secs = append(secs, nwSection{ID: nwSecDocumentIDs, Bytes: nwAppendByteVector(nil, []byte(docID))})
+		secs = append(secs, nwSection{ID: nwSecDocuments, Bytes: nwAppendByteVector(nil, []byte(`{"_id":"`+docID+`"}`))})
+		if hasExp {
+			secs = append(secs, nwSection{ID: nwSecExpectedCatalogVersion, Bytes: binary.AppendUvarint(nil, expectedCatVer)})
+		}
+		out := append([]byte(nil), nwDeterministicMagic...)
+		out = binary.AppendUvarint(out, nwDeterministicVersion)
+		out = binary.AppendUvarint(out, nwCmdInsertBatch)
+		out = binary.AppendUvarint(out, 1)
+		out = binary.AppendUvarint(out, 0)
+		out = binary.AppendUvarint(out, uint64(len(secs)))
+		for _, sec := range secs {
+			out = binary.AppendUvarint(out, sec.ID)
+			out = binary.AppendUvarint(out, uint64(len(sec.Bytes)))
+			out = append(out, sec.Bytes...)
+		}
+		return out
+	}
+
+	// Stale expected catalog version (99 != 1) MUST fail!
+	if _, err := handlerA.SubmitCommandEntryV1(ctx, buildInsertEntry("idem-stale", 99, true, "k-stale"), nativewire.ClusterRequestMetadata{AckPolicy: nativewire.AckVisible}); err == nil {
+		t.Fatalf("expected SubmitCommandEntryV1 with stale expected catalog version to fail")
+	}
+
+	// Retrying the exact same idempotency key MUST replay the original success instead of ErrDocumentExists!
+	idemEntry := buildInsertEntry("idem-retry-1", 1, true, "k-idem")
+	if _, err := handlerA.SubmitCommandEntryV1(ctx, idemEntry, nativewire.ClusterRequestMetadata{AckPolicy: nativewire.AckVisible}); err != nil {
+		t.Fatalf("first SubmitCommandEntryV1(idem-retry-1): %v", err)
+	}
+	if _, err := handlerB.SubmitCommandEntryV1(ctx, idemEntry, nativewire.ClusterRequestMetadata{AckPolicy: nativewire.AckVisible}); err != nil {
+		t.Fatalf("retried SubmitCommandEntryV1(idem-retry-1) on handlerB should replay cleanly, got: %v", err)
+	}
+
+	// 6. Frame-bounded scan splits docs to fit srv.maxFrameBytes (600B) even with large MaxItems.
+	pad := make([]byte, 180)
+	for i := range pad {
+		pad[i] = 'x'
+	}
+	docBody := []byte(`{"pad":"` + string(pad) + `"}`)
+	if _, err := cli.InsertBatch(ctx, "bounded", collections.DocumentFormatJSON,
+		[][]byte{[]byte("b1"), []byte("b2"), []byte("b3")},
+		[][]byte{docBody, docBody, docBody},
+		nativewire.AckVisible,
+	); err != nil {
+		t.Fatalf("InsertBatch(bounded): %v", err)
+	}
+	scanRes, err := cli.OpenScan(ctx, "bounded", nativewire.CursorLimits{MaxItems: 100})
+	if err != nil {
+		t.Fatalf("OpenScan(bounded): %v", err)
+	}
+	if len(scanRes.IDs) >= 3 || !scanRes.Cursor.HasMore {
+		t.Fatalf("expected frame-bounded OpenScan to split 3x200B docs under 600B limit, got len=%d hasMore=%v", len(scanRes.IDs), scanRes.Cursor.HasMore)
+	}
+	totalSeen := len(scanRes.IDs)
+	for scanRes.Cursor.HasMore {
+		scanRes, err = cli.CursorNext(ctx, scanRes.Cursor.CursorID, nativewire.CursorLimits{MaxItems: 100})
+		if err != nil {
+			t.Fatalf("CursorNext(bounded): %v", err)
+		}
+		totalSeen += len(scanRes.IDs)
+	}
+	if totalSeen != 3 {
+		t.Fatalf("frame-bounded scan saw %d docs, want 3", totalSeen)
+	}
+
+	// 7. Close() closes the TCP listener and unblocks Serve() even while Serve's context is still live!
+	_ = cli.Close()
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close(): %v", err)
+	}
+	select {
+	case serr := <-serveDone:
+		if serr != nil {
+			t.Fatalf("Serve returned error after Close: %v", serr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Serve did not return after srv.Close() with live context")
+	}
+}

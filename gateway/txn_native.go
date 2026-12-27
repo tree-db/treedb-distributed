@@ -50,6 +50,7 @@ type NativeTxnHandler struct {
 	fallback       nativewire.ClusterSubmitter
 	lsnSeq         atomic.Uint64
 	catalogVersion atomic.Uint64
+	knownColls     sync.Map // collection name -> struct{}
 	isolation      txn.IsolationLevel
 
 	mu             sync.Mutex
@@ -112,6 +113,9 @@ func (h *NativeTxnHandler) docKey(groupID, collection string, docID []byte) []by
 }
 
 func (h *NativeTxnHandler) docKeyForCollection(collection string, docID []byte) ([]byte, error) {
+	if err := nwValidateCollectionName(collection); err != nil {
+		return nil, err
+	}
 	if len(h.routes) == 0 {
 		return h.docKey("", collection, docID), nil
 	}
@@ -123,6 +127,9 @@ func (h *NativeTxnHandler) docKeyForCollection(collection string, docID []byte) 
 }
 
 func (h *NativeTxnHandler) collPrefixForCollection(collection string) ([]byte, error) {
+	if err := nwValidateCollectionName(collection); err != nil {
+		return nil, err
+	}
 	if len(h.routes) == 0 {
 		return []byte("native/" + collection + "/"), nil
 	}
@@ -153,7 +160,12 @@ func (h *NativeTxnHandler) ExecuteBatch(ctx context.Context, isolation txn.Isola
 		ctx = context.Background()
 	}
 	tx := h.coord.Begin(isolation)
+	ensuredColls := make(map[string]struct{})
 	for _, op := range ops {
+		if err := nwValidateCollectionName(op.Collection); err != nil {
+			_ = tx.Abort(ctx)
+			return hlc.Timestamp{}, err
+		}
 		var k []byte
 		if len(h.routes) == 0 {
 			k = h.docKey("", op.Collection, op.Key)
@@ -171,6 +183,15 @@ func (h *NativeTxnHandler) ExecuteBatch(ctx context.Context, isolation txn.Isola
 				return hlc.Timestamp{}, err
 			}
 		} else {
+			if _, already := h.knownColls.Load(op.Collection); !already {
+				if _, ok := ensuredColls[op.Collection]; !ok {
+					ensuredColls[op.Collection] = struct{}{}
+					if err := ensureNativeCollectionMetaInTx(ctx, tx, op.Collection); err != nil {
+						_ = tx.Abort(ctx)
+						return hlc.Timestamp{}, err
+					}
+				}
+			}
 			if err := tx.Put(k, op.Value); err != nil {
 				_ = tx.Abort(ctx)
 				return hlc.Timestamp{}, err
@@ -180,6 +201,9 @@ func (h *NativeTxnHandler) ExecuteBatch(ctx context.Context, isolation txn.Isola
 	if err := tx.Commit(ctx); err != nil {
 		_ = tx.Abort(ctx)
 		return hlc.Timestamp{}, err
+	}
+	for coll := range ensuredColls {
+		h.knownColls.Store(coll, struct{}{})
 	}
 	return tx.CommitTS(), nil
 }
@@ -243,10 +267,14 @@ func (h *NativeTxnHandler) PrepareShardTransaction(
 	}
 	byShard := make(map[string]*shardStageBatch, 2)
 	verifiedByShard := make(map[string][][]byte)
+	ensuredColls := make(map[string]struct{})
 	var firstKey []byte
 	var firstShardID string
 
 	for _, w := range writes {
+		if err := nwValidateCollectionName(w.Collection); err != nil {
+			return nativewire.ShardPrepareReceipt{}, err
+		}
 		key := h.docKey(groupID, w.Collection, w.DocumentID)
 		sid, err := h.coord.RPC().RouteKey(key)
 		if err != nil {
@@ -275,6 +303,42 @@ func (h *NativeTxnHandler) PrepareShardTransaction(
 		op := txn.IntentPut
 		if w.Op == nativewire.ClusterTxnWriteDelete {
 			op = txn.IntentDelete
+		} else if _, already := h.knownColls.Load(w.Collection); !already {
+			if _, seen := ensuredColls[w.Collection]; !seen {
+				ensuredColls[w.Collection] = struct{}{}
+				metaKey := []byte(nativeMetaKeyPrefix + w.Collection)
+				_, hasMeta, merr := readTx.Get(ctx, metaKey)
+				if merr != nil {
+					return nativewire.ShardPrepareReceipt{}, mapMongoTxnErr(merr)
+				}
+				if hasMeta {
+					h.knownColls.Store(w.Collection, struct{}{})
+				} else {
+					metaSID, rerr := h.coord.RPC().RouteKey(metaKey)
+					if rerr != nil {
+						return nativewire.ShardPrepareReceipt{}, rerr
+					}
+					msb := byShard[metaSID]
+					if msb == nil {
+						msb = &shardStageBatch{}
+						byShard[metaSID] = msb
+					}
+					if len(firstKey) == 0 {
+						firstKey = metaKey
+						firstShardID = metaSID
+					}
+					msb.intents = append(msb.intents, txn.WriteIntent{
+						TxnID:     id,
+						AnchorKey: metaKey,
+						Epoch:     1,
+						Priority:  uint64(now.WallTime),
+						Op:        txn.IntentPut,
+						Key:       metaKey,
+						Value:     nwEncodeMinimalCollectionMetaV5(w.Collection),
+					})
+					msb.keys = append(msb.keys, metaKey)
+				}
+			}
 		}
 		sb := byShard[sid]
 		if sb == nil {

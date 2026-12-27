@@ -32,17 +32,20 @@ import (
 // linearizable MVCC read snapshot, while unsupported secondary-index/vector
 // commands fail closed with `ErrUnsupportedFeature`.
 type NativeMVCCServer struct {
-	handler      *NativeTxnHandler
-	inner        *nativewire.Server
-	pipeLn       *nativePipeListener
-	scanPageSize int
+	handler         *NativeTxnHandler
+	inner           *nativewire.Server
+	pipeLn          *nativePipeListener
+	scanPageSize    int
+	maxFrameBytes   int
+	maxSectionBytes int
 
 	// Optional test hook invoked at the start of direct MVCC read handlers.
 	testBeforeReadHook func(context.Context) error
 
-	mu     sync.Mutex
-	conns  map[net.Conn]struct{}
-	closed bool
+	mu        sync.Mutex
+	listeners map[net.Listener]struct{}
+	conns     map[net.Conn]struct{}
+	closed    bool
 
 	closeOnce sync.Once
 	closeErr  error
@@ -59,9 +62,12 @@ func NewNativeMVCCServer(handler *NativeTxnHandler) (*NativeMVCCServer, error) {
 		inner: nativewire.NewServer(nativewire.ServerOptions{
 			ClusterSubmitter: handler,
 		}),
-		pipeLn:       newNativePipeListener(),
-		scanPageSize: nwDefaultMaxScanDocs,
-		conns:        make(map[net.Conn]struct{}),
+		pipeLn:          newNativePipeListener(),
+		scanPageSize:    nwDefaultMaxScanDocs,
+		maxFrameBytes:   nwMaxFrameBytes,
+		maxSectionBytes: nwMaxSectionBytes,
+		listeners:       make(map[net.Listener]struct{}),
+		conns:           make(map[net.Conn]struct{}),
 	}, nil
 }
 
@@ -72,11 +78,50 @@ func (s *NativeMVCCServer) effectiveScanPageSize() int {
 	return nwDefaultMaxScanDocs
 }
 
+func (s *NativeMVCCServer) effectiveMaxFrameBytes() int {
+	if s != nil && s.maxFrameBytes > 0 {
+		return s.maxFrameBytes
+	}
+	return nwMaxFrameBytes
+}
+
+func (s *NativeMVCCServer) effectiveMaxSectionBytes() int {
+	if s != nil && s.maxSectionBytes > 0 {
+		return s.maxSectionBytes
+	}
+	return nwMaxSectionBytes
+}
+
+func (s *NativeMVCCServer) registerListener(ln net.Listener) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.listeners[ln] = struct{}{}
+	return true
+}
+
+func (s *NativeMVCCServer) unregisterListener(ln net.Listener) {
+	s.mu.Lock()
+	delete(s.listeners, ln)
+	s.mu.Unlock()
+}
+
 // Serve accepts nativewire connections on ln until ctx is canceled or Close is called.
 func (s *NativeMVCCServer) Serve(ctx context.Context, ln net.Listener) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if !s.registerListener(ln) {
+		_ = ln.Close()
+		return nil
+	}
+	defer s.unregisterListener(ln)
+
+	serveDone := make(chan struct{})
+	defer close(serveDone)
+
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -85,9 +130,12 @@ func (s *NativeMVCCServer) Serve(ctx context.Context, ln net.Listener) error {
 	}()
 
 	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-		_ = s.Close()
+		select {
+		case <-ctx.Done():
+			_ = ln.Close()
+			_ = s.Close()
+		case <-serveDone:
+		}
 	}()
 
 	var acceptErr error
@@ -118,7 +166,7 @@ func (s *NativeMVCCServer) Serve(ctx context.Context, ln net.Listener) error {
 	return acceptErr
 }
 
-// Close stops the server and closes all active client connections.
+// Close stops the server and closes all registered listeners and active client connections.
 func (s *NativeMVCCServer) Close() error {
 	if s == nil {
 		return nil
@@ -126,11 +174,18 @@ func (s *NativeMVCCServer) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		listeners := make([]net.Listener, 0, len(s.listeners))
+		for ln := range s.listeners {
+			listeners = append(listeners, ln)
+		}
 		conns := make([]net.Conn, 0, len(s.conns))
 		for c := range s.conns {
 			conns = append(conns, c)
 		}
 		s.mu.Unlock()
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
 		for _, c := range conns {
 			_ = c.Close()
 		}
@@ -303,8 +358,8 @@ func (st *nwMVCCConnState) resolveCollectionRef(raw []byte) (string, error) {
 	switch raw[0] {
 	case nwCollectionRefTagName:
 		name := string(raw[1:])
-		if name == "" {
-			return "", errors.New("gateway: empty collection name")
+		if err := nwValidateCollectionName(name); err != nil {
+			return "", err
 		}
 		return name, nil
 	case nwCollectionRefTagHandle:
@@ -356,7 +411,7 @@ func (st *nwMVCCConnState) rewriteCollectionHandleToName(sections []nwSection) (
 	return body, true, nil
 }
 
-func (s *NativeMVCCServer) injectCatalogVersionStats(respBody []byte) []byte {
+func (s *NativeMVCCServer) injectCatalogVersionStats(ctx context.Context, respBody []byte) []byte {
 	rsecs, serr := nwDecodeSections(respBody)
 	if serr != nil {
 		return respBody
@@ -372,7 +427,11 @@ func (s *NativeMVCCServer) injectCatalogVersionStats(respBody []byte) []byte {
 	if _, hasVer := statsMap["treedb.native_wire.catalog.version"]; hasVer {
 		return respBody
 	}
-	statsMap["treedb.native_wire.catalog.version"] = strconv.FormatUint(s.handler.CatalogVersion(), 10)
+	ver, verr := s.handler.ReadCatalogVersion(ctx)
+	if verr != nil {
+		ver = s.handler.CatalogVersion()
+	}
+	statsMap["treedb.native_wire.catalog.version"] = strconv.FormatUint(ver, 10)
 	return nwAppendSection(nil, nwSecResponseMeta, 0, nwAppendStringMap(nil, statsMap))
 }
 
@@ -393,6 +452,8 @@ func (s *NativeMVCCServer) serveConn(ctx context.Context, clientConn net.Conn) {
 	}
 
 	var (
+		helloDone atomic.Bool
+
 		writeMu sync.Mutex
 		statsMu sync.Mutex
 		statsID = make(map[uint64]struct{})
@@ -442,6 +503,9 @@ func (s *NativeMVCCServer) serveConn(ctx context.Context, clientConn net.Conn) {
 			if err != nil {
 				return
 			}
+			if respHdr.Type == nwFrameHelloOK {
+				helloDone.Store(true)
+			}
 			if respHdr.Type == nwFrameResponse {
 				statsMu.Lock()
 				_, isStats := statsID[respHdr.RequestID]
@@ -450,7 +514,7 @@ func (s *NativeMVCCServer) serveConn(ctx context.Context, clientConn net.Conn) {
 				}
 				statsMu.Unlock()
 				if isStats {
-					respBody = s.injectCatalogVersionStats(respBody)
+					respBody = s.injectCatalogVersionStats(connCtx, respBody)
 				}
 			}
 			if err := writeClient(respHdr, respBody); err != nil {
@@ -494,6 +558,11 @@ func (s *NativeMVCCServer) serveConn(ctx context.Context, clientConn net.Conn) {
 		if err != nil {
 			break
 		}
+		if hdr.Major != nwProtocolMajorV1 || hdr.Minor != nwProtocolMinorV1 {
+			_ = writeClientError(hdr, nwErrUnsupportedVersion, false,
+				fmt.Sprintf("unsupported protocol version %d.%d", hdr.Major, hdr.Minor))
+			break
+		}
 		if hdr.Flags&nwFrameFlagCompressed != 0 {
 			if werr := writeClientError(hdr, nwErrUnsupportedFeature, false, "compressed frames are not negotiated on distributed MVCC nativewire"); werr != nil {
 				break
@@ -535,6 +604,12 @@ func (s *NativeMVCCServer) serveConn(ctx context.Context, clientConn net.Conn) {
 			}
 			_ = enqueuePipe(hdr, body)
 		case nwFrameRequest:
+			if !helloDone.Load() {
+				if err := writeClientError(hdr, nwErrInvalidCommand, false, "hello required before request"); err != nil {
+					goto cleanup
+				}
+				continue
+			}
 			sections, derr := nwDecodeSections(body)
 			if derr != nil {
 				if err := writeClientError(hdr, nwErrMalformedFrame, false, derr.Error()); err != nil {
@@ -735,20 +810,72 @@ func nwDecodeCursorLimits(sections []nwSection) (maxItems, maxBytes int, err err
 	return int(items), int(b), nil
 }
 
-func nwSplitScanBatch(records []collections.DocumentRecord, start, maxItems, maxBytes int) (end, totalBytes int) {
+func nwUvarintLen(v uint64) int {
+	var buf [binary.MaxVarintLen64]byte
+	return binary.PutUvarint(buf[:], v)
+}
+
+func nwSectionEnvelopeLen(id uint64, payloadLen int) int {
+	return nwUvarintLen(id) + 1 + nwUvarintLen(uint64(payloadLen)) + payloadLen
+}
+
+func nwSplitScanBatch(
+	records []collections.DocumentRecord,
+	start, maxItems, maxBytes, maxFrameBytes, maxSectionBytes int,
+) (end, totalBytes int, err error) {
 	if maxItems <= 0 {
 		maxItems = 101
 	}
+	if maxFrameBytes <= 0 {
+		maxFrameBytes = nwMaxFrameBytes
+	}
+	if maxSectionBytes <= 0 {
+		maxSectionBytes = nwMaxSectionBytes
+	}
+	// Fixed overhead: frame header + cursor_meta (worst-case 32B) + response_meta (~96B).
+	metaLen := len(nwReadMetaLinearizableSection())
+	fixedFrameOverhead := nwFrameHeaderLenV1 +
+		nwSectionEnvelopeLen(nwSecCursorMeta, 32) +
+		nwSectionEnvelopeLen(nwSecResponseMeta, metaLen)
+
 	end = start
+	idsPayload := 0
+	docsPayload := 0
+	idsLenTable := 0
+	docsLenTable := 0
+
 	for end < len(records) && (end-start) < maxItems {
-		recBytes := len(records[end].ID) + len(records[end].Document)
-		if maxBytes > 0 && end > start && totalBytes+recBytes > maxBytes {
+		rec := records[end]
+		recBytes := len(rec.ID) + len(rec.Document)
+		nextIDsPayload := idsPayload + len(rec.ID)
+		nextDocsPayload := docsPayload + len(rec.Document)
+		nextIDsLenTable := idsLenTable + nwUvarintLen(uint64(len(rec.ID)))
+		nextDocsLenTable := docsLenTable + nwUvarintLen(uint64(len(rec.Document)))
+		count := end - start + 1
+		countVarint := nwUvarintLen(uint64(count))
+
+		idsSecLen := countVarint + nextIDsLenTable + nextIDsPayload
+		docsSecLen := countVarint + nextDocsLenTable + nextDocsPayload
+		frameLen := fixedFrameOverhead +
+			nwSectionEnvelopeLen(nwSecDocumentIDs, idsSecLen) +
+			nwSectionEnvelopeLen(nwSecDocuments, docsSecLen)
+
+		exceedsFrame := idsSecLen > maxSectionBytes || docsSecLen > maxSectionBytes || frameLen > maxFrameBytes
+		exceedsMaxBytes := maxBytes > 0 && end > start && totalBytes+recBytes > maxBytes
+		if exceedsFrame || exceedsMaxBytes {
+			if end == start && exceedsFrame {
+				return start, 0, fmt.Errorf("gateway: scan document exceeds max frame size (%d > %d)", frameLen, maxFrameBytes)
+			}
 			break
 		}
+		idsPayload = nextIDsPayload
+		docsPayload = nextDocsPayload
+		idsLenTable = nextIDsLenTable
+		docsLenTable = nextDocsLenTable
 		totalBytes += recBytes
 		end++
 	}
-	return end, totalBytes
+	return end, totalBytes, nil
 }
 
 func nwEncodeCursorMeta(cursorID uint64, items, totalBytes int, hasMore bool) []byte {
@@ -829,7 +956,10 @@ func (s *NativeMVCCServer) handleOpenScan(
 		code, retry := nwErrorCodeFor(err)
 		return writeErr(hdr, code, retry, err.Error())
 	}
-	end, totalBytes := nwSplitScanBatch(records, 0, maxItems, maxBytes)
+	end, totalBytes, berr := nwSplitScanBatch(records, 0, maxItems, maxBytes, s.effectiveMaxFrameBytes(), s.effectiveMaxSectionBytes())
+	if berr != nil {
+		return writeErr(hdr, nwErrResourceExhausted, false, berr.Error())
+	}
 	var cursorID uint64
 	hasMore := end < len(records) || hasMoreDB
 	if hasMore {
@@ -908,7 +1038,13 @@ func (s *NativeMVCCServer) handleCursorNext(
 		}
 	}
 
-	end, totalBytes := nwSplitScanBatch(cur.records, cur.pos, maxItems, maxBytes)
+	end, totalBytes, berr := nwSplitScanBatch(cur.records, cur.pos, maxItems, maxBytes, s.effectiveMaxFrameBytes(), s.effectiveMaxSectionBytes())
+	if berr != nil {
+		st.mu.Lock()
+		st.cursors[cursorID] = cur
+		st.mu.Unlock()
+		return writeErr(hdr, nwErrResourceExhausted, false, berr.Error())
+	}
 	batch := cur.records[cur.pos:end]
 	cur.pos = end
 	hasMore := cur.pos < len(cur.records) || cur.hasMoreDB

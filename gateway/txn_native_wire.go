@@ -38,27 +38,29 @@ const (
 	nwFramePong     uint16 = 9
 	nwFrameGoaway   uint16 = 10
 
-	nwSecCommandHeader     uint64 = 1
-	nwSecError             uint64 = 2
-	nwSecConsistencyPolicy uint64 = 7
-	nwSecCompression       uint64 = 10
-	nwSecResponseMeta      uint64 = 11
-	nwSecCursorMeta        uint64 = 12
-	nwSecCollectionRef     uint64 = 100
-	nwSecDocumentFormat    uint64 = 101
-	nwSecDocumentIDs       uint64 = 102
-	nwSecDocuments         uint64 = 103
-	nwSecTemplateRecords   uint64 = 104
-	nwSecReplacementMode   uint64 = 106
-	nwSecCollectionMeta    uint64 = 107
-	nwSecCollectionHandle  uint64 = 110
-	nwSecCursorRef         uint64 = 114
-	nwSecCursorLimits      uint64 = 115
-	nwSecPresenceBitmap    uint64 = 116
-	nwSecTruncated         uint64 = 117
-	nwSecUpdateFieldNames  uint64 = 121
-	nwSecUpdateFieldValues uint64 = 122
-	nwSecTier1Payload      uint64 = 155
+	nwSecCommandHeader          uint64 = 1
+	nwSecError                  uint64 = 2
+	nwSecConsistencyPolicy      uint64 = 7
+	nwSecIdempotencyKey         uint64 = 8
+	nwSecCompression            uint64 = 10
+	nwSecResponseMeta           uint64 = 11
+	nwSecCursorMeta             uint64 = 12
+	nwSecCollectionRef          uint64 = 100
+	nwSecDocumentFormat         uint64 = 101
+	nwSecDocumentIDs            uint64 = 102
+	nwSecDocuments              uint64 = 103
+	nwSecTemplateRecords        uint64 = 104
+	nwSecExpectedCatalogVersion uint64 = 105
+	nwSecReplacementMode        uint64 = 106
+	nwSecCollectionMeta         uint64 = 107
+	nwSecCollectionHandle       uint64 = 110
+	nwSecCursorRef              uint64 = 114
+	nwSecCursorLimits           uint64 = 115
+	nwSecPresenceBitmap         uint64 = 116
+	nwSecTruncated              uint64 = 117
+	nwSecUpdateFieldNames       uint64 = 121
+	nwSecUpdateFieldValues      uint64 = 122
+	nwSecTier1Payload           uint64 = 155
 
 	nwCmdCreateCollection   uint64 = 10
 	nwCmdListCollections    uint64 = 11
@@ -117,11 +119,14 @@ const (
 	nwClusterResultFlagHasCatalogVersion    byte = 1 << 2
 
 	nwMaxFrameBytes      = 64 << 20
+	nwMaxSectionBytes    = 16 << 20
 	nwMaxSections        = 64
 	nwMaxByteVectorItems = 1 << 20
 	nwDefaultMaxScanDocs = 10000
 
-	nativeMetaKeyPrefix = "native_meta/"
+	nativeMetaKeyPrefix    = "native_meta/"
+	nativeIdemKeyPrefix    = "native_idem/"
+	nativeCatalogVerKeyStr = "native_sys/catalog_version"
 )
 
 type nwSection struct {
@@ -378,13 +383,13 @@ func nwDecodeDeterministicEntry(entry []byte) (nwDeterministicEntry, error) {
 	}, nil
 }
 
-func nwBuildClusterSubmitResult(
+func nwEncodeClusterSubmitResultBytes(
 	actualAck nativewire.AckPolicy,
 	committedRecoverable, committedApplied bool,
 	hasCatalogVersion bool,
 	catalogVersion uint64,
 	sections []nwSection,
-) (nativewire.ClusterSubmitResult, error) {
+) []byte {
 	var flags byte
 	if committedRecoverable {
 		flags |= nwClusterResultFlagCommittedRecoverable
@@ -402,6 +407,17 @@ func nwBuildClusterSubmitResult(
 	for _, sec := range sections {
 		raw = nwAppendSection(raw, sec.ID, sec.Flags, sec.Bytes)
 	}
+	return raw
+}
+
+func nwBuildClusterSubmitResult(
+	actualAck nativewire.AckPolicy,
+	committedRecoverable, committedApplied bool,
+	hasCatalogVersion bool,
+	catalogVersion uint64,
+	sections []nwSection,
+) (nativewire.ClusterSubmitResult, error) {
+	raw := nwEncodeClusterSubmitResultBytes(actualAck, committedRecoverable, committedApplied, hasCatalogVersion, catalogVersion, sections)
 	return nativewire.DecodeClusterSubmitResultV1(raw)
 }
 
@@ -444,9 +460,81 @@ func nwAckMetaSection(policy nativewire.AckPolicy, catalogVersion uint64, counts
 	}
 }
 
-// CatalogVersion returns the handler's current monotonic catalog version.
+// CatalogVersion returns the handler's cached monotonic catalog version.
 func (h *NativeTxnHandler) CatalogVersion() uint64 {
 	return h.catalogVersion.Load()
+}
+
+// ReadCatalogVersion reads the durable shared catalog version from MVCC
+// (`native_sys/catalog_version`) and updates the local cache.
+func (h *NativeTxnHandler) ReadCatalogVersion(ctx context.Context) (uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx := h.coord.BeginReadOnly(txn.IsolationSerializable)
+	defer func() { _ = tx.Abort(ctx) }()
+	ver, err := readNativeCatalogVersionInTx(ctx, tx)
+	if err != nil {
+		return 0, mapMongoTxnErr(err)
+	}
+	h.advanceCatalogVersionCache(ver)
+	return ver, nil
+}
+
+func (h *NativeTxnHandler) advanceCatalogVersionCache(ver uint64) {
+	for {
+		cur := h.catalogVersion.Load()
+		if ver <= cur {
+			return
+		}
+		if h.catalogVersion.CompareAndSwap(cur, ver) {
+			return
+		}
+	}
+}
+
+func readNativeCatalogVersionInTx(ctx context.Context, tx *txn.CoordinatorTx) (uint64, error) {
+	raw, found, err := tx.Get(ctx, []byte(nativeCatalogVerKeyStr))
+	if err != nil {
+		return 0, err
+	}
+	if !found || len(raw) < 8 {
+		return 0, nil
+	}
+	return binary.BigEndian.Uint64(raw[:8]), nil
+}
+
+func writeNativeCatalogVersionInTx(tx *txn.CoordinatorTx, ver uint64) error {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], ver)
+	return tx.Put([]byte(nativeCatalogVerKeyStr), buf[:])
+}
+
+func ensureNativeCollectionMetaInTx(ctx context.Context, tx *txn.CoordinatorTx, collName string) error {
+	metaKey := []byte(nativeMetaKeyPrefix + collName)
+	_, exists, err := tx.Get(ctx, metaKey)
+	if err != nil {
+		return mapMongoTxnErr(err)
+	}
+	if !exists {
+		if err := tx.Put(metaKey, nwEncodeMinimalCollectionMetaV5(collName)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func nwValidateCollectionName(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New("gateway: empty collection name")
+	}
+	if strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) {
+		return fmt.Errorf("gateway: invalid collection name %q", name)
+	}
+	if err := collections.ValidateCollectionName(name); err != nil {
+		return fmt.Errorf("gateway: invalid collection name %q: %w", name, err)
+	}
+	return nil
 }
 
 func nwDecodeCollectionNameRef(raw []byte) (string, error) {
@@ -454,8 +542,8 @@ func nwDecodeCollectionNameRef(raw []byte) (string, error) {
 		return "", errors.New("gateway: expected collection name ref")
 	}
 	name := string(raw[1:])
-	if strings.TrimSpace(name) == "" {
-		return "", errors.New("gateway: empty collection name")
+	if err := nwValidateCollectionName(name); err != nil {
+		return "", err
 	}
 	return name, nil
 }
@@ -751,6 +839,82 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 	}
 	recoverable := actualAck == nativewire.AckRaftCommitted
 
+	var idemKey []byte
+	if rawIdem, hasIdem, ierr := nwSingletonSection(decoded.Sections, nwSecIdempotencyKey); ierr != nil {
+		return nativewire.ClusterSubmitResult{}, ierr
+	} else if hasIdem && len(rawIdem) > 0 {
+		idemKey = make([]byte, len(nativeIdemKeyPrefix)+len(rawIdem))
+		copy(idemKey, nativeIdemKeyPrefix)
+		copy(idemKey[len(nativeIdemKeyPrefix):], rawIdem)
+	}
+
+	var (
+		expectedCatVer    uint64
+		hasExpectedCatVer bool
+	)
+	if rawExp, hasExp, eerr := nwSingletonSection(decoded.Sections, nwSecExpectedCatalogVersion); eerr != nil {
+		return nativewire.ClusterSubmitResult{}, eerr
+	} else if hasExp {
+		v, n, uerr := nwReadUvarint(rawExp)
+		if uerr != nil || n != len(rawExp) {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: invalid expected_catalog_version")
+		}
+		expectedCatVer = v
+		hasExpectedCatVer = true
+	} else if metadata.HasExpectedCatalogVersion {
+		expectedCatVer = metadata.ExpectedCatalogVersion
+		hasExpectedCatVer = true
+	}
+
+	checkIdemAndCatalog := func(tx *txn.CoordinatorTx) (replayed nativewire.ClusterSubmitResult, isReplay bool, curCatVer uint64, err error) {
+		if len(idemKey) > 0 {
+			prevRaw, found, gerr := tx.Get(ctx, idemKey)
+			if gerr != nil {
+				return nativewire.ClusterSubmitResult{}, false, 0, mapMongoTxnErr(gerr)
+			}
+			if found {
+				dec, derr := nativewire.DecodeClusterSubmitResultV1(prevRaw)
+				if derr != nil {
+					return nativewire.ClusterSubmitResult{}, false, 0, derr
+				}
+				if dec.HasCatalogVersion {
+					h.advanceCatalogVersionCache(dec.CatalogVersion)
+				}
+				return dec, true, dec.CatalogVersion, nil
+			}
+		}
+		curCatVer, cerr := readNativeCatalogVersionInTx(ctx, tx)
+		if cerr != nil {
+			return nativewire.ClusterSubmitResult{}, false, 0, mapMongoTxnErr(cerr)
+		}
+		if hasExpectedCatVer && expectedCatVer > 0 && curCatVer != expectedCatVer {
+			return nativewire.ClusterSubmitResult{}, false, 0, fmt.Errorf("%w: catalog version %d does not match expected %d",
+				collections.ErrConcurrentMutation, curCatVer, expectedCatVer)
+		}
+		return nativewire.ClusterSubmitResult{}, false, curCatVer, nil
+	}
+
+	commitWithIdem := func(tx *txn.CoordinatorTx, catVer uint64, sections []nwSection, mustCommit bool) (nativewire.ClusterSubmitResult, error) {
+		rawRes := nwEncodeClusterSubmitResultBytes(actualAck, recoverable, true, true, catVer, sections)
+		if len(idemKey) > 0 {
+			if err := tx.Put(idemKey, rawRes); err != nil {
+				_ = tx.Abort(ctx)
+				return nativewire.ClusterSubmitResult{}, err
+			}
+			mustCommit = true
+		}
+		if mustCommit {
+			if err := tx.Commit(ctx); err != nil {
+				_ = tx.Abort(ctx)
+				return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(err)
+			}
+		} else {
+			_ = tx.Abort(ctx)
+		}
+		h.advanceCatalogVersionCache(catVer)
+		return nativewire.DecodeClusterSubmitResultV1(rawRes)
+	}
+
 	switch decoded.CommandID {
 	case nwCmdCreateCollection:
 		rawMeta, ok, err := nwSingletonSection(decoded.Sections, nwSecCollectionMeta)
@@ -761,30 +925,48 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 		if err != nil {
 			return nativewire.ClusterSubmitResult{}, err
 		}
+		if err := nwValidateCollectionName(collName); err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
 		metaKey := []byte(nativeMetaKeyPrefix + collName)
 		tx := h.coord.Begin(txn.IsolationSerializable)
-		_, exists, gerr := tx.Get(ctx, metaKey)
+		replayed, isReplay, curCatVer, err := checkIdemAndCatalog(tx)
+		if err != nil {
+			_ = tx.Abort(ctx)
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		if isReplay {
+			_ = tx.Abort(ctx)
+			return replayed, nil
+		}
+		existingMeta, exists, gerr := tx.Get(ctx, metaKey)
 		if gerr != nil {
 			_ = tx.Abort(ctx)
 			return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(gerr)
 		}
+		respMeta := bytes.Clone(rawMeta)
+		wrote := false
 		if !exists {
 			if err := tx.Put(metaKey, bytes.Clone(rawMeta)); err != nil {
 				_ = tx.Abort(ctx)
 				return nativewire.ClusterSubmitResult{}, err
 			}
-			if err := tx.Commit(ctx); err != nil {
+			curCatVer++
+			if err := writeNativeCatalogVersionInTx(tx, curCatVer); err != nil {
 				_ = tx.Abort(ctx)
-				return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(err)
+				return nativewire.ClusterSubmitResult{}, err
 			}
-			h.catalogVersion.Add(1)
+			wrote = true
 		} else {
-			_ = tx.Abort(ctx)
+			respMeta = bytes.Clone(existingMeta)
 		}
-		catVer := h.catalogVersion.Load()
-		return nwBuildClusterSubmitResult(actualAck, recoverable, true, true, catVer, []nwSection{
-			{ID: nwSecCollectionMeta, Bytes: bytes.Clone(rawMeta)},
-		})
+		res, err := commitWithIdem(tx, curCatVer, []nwSection{
+			{ID: nwSecCollectionMeta, Bytes: respMeta},
+		}, wrote)
+		if err == nil {
+			h.knownColls.Store(collName, struct{}{})
+		}
+		return res, err
 
 	case nwCmdInsertBatch:
 		if _, hasTpl, err := nwSingletonSection(decoded.Sections, nwSecTemplateRecords); err != nil {
@@ -833,8 +1015,24 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 			}
 		}
 
+		tx := h.coord.Begin(txn.IsolationSerializable)
+		replayed, isReplay, curCatVer, err := checkIdemAndCatalog(tx)
+		if err != nil {
+			_ = tx.Abort(ctx)
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		if isReplay {
+			_ = tx.Abort(ctx)
+			return replayed, nil
+		}
+		wrote := false
 		if len(ids) > 0 {
-			tx := h.coord.Begin(txn.IsolationSerializable)
+			if _, already := h.knownColls.Load(collName); !already {
+				if err := ensureNativeCollectionMetaInTx(ctx, tx, collName); err != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, err
+				}
+			}
 			for i := range ids {
 				key, kerr := h.docKeyForCollection(collName, ids[i])
 				if kerr != nil {
@@ -855,13 +1053,9 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 					return nativewire.ClusterSubmitResult{}, err
 				}
 			}
-			if err := tx.Commit(ctx); err != nil {
-				_ = tx.Abort(ctx)
-				return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(err)
-			}
+			wrote = true
 		}
 
-		catVer := h.catalogVersion.Load()
 		var respSections []nwSection
 		if !metadata.OmitResultIDs {
 			respSections = append(respSections, nwSection{
@@ -870,11 +1064,15 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 			})
 		}
 		if !metadata.OmitResponseMeta {
-			respSections = append(respSections, nwAckMetaSection(actualAck, catVer, map[string]int{
+			respSections = append(respSections, nwAckMetaSection(actualAck, curCatVer, map[string]int{
 				"inserted_count": len(ids),
 			}))
 		}
-		return nwBuildClusterSubmitResult(actualAck, recoverable, true, true, catVer, respSections)
+		res, err := commitWithIdem(tx, curCatVer, respSections, wrote)
+		if err == nil && len(ids) > 0 {
+			h.knownColls.Store(collName, struct{}{})
+		}
+		return res, err
 
 	case nwCmdReplaceBatch:
 		if _, hasTpl, err := nwSingletonSection(decoded.Sections, nwSecTemplateRecords); err != nil {
@@ -931,51 +1129,49 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 			}
 		}
 
+		tx := h.coord.Begin(txn.IsolationSerializable)
+		replayed, isReplay, curCatVer, err := checkIdemAndCatalog(tx)
+		if err != nil {
+			_ = tx.Abort(ctx)
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		if isReplay {
+			_ = tx.Abort(ctx)
+			return replayed, nil
+		}
 		matched, modified := 0, 0
-		if len(ids) > 0 {
-			tx := h.coord.Begin(txn.IsolationSerializable)
-			for i := range ids {
-				key, kerr := h.docKeyForCollection(collName, ids[i])
-				if kerr != nil {
-					_ = tx.Abort(ctx)
-					return nativewire.ClusterSubmitResult{}, kerr
-				}
-				cur, found, gerr := tx.Get(ctx, key)
-				if gerr != nil {
-					_ = tx.Abort(ctx)
-					return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(gerr)
-				}
-				if !found {
-					continue
-				}
-				matched++
-				if !bytes.Equal(cur, docs[i]) {
-					if err := tx.Put(key, bytes.Clone(docs[i])); err != nil {
-						_ = tx.Abort(ctx)
-						return nativewire.ClusterSubmitResult{}, err
-					}
-					modified++
-				}
-			}
-			if modified > 0 {
-				if err := tx.Commit(ctx); err != nil {
-					_ = tx.Abort(ctx)
-					return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(err)
-				}
-			} else {
+		for i := range ids {
+			key, kerr := h.docKeyForCollection(collName, ids[i])
+			if kerr != nil {
 				_ = tx.Abort(ctx)
+				return nativewire.ClusterSubmitResult{}, kerr
+			}
+			cur, found, gerr := tx.Get(ctx, key)
+			if gerr != nil {
+				_ = tx.Abort(ctx)
+				return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(gerr)
+			}
+			if !found {
+				continue
+			}
+			matched++
+			if !bytes.Equal(cur, docs[i]) {
+				if err := tx.Put(key, bytes.Clone(docs[i])); err != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, err
+				}
+				modified++
 			}
 		}
 
-		catVer := h.catalogVersion.Load()
 		var respSections []nwSection
 		if !metadata.OmitResponseMeta {
-			respSections = append(respSections, nwAckMetaSection(actualAck, catVer, map[string]int{
+			respSections = append(respSections, nwAckMetaSection(actualAck, curCatVer, map[string]int{
 				"matched_count":  matched,
 				"modified_count": modified,
 			}))
 		}
-		return nwBuildClusterSubmitResult(actualAck, recoverable, true, true, catVer, respSections)
+		return commitWithIdem(tx, curCatVer, respSections, modified > 0)
 
 	case nwCmdDeleteBatch:
 		rawRef, ok, err := nwSingletonSection(decoded.Sections, nwSecCollectionRef)
@@ -998,47 +1194,45 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 			return nativewire.ClusterSubmitResult{}, err
 		}
 
+		tx := h.coord.Begin(txn.IsolationSerializable)
+		replayed, isReplay, curCatVer, err := checkIdemAndCatalog(tx)
+		if err != nil {
+			_ = tx.Abort(ctx)
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		if isReplay {
+			_ = tx.Abort(ctx)
+			return replayed, nil
+		}
 		deleted := 0
-		if len(ids) > 0 {
-			tx := h.coord.Begin(txn.IsolationSerializable)
-			for i := range ids {
-				key, kerr := h.docKeyForCollection(collName, ids[i])
-				if kerr != nil {
-					_ = tx.Abort(ctx)
-					return nativewire.ClusterSubmitResult{}, kerr
-				}
-				_, found, gerr := tx.Get(ctx, key)
-				if gerr != nil {
-					_ = tx.Abort(ctx)
-					return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(gerr)
-				}
-				if !found {
-					continue
-				}
-				if err := tx.Delete(key); err != nil {
-					_ = tx.Abort(ctx)
-					return nativewire.ClusterSubmitResult{}, err
-				}
-				deleted++
-			}
-			if deleted > 0 {
-				if err := tx.Commit(ctx); err != nil {
-					_ = tx.Abort(ctx)
-					return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(err)
-				}
-			} else {
+		for i := range ids {
+			key, kerr := h.docKeyForCollection(collName, ids[i])
+			if kerr != nil {
 				_ = tx.Abort(ctx)
+				return nativewire.ClusterSubmitResult{}, kerr
 			}
+			_, found, gerr := tx.Get(ctx, key)
+			if gerr != nil {
+				_ = tx.Abort(ctx)
+				return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(gerr)
+			}
+			if !found {
+				continue
+			}
+			if err := tx.Delete(key); err != nil {
+				_ = tx.Abort(ctx)
+				return nativewire.ClusterSubmitResult{}, err
+			}
+			deleted++
 		}
 
-		catVer := h.catalogVersion.Load()
 		var respSections []nwSection
 		if !metadata.OmitResponseMeta {
-			respSections = append(respSections, nwAckMetaSection(actualAck, catVer, map[string]int{
+			respSections = append(respSections, nwAckMetaSection(actualAck, curCatVer, map[string]int{
 				"deleted_count": deleted,
 			}))
 		}
-		return nwBuildClusterSubmitResult(actualAck, recoverable, true, true, catVer, respSections)
+		return commitWithIdem(tx, curCatVer, respSections, deleted > 0)
 
 	case nwCmdUpdateBSONSet:
 		rawRef, ok, err := nwSingletonSection(decoded.Sections, nwSecCollectionRef)
@@ -1079,6 +1273,15 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 
 		matched, modified := 0, 0
 		tx := h.coord.Begin(txn.IsolationSerializable)
+		replayed, isReplay, curCatVer, err := checkIdemAndCatalog(tx)
+		if err != nil {
+			_ = tx.Abort(ctx)
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		if isReplay {
+			_ = tx.Abort(ctx)
+			return replayed, nil
+		}
 		key, kerr := h.docKeyForCollection(collName, ids[0])
 		if kerr != nil {
 			_ = tx.Abort(ctx)
@@ -1101,27 +1304,18 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 					_ = tx.Abort(ctx)
 					return nativewire.ClusterSubmitResult{}, err
 				}
-				if err := tx.Commit(ctx); err != nil {
-					_ = tx.Abort(ctx)
-					return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(err)
-				}
 				modified = 1
-			} else {
-				_ = tx.Abort(ctx)
 			}
-		} else {
-			_ = tx.Abort(ctx)
 		}
 
-		catVer := h.catalogVersion.Load()
 		var respSections []nwSection
 		if !metadata.OmitResponseMeta {
-			respSections = append(respSections, nwAckMetaSection(actualAck, catVer, map[string]int{
+			respSections = append(respSections, nwAckMetaSection(actualAck, curCatVer, map[string]int{
 				"matched_count":  matched,
 				"modified_count": modified,
 			}))
 		}
-		return nwBuildClusterSubmitResult(actualAck, recoverable, true, true, catVer, respSections)
+		return commitWithIdem(tx, curCatVer, respSections, modified > 0)
 
 	default:
 		return nativewire.ClusterSubmitResult{}, fmt.Errorf("%w: nativewire command %d is not supported on distributed MVCC store",
@@ -1234,8 +1428,8 @@ func (h *NativeTxnHandler) ScanDocumentsFrom(
 }
 
 // ListCollections returns encoded nativewire CollectionMeta blobs for all
-// collections registered in `native_meta/` plus any collections with committed
-// documents under `native/` in the authoritative TxnCoordinator MVCC store.
+// collections registered in `native_meta/` in the authoritative TxnCoordinator
+// MVCC store without scanning the document keyspace.
 func (h *NativeTxnHandler) ListCollections(ctx context.Context) ([][]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1256,38 +1450,6 @@ func (h *NativeTxnHandler) ListCollections(ctx context.Context) ([][]byte, error
 		name := string(e.Key[len(metaPrefix):])
 		if name != "" {
 			byName[name] = e.Value
-		}
-	}
-
-	// Also discover collections written via TxnInsert without explicit CreateCollection.
-	docPrefix := []byte("native/")
-	docEntries, err := tx.Scan(ctx, docPrefix, sqlPrefixUpper(docPrefix))
-	if err != nil {
-		return nil, mapMongoTxnErr(err)
-	}
-	for _, e := range docEntries {
-		if !bytes.HasPrefix(e.Key, docPrefix) {
-			continue
-		}
-		rest := string(e.Key[len(docPrefix):])
-		var collName string
-		if len(h.routes) == 0 {
-			if idx := strings.IndexByte(rest, '/'); idx > 0 {
-				collName = rest[:idx]
-			}
-		} else {
-			// Format: <groupID>/<collection>/<id>
-			if first := strings.IndexByte(rest, '/'); first > 0 && first+1 < len(rest) {
-				afterGroup := rest[first+1:]
-				if second := strings.IndexByte(afterGroup, '/'); second > 0 {
-					collName = afterGroup[:second]
-				}
-			}
-		}
-		if collName != "" {
-			if _, exists := byName[collName]; !exists {
-				byName[collName] = nwEncodeMinimalCollectionMetaV5(collName)
-			}
 		}
 	}
 
