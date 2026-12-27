@@ -1515,5 +1515,43 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 		if c1Err == nil && c2Err == nil {
 			t.Fatalf("expected fenced SI FK checks to prevent concurrent child insert + parent delete from both committing")
 		}
+
+		// 16. Column literal DEFAULT applied on omitted INSERT columns; non-literal defaults return 0A000.
+		if res := c.SimpleQuery(`CREATE TABLE dflt_items (id TEXT PRIMARY KEY, status TEXT DEFAULT 'new' NOT NULL, qty INT DEFAULT 5)`); res.err != nil {
+			t.Fatalf("CREATE TABLE dflt_items: %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE dflt_bad (id TEXT PRIMARY KEY, ts TEXT DEFAULT now())`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for non-literal DEFAULT now(), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO dflt_items (id) VALUES ('a')`); res.err != nil {
+			t.Fatalf("INSERT dflt_items omitted cols: %v", res.err)
+		}
+		if res := c.SimpleQuery(`SELECT status, qty FROM dflt_items WHERE id = 'a'`); res.err != nil || len(res.rows) != 1 || res.rows[0][0] != "new" || res.rows[0][1] != "5" {
+			t.Fatalf("SELECT dflt_items = %+v, want [('new', '5')]", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO dflt_items (id, status, qty) VALUES ('b', 'open', NULL)`); res.err != nil {
+			t.Fatalf("INSERT dflt_items explicit values/NULL: %v", res.err)
+		}
+		var (
+			gotStatus string
+			gotQty    *string
+		)
+		if err := sqlDB.QueryRowContext(ctx, `SELECT status, qty FROM dflt_items WHERE id = 'b'`).Scan(&gotStatus, &gotQty); err != nil || gotStatus != "open" || gotQty != nil {
+			t.Fatalf("SELECT dflt_items b = (%q, %v, %v), want ('open', nil, nil)", gotStatus, gotQty, err)
+		}
+
+		// 17. Self-referencing FK allows a prospective row to reference itself.
+		if res := c.SimpleQuery(`CREATE TABLE self_fk (id INT PRIMARY KEY, parent_id INT REFERENCES self_fk(id))`); res.err != nil {
+			t.Fatalf("CREATE TABLE self_fk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO self_fk (id, parent_id) VALUES (1, 1)`); res.err != nil {
+			t.Fatalf("expected self-referencing INSERT (1, 1) to succeed: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO self_fk (id, parent_id) VALUES (2, 1)`); res.err != nil {
+			t.Fatalf("expected INSERT (2, 1) referencing existing row 1 to succeed: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO self_fk (id, parent_id) VALUES (3, 99)`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for self-referencing INSERT (3, 99), got: %+v", res)
+		}
 	})
 }

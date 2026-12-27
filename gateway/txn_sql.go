@@ -46,16 +46,22 @@ type sqlForeignKeyDef struct {
 	RefColumns []string `json:"ref_columns,omitempty"`
 }
 
+type sqlColumnDefault struct {
+	Value  string `json:"value"`
+	IsNull bool   `json:"is_null,omitempty"`
+}
+
 type sqlTableDef struct {
-	Name          string                 `json:"name"`
-	Columns       []string               `json:"columns"`
-	ColumnTypes   map[string]string      `json:"column_types,omitempty"`
-	NotNullCols   map[string]bool        `json:"not_null_cols,omitempty"`
-	Checks        []sqlCheckConstraint   `json:"checks,omitempty"`
-	ForeignKeys   []sqlForeignKeyDef     `json:"foreign_keys,omitempty"`
-	PKCol         string                 `json:"pk_col"`
-	Constraints   TableSchemaConstraints `json:"constraints"`
-	UniqueIndexes []sqlUniqueIndexDef    `json:"unique_indexes,omitempty"`
+	Name          string                      `json:"name"`
+	Columns       []string                    `json:"columns"`
+	ColumnTypes   map[string]string           `json:"column_types,omitempty"`
+	NotNullCols   map[string]bool             `json:"not_null_cols,omitempty"`
+	Defaults      map[string]sqlColumnDefault `json:"defaults,omitempty"`
+	Checks        []sqlCheckConstraint        `json:"checks,omitempty"`
+	ForeignKeys   []sqlForeignKeyDef          `json:"foreign_keys,omitempty"`
+	PKCol         string                      `json:"pk_col"`
+	Constraints   TableSchemaConstraints      `json:"constraints"`
+	UniqueIndexes []sqlUniqueIndexDef         `json:"unique_indexes,omitempty"`
 }
 
 func (d *sqlTableDef) clone() *sqlTableDef {
@@ -78,6 +84,13 @@ func (d *sqlTableDef) clone() *sqlTableDef {
 			}
 		}
 	}
+	var defaults map[string]sqlColumnDefault
+	if len(d.Defaults) > 0 {
+		defaults = make(map[string]sqlColumnDefault, len(d.Defaults))
+		for k, v := range d.Defaults {
+			defaults[k] = v
+		}
+	}
 	var fks []sqlForeignKeyDef
 	if len(d.ForeignKeys) > 0 {
 		fks = make([]sqlForeignKeyDef, len(d.ForeignKeys))
@@ -95,6 +108,7 @@ func (d *sqlTableDef) clone() *sqlTableDef {
 		Columns:     append([]string(nil), d.Columns...),
 		ColumnTypes: colTypes,
 		NotNullCols: notNullCols,
+		Defaults:    defaults,
 		Checks:      append([]sqlCheckConstraint(nil), d.Checks...),
 		ForeignKeys: fks,
 		PKCol:       d.PKCol,
@@ -1047,6 +1061,24 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 			row[colLower] = &v
 		}
 	}
+	for colLower, dflt := range def.Defaults {
+		if _, present := row[colLower]; present {
+			continue
+		}
+		if dflt.IsNull {
+			row[colLower] = nil
+			continue
+		}
+		v := dflt.Value
+		if colLower != pkLower {
+			var verr error
+			v, verr = validateColumnValue(colLower, sqlColType(def, colLower), v)
+			if verr != nil {
+				return 0, verr
+			}
+		}
+		row[colLower] = &v
+	}
 	pkPtr, ok := row[pkLower]
 	if !ok || pkPtr == nil || *pkPtr == "" {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateNotNullViolation, Message: "missing primary key value"}
@@ -1768,6 +1800,37 @@ func (c *distributedSQLConn) enforceForeignKeysOnWrite(ctx context.Context, tx *
 			return &tdbsql.SQLStateError{
 				Code:    "23503",
 				Message: fmt.Sprintf("foreign key constraint %q column count mismatch", fk.Name),
+			}
+		}
+		// Self-referencing FK: allow a prospective row to satisfy its own reference.
+		selfRef := false
+		defNames := normalizeSchemaLookupNames(def.Name)
+		for _, pName := range normalizeSchemaLookupNames(parentDef.Name) {
+			if slices.Contains(defNames, pName) {
+				selfRef = true
+				break
+			}
+		}
+		if selfRef {
+			selfMatch := true
+			for i, rc := range refCols {
+				rcLower := strings.ToLower(rc)
+				selfPtr, present := row[rcLower]
+				if !present || selfPtr == nil {
+					selfMatch = false
+					break
+				}
+				eq, eqErr := sqlValuesEqualTyped(rcLower, sqlColType(def, rcLower), *selfPtr, localVals[i])
+				if eqErr != nil {
+					return eqErr
+				}
+				if !eq {
+					selfMatch = false
+					break
+				}
+			}
+			if selfMatch {
+				continue
 			}
 		}
 		if len(refCols) == 1 && strings.EqualFold(refCols[0], parentDef.PKCol) {
@@ -2612,6 +2675,7 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 	var cols []string
 	colTypes := make(map[string]string)
 	var notNullCols map[string]bool
+	var defaults map[string]sqlColumnDefault
 	var rawUniques []sqlUniqueIndexDef
 	var checks []sqlCheckConstraint
 	var fks []sqlForeignKeyDef
@@ -2688,6 +2752,19 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 		}
 		if hasTokenSeq(restTokens, "UNIQUE") {
 			rawUniques = append(rawUniques, sqlUniqueIndexDef{Columns: []string{colName}})
+		}
+		if hasTokenSeq(restTokens, "DEFAULT") {
+			_, rawRest := extractLeadingColumnIdentAndRest(rawClean)
+			dflt, hasDflt, dErr := extractDefaultFromColumnClause(rawRest, colName, colTypes[colName])
+			if dErr != nil {
+				return nil, false, dErr
+			}
+			if hasDflt {
+				if defaults == nil {
+					defaults = make(map[string]sqlColumnDefault)
+				}
+				defaults[colName] = dflt
+			}
 		}
 		if hasTokenSeq(restTokens, "CHECK") {
 			_, rawRest := extractLeadingColumnIdentAndRest(rawClean)
@@ -2771,7 +2848,108 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 			})
 		}
 	}
-	return &sqlTableDef{Name: name, Columns: cols, ColumnTypes: colTypes, NotNullCols: notNullCols, Checks: checks, ForeignKeys: fks, PKCol: pk, UniqueIndexes: uniqueIndexes}, ifNotExists, nil
+	return &sqlTableDef{Name: name, Columns: cols, ColumnTypes: colTypes, NotNullCols: notNullCols, Defaults: defaults, Checks: checks, ForeignKeys: fks, PKCol: pk, UniqueIndexes: uniqueIndexes}, ifNotExists, nil
+}
+
+func extractDefaultFromColumnClause(rawRest, colName, colType string) (sqlColumnDefault, bool, error) {
+	var quote byte
+	pos := -1
+	for i := 0; i < len(rawRest); i++ {
+		c := rawRest[i]
+		if quote != 0 {
+			if c == quote {
+				if i+1 < len(rawRest) && rawRest[i+1] == quote {
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if hasPrefixFoldASCII(rawRest[i:], "DEFAULT") {
+			beforeOK := i == 0 || isSQLWordBoundary(rawRest[i-1])
+			afterIdx := i + len("DEFAULT")
+			afterOK := afterIdx == len(rawRest) || isSQLWordBoundary(rawRest[afterIdx])
+			if beforeOK && afterOK {
+				pos = afterIdx
+				break
+			}
+		}
+	}
+	if pos < 0 {
+		return sqlColumnDefault{}, false, nil
+	}
+	after := strings.TrimSpace(rawRest[pos:])
+	if after == "" {
+		return sqlColumnDefault{}, false, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateSyntaxError,
+			Message: fmt.Sprintf("column %q DEFAULT missing expression", colName),
+		}
+	}
+	expr := ""
+	switch after[0] {
+	case '\'':
+		end := -1
+		for i := 1; i < len(after); i++ {
+			if after[i] == '\'' {
+				if i+1 < len(after) && after[i+1] == '\'' {
+					i++
+					continue
+				}
+				end = i + 1
+				break
+			}
+		}
+		if end < 0 {
+			return sqlColumnDefault{}, false, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateSyntaxError,
+				Message: fmt.Sprintf("unterminated string literal in DEFAULT for column %q", colName),
+			}
+		}
+		expr = after[:end]
+	case '(':
+		closePos, ok := extractBalancedParens(after, 0)
+		if !ok {
+			return sqlColumnDefault{}, false, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateSyntaxError,
+				Message: fmt.Sprintf("unclosed '(' in DEFAULT for column %q", colName),
+			}
+		}
+		expr = after[:closePos+1]
+	default:
+		end := 0
+		for end < len(after) && !isSQLWordBoundary(after[end]) {
+			end++
+		}
+		if end < len(after) && after[end] == '(' {
+			if closePos, ok := extractBalancedParens(after, end); ok {
+				end = closePos + 1
+			}
+		}
+		expr = strings.TrimSpace(after[:end])
+	}
+	if !isSupportedSQLScalarLiteral(expr) {
+		return sqlColumnDefault{}, false, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("unsupported DEFAULT expression %q on column %q: only scalar literals are supported", expr, colName),
+		}
+	}
+	sv, err := resolveSQLScalarExpr(expr, nil)
+	if err != nil {
+		return sqlColumnDefault{}, false, err
+	}
+	if !sv.isNull {
+		if v, verr := validateColumnValue(colName, colType, sv.val); verr != nil {
+			return sqlColumnDefault{}, false, verr
+		} else {
+			sv.val = v
+		}
+	}
+	return sqlColumnDefault{Value: sv.val, IsNull: sv.isNull}, true, nil
 }
 
 func leadingIdentWord(s string) string {
