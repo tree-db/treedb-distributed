@@ -687,16 +687,30 @@ func (rs *ReplicatedTxnStore) SplitReadTSCache(parentPartID, rightPartID string)
 // CaptureMergeReadFence computes the conservative ReadTSCache fence for
 // rightPartID after FreezeForMerge seals the right range:
 //
-//	max(rightCache.MaxTimestamp(), promotionReadTSFloor())
+//	max(rightCache.MaxTimestamp(), clock.Now(), clock.PhysicalNow() + 2*clock.MaxOffset())
 //
-// Anchoring at least promotionReadTSFloor() ensures the fence covers reads
-// served by a different node that was leading rightPartID before merge, while
-// MaxTimestamp() preserves any higher local read timestamps.
+// Using 2*MaxOffset covers reads acknowledged by a different former right
+// leader whose physical clock led this executor by up to MaxOffset and which
+// accepted a client-supplied ReadTS up to MaxOffset ahead of its own clock,
+// while MaxTimestamp() preserves any higher local read timestamps.
 func (rs *ReplicatedTxnStore) CaptureMergeReadFence(rightPartID string) hlc.Timestamp {
 	if rs == nil {
 		return hlc.Timestamp{}
 	}
 	fence := rs.promotionReadTSFloor()
+	if maxOffset := rs.clock.MaxOffset(); maxOffset > 0 {
+		phys := rs.clock.PhysicalNow()
+		twoOffsetNano := 2 * maxOffset.Nanoseconds()
+		var twoSkewFloor hlc.Timestamp
+		if phys.WallTime > math.MaxInt64-twoOffsetNano {
+			twoSkewFloor = hlc.Timestamp{WallTime: math.MaxInt64}
+		} else {
+			twoSkewFloor = hlc.Timestamp{WallTime: phys.WallTime + twoOffsetNano}
+		}
+		if fence.Less(twoSkewFloor) {
+			fence = twoSkewFloor
+		}
+	}
 	if rightPartID == "" {
 		return fence
 	}

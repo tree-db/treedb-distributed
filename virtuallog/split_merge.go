@@ -553,6 +553,10 @@ func (h *PartitionHost) applyRestoredLocalRangeMeta(m *LocalRangeMeta) {
 		}
 	}
 	h.rangeState.Store(next)
+	if m.LastMerge != nil && h.onBeforeMergePublish != nil &&
+		(m.LastMerge.RightReadFenceWall > 0 || m.LastMerge.RightReadFenceLogical > 0) {
+		h.onBeforeMergePublish(h.partitionID, m.LastMerge.RightPartitionID, m.LastMerge.RightReadFenceWall, m.LastMerge.RightReadFenceLogical)
+	}
 }
 
 // LocalRangeMeta returns the persisted local structural metadata for this host.
@@ -614,16 +618,6 @@ func (h *PartitionHost) SetSplitAppliedHook(fn func(left, right RangeBoundsDescr
 func (h *PartitionHost) SetMergeAppliedHook(fn func(merged RangeBoundsDescriptor, retiredRightPartID string)) {
 	h.opMu.Lock()
 	h.onMergeApplied = fn
-	h.opMu.Unlock()
-}
-
-// SetBeforeMergePublishHook registers an optional fast leaf-lock callback
-// invoked immediately BEFORE MergeBarrier publishes expanded bounds on R_left
-// so callers can install R_right's ReadTSCache fence before any write to the
-// absorbed key span is admitted.
-func (h *PartitionHost) SetBeforeMergePublishHook(fn func(leftPartitionID, rightPartitionID string, rightReadFenceWall int64, rightReadFenceLogical uint32)) {
-	h.opMu.Lock()
-	h.onBeforeMergePublish = fn
 	h.opMu.Unlock()
 }
 
