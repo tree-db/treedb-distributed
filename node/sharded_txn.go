@@ -55,11 +55,12 @@ type internalTxnReadKeyResp struct {
 }
 
 type internalTxnScanSpanReq struct {
-	ShardID  string         `json:"shard_id"`
-	Txn      *txn.TxnRecord `json:"txn,omitempty"`
-	Start    []byte         `json:"start,omitempty"`
-	End      []byte         `json:"end,omitempty"`
-	MaxBytes int            `json:"max_bytes,omitempty"`
+	ShardID    string         `json:"shard_id"`
+	Txn        *txn.TxnRecord `json:"txn,omitempty"`
+	Start      []byte         `json:"start,omitempty"`
+	End        []byte         `json:"end,omitempty"`
+	MaxBytes   int            `json:"max_bytes,omitempty"`
+	MaxEntries int            `json:"max_entries,omitempty"`
 }
 
 type internalTxnScanSpanResp struct {
@@ -286,7 +287,7 @@ func (n *Node) handleInternalTxn(w http.ResponseWriter, r *http.Request) {
 		if pageBytes <= 0 || pageBytes > defaultRemoteScanPageBytes {
 			pageBytes = defaultRemoteScanPageBytes
 		}
-		entries, nextStart, more, err := n.replicatedTxn.ExecuteScanSpanPage(r.Context(), host, n.shardRPC, req.Txn, req.Start, req.End, pageBytes)
+		entries, nextStart, more, err := n.replicatedTxn.ExecuteScanSpanPageLimit(r.Context(), host, n.shardRPC, req.Txn, req.Start, req.End, pageBytes, req.MaxEntries)
 		if n.writeInternalTxnRoutingErr(w, req.ShardID, err) {
 			return
 		}
@@ -1112,6 +1113,11 @@ func (r *clusterShardRPC) ReadKey(ctx context.Context, shardID string, txnRec *t
 }
 
 func (r *clusterShardRPC) ScanSpan(ctx context.Context, shardID string, txnRec *txn.TxnRecord, start, end []byte) ([]txn.KVEntry, error) {
+	entries, _, err := r.ScanSpanLimit(ctx, shardID, txnRec, start, end, 0)
+	return entries, err
+}
+
+func (r *clusterShardRPC) ScanSpanLimit(ctx context.Context, shardID string, txnRec *txn.TxnRecord, start, end []byte, limit int) ([]txn.KVEntry, bool, error) {
 	// Pin a stable ReadTS across paginated remote HTTP hops if the caller
 	// omitted ReadTS so multi-page scans read a consistent snapshot.
 	var effTxn *txn.TxnRecord
@@ -1130,8 +1136,16 @@ func (r *clusterShardRPC) ScanSpan(ctx context.Context, shardID string, txnRec *
 	pageBytes := r.remoteScanPageBytes()
 
 	for {
+		remaining := 0
+		if limit > 0 {
+			remaining = limit - len(allEntries)
+			if remaining <= 0 {
+				return allEntries, true, nil
+			}
+		}
 		var (
 			localEntries []txn.KVEntry
+			localMore    bool
 			ranLocal     bool
 			resp         internalTxnScanSpanResp
 		)
@@ -1142,7 +1156,7 @@ func (r *clusterShardRPC) ScanSpan(ctx context.Context, shardID string, txnRec *
 			"scan-span",
 			func(host *virtuallog.PartitionHost) error {
 				var lerr error
-				localEntries, lerr = r.node.replicatedTxn.ExecuteScanSpan(ctx, host, r, effTxn, curStart, end)
+				localEntries, _, localMore, lerr = r.node.replicatedTxn.ExecuteScanSpanPageLimit(ctx, host, r, effTxn, curStart, end, 0, remaining)
 				if lerr == nil {
 					ranLocal = true
 				}
@@ -1150,31 +1164,35 @@ func (r *clusterShardRPC) ScanSpan(ctx context.Context, shardID string, txnRec *
 			},
 			func(curShardID string) any {
 				return internalTxnScanSpanReq{
-					ShardID:  curShardID,
-					Txn:      effTxn,
-					Start:    curStart,
-					End:      end,
-					MaxBytes: pageBytes,
+					ShardID:    curShardID,
+					Txn:        effTxn,
+					Start:      curStart,
+					End:        end,
+					MaxBytes:   pageBytes,
+					MaxEntries: remaining,
 				}
 			},
 			&resp,
 			func() *txn.EncodedTxnError { return resp.TxnErr },
 		)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if ranLocal {
 			if len(allEntries) == 0 {
-				return localEntries, nil
+				return localEntries, localMore, nil
 			}
-			return append(allEntries, localEntries...), nil
+			return append(allEntries, localEntries...), localMore, nil
 		}
 		allEntries = append(allEntries, resp.Entries...)
 		if !resp.More || len(resp.NextStart) == 0 {
-			return allEntries, nil
+			return allEntries, false, nil
+		}
+		if limit > 0 && len(allEntries) >= limit {
+			return allEntries[:limit], true, nil
 		}
 		if len(curStart) > 0 && bytes.Compare(resp.NextStart, curStart) <= 0 {
-			return nil, fmt.Errorf("txn rpc scan-span: non-monotonic pagination cursor %x <= %x", resp.NextStart, curStart)
+			return nil, false, fmt.Errorf("txn rpc scan-span: non-monotonic pagination cursor %x <= %x", resp.NextStart, curStart)
 		}
 		curStart = resp.NextStart
 	}

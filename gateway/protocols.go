@@ -77,9 +77,10 @@ func (c ProtocolConfig) Enabled() bool {
 type ProtocolServers struct {
 	router *Router
 
-	nativeSrv  *nativewire.Server
-	nativeLn   net.Listener
-	nativeAddr string
+	nativeSrv     *nativewire.Server
+	nativeMVCCSrv *NativeMVCCServer
+	nativeLn      net.Listener
+	nativeAddr    string
 
 	pgSrv     *pgwire.Server
 	pgLn      net.Listener
@@ -317,6 +318,9 @@ func (ps *ProtocolServers) Close(ctx context.Context) error {
 		}
 		if ps.nativeSrv != nil {
 			record(ps.nativeSrv.Close())
+		}
+		if ps.nativeMVCCSrv != nil {
+			record(ps.nativeMVCCSrv.Close())
 		}
 		if ps.nativeLn != nil {
 			_ = ps.nativeLn.Close()

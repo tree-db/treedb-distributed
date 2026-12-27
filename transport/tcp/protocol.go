@@ -502,7 +502,173 @@ func (f *outboundFrame) release() {
 	f.data = nil
 }
 
-func encodeFrameSized(buf []byte, groupKey string, msg *raftpb.Message, payloadSize, maxFrameBytes int) ([]byte, error) {
+func sizeRaftEntryUnchecked(e *raftpb.Entry) int {
+	n := 0
+	if e.Type != nil {
+		n += 1 + protowire.SizeVarint(uint64(*e.Type))
+	}
+	if e.Term != nil {
+		n += 1 + protowire.SizeVarint(*e.Term)
+	}
+	if e.Index != nil {
+		n += 1 + protowire.SizeVarint(*e.Index)
+	}
+	if e.Data != nil {
+		n += 1 + protowire.SizeBytes(len(e.Data))
+	}
+	return n
+}
+
+func sizeRaftEntryFast(e *raftpb.Entry) (int, bool) {
+	if e == nil || len(e.ProtoReflect().GetUnknown()) > 0 {
+		return 0, false
+	}
+	return sizeRaftEntryUnchecked(e), true
+}
+
+// sizeRaftMessageFast computes the exact proto2 wire size of common Raft
+// messages without protobuf reflection. Messages containing Snapshot,
+// Responses, nil entries, or unknown fields return (0, false) so callers fall
+// back to proto.Size.
+func sizeRaftMessageFast(msg *raftpb.Message) (int, bool) {
+	if msg == nil || msg.Snapshot != nil || len(msg.Responses) > 0 || len(msg.ProtoReflect().GetUnknown()) > 0 {
+		return 0, false
+	}
+	n := 0
+	if msg.Type != nil {
+		n += 1 + protowire.SizeVarint(uint64(*msg.Type))
+	}
+	if msg.To != nil {
+		n += 1 + protowire.SizeVarint(*msg.To)
+	}
+	if msg.From != nil {
+		n += 1 + protowire.SizeVarint(*msg.From)
+	}
+	if msg.Term != nil {
+		n += 1 + protowire.SizeVarint(*msg.Term)
+	}
+	if msg.LogTerm != nil {
+		n += 1 + protowire.SizeVarint(*msg.LogTerm)
+	}
+	if msg.Index != nil {
+		n += 1 + protowire.SizeVarint(*msg.Index)
+	}
+	for _, e := range msg.Entries {
+		en, ok := sizeRaftEntryFast(e)
+		if !ok {
+			return 0, false
+		}
+		n += 1 + protowire.SizeBytes(en)
+	}
+	if msg.Commit != nil {
+		n += 1 + protowire.SizeVarint(*msg.Commit)
+	}
+	if msg.Reject != nil {
+		n += 1 + 1 // tag 10 + 1-byte bool varint (0 or 1)
+	}
+	if msg.RejectHint != nil {
+		n += 1 + protowire.SizeVarint(*msg.RejectHint)
+	}
+	if msg.Context != nil {
+		n += 1 + protowire.SizeBytes(len(msg.Context))
+	}
+	if msg.Vote != nil {
+		n += 1 + protowire.SizeVarint(*msg.Vote)
+	}
+	return n, true
+}
+
+func appendRaftEntryFast(buf []byte, e *raftpb.Entry) []byte {
+	if e.Type != nil {
+		buf = protowire.AppendTag(buf, 1, protowire.VarintType)
+		buf = protowire.AppendVarint(buf, uint64(*e.Type))
+	}
+	if e.Term != nil {
+		buf = protowire.AppendTag(buf, 2, protowire.VarintType)
+		buf = protowire.AppendVarint(buf, *e.Term)
+	}
+	if e.Index != nil {
+		buf = protowire.AppendTag(buf, 3, protowire.VarintType)
+		buf = protowire.AppendVarint(buf, *e.Index)
+	}
+	if e.Data != nil {
+		buf = protowire.AppendTag(buf, 4, protowire.BytesType)
+		buf = protowire.AppendBytes(buf, e.Data)
+	}
+	return buf
+}
+
+func appendRaftMessageFastUnchecked(buf []byte, msg *raftpb.Message) []byte {
+	if msg.Type != nil {
+		buf = protowire.AppendTag(buf, 1, protowire.VarintType)
+		buf = protowire.AppendVarint(buf, uint64(*msg.Type))
+	}
+	if msg.To != nil {
+		buf = protowire.AppendTag(buf, 2, protowire.VarintType)
+		buf = protowire.AppendVarint(buf, *msg.To)
+	}
+	if msg.From != nil {
+		buf = protowire.AppendTag(buf, 3, protowire.VarintType)
+		buf = protowire.AppendVarint(buf, *msg.From)
+	}
+	if msg.Term != nil {
+		buf = protowire.AppendTag(buf, 4, protowire.VarintType)
+		buf = protowire.AppendVarint(buf, *msg.Term)
+	}
+	if msg.LogTerm != nil {
+		buf = protowire.AppendTag(buf, 5, protowire.VarintType)
+		buf = protowire.AppendVarint(buf, *msg.LogTerm)
+	}
+	if msg.Index != nil {
+		buf = protowire.AppendTag(buf, 6, protowire.VarintType)
+		buf = protowire.AppendVarint(buf, *msg.Index)
+	}
+	for _, e := range msg.Entries {
+		en := sizeRaftEntryUnchecked(e)
+		buf = protowire.AppendTag(buf, 7, protowire.BytesType)
+		buf = protowire.AppendVarint(buf, uint64(en))
+		buf = appendRaftEntryFast(buf, e)
+	}
+	if msg.Commit != nil {
+		buf = protowire.AppendTag(buf, 8, protowire.VarintType)
+		buf = protowire.AppendVarint(buf, *msg.Commit)
+	}
+	if msg.Reject != nil {
+		buf = protowire.AppendTag(buf, 10, protowire.VarintType)
+		buf = protowire.AppendVarint(buf, protowire.EncodeBool(*msg.Reject))
+	}
+	if msg.RejectHint != nil {
+		buf = protowire.AppendTag(buf, 11, protowire.VarintType)
+		buf = protowire.AppendVarint(buf, *msg.RejectHint)
+	}
+	if msg.Context != nil {
+		buf = protowire.AppendTag(buf, 12, protowire.BytesType)
+		buf = protowire.AppendBytes(buf, msg.Context)
+	}
+	if msg.Vote != nil {
+		buf = protowire.AppendTag(buf, 13, protowire.VarintType)
+		buf = protowire.AppendVarint(buf, *msg.Vote)
+	}
+	return buf
+}
+
+// marshalRaftMessageFast appends the proto2 wire encoding of common Raft
+// messages directly to buf in strict ascending tag order without protobuf
+// reflection. Messages containing Snapshot, Responses, nil entries, or unknown
+// fields return (nil, false) so callers fall back to proto.MarshalOptions.
+func marshalRaftMessageFast(buf []byte, msg *raftpb.Message) ([]byte, bool) {
+	if msg == nil || msg.Snapshot != nil || len(msg.Responses) > 0 || len(msg.ProtoReflect().GetUnknown()) > 0 {
+		return nil, false
+	}
+	for _, e := range msg.Entries {
+		if e == nil || len(e.ProtoReflect().GetUnknown()) > 0 {
+			return nil, false
+		}
+	}
+	return appendRaftMessageFastUnchecked(buf, msg), true
+}
+
+func encodeFrameSized(buf []byte, groupKey string, msg *raftpb.Message, payloadSize, maxFrameBytes int, fastOK bool) ([]byte, error) {
 	headerEnd := wireHeaderBytes + len(groupKey)
 	total := headerEnd + payloadSize + wireChecksumBytes
 	if cap(buf) < total {
@@ -520,9 +686,17 @@ func encodeFrameSized(buf []byte, groupKey string, msg *raftpb.Message, payloadS
 	binary.BigEndian.PutUint32(buf[7:11], uint32(payloadSize))
 	copy(buf[wireHeaderBytes:headerEnd], groupKey)
 
-	out, err := proto.MarshalOptions{}.MarshalAppend(buf, msg)
-	if err != nil {
-		return nil, fmt.Errorf("tcp transport: marshal raft message: %w", err)
+	var (
+		out []byte
+		err error
+	)
+	if fastOK {
+		out = appendRaftMessageFastUnchecked(buf, msg)
+	} else {
+		out, err = proto.MarshalOptions{}.MarshalAppend(buf, msg)
+		if err != nil {
+			return nil, fmt.Errorf("tcp transport: marshal raft message: %w", err)
+		}
 	}
 	actualPayloadLen := len(out) - headerEnd
 	if actualPayloadLen > maxFrameBytes {
@@ -536,32 +710,35 @@ func encodeFrameSized(buf []byte, groupKey string, msg *raftpb.Message, payloadS
 	return out, nil
 }
 
-func validateFrameInputs(groupKey string, msg *raftpb.Message, maxFrameBytes int) (payloadSize int, limit int, err error) {
+func validateFrameInputs(groupKey string, msg *raftpb.Message, maxFrameBytes int) (payloadSize int, limit int, fastOK bool, err error) {
 	if msg == nil {
-		return 0, 0, errors.New("tcp transport: nil raft message")
+		return 0, 0, false, errors.New("tcp transport: nil raft message")
 	}
 	if len(groupKey) > MaxGroupKeyBytes {
-		return 0, 0, fmt.Errorf("%w: groupKey length %d > %d", ErrFrameTooLarge, len(groupKey), MaxGroupKeyBytes)
+		return 0, 0, false, fmt.Errorf("%w: groupKey length %d > %d", ErrFrameTooLarge, len(groupKey), MaxGroupKeyBytes)
 	}
 	if maxFrameBytes <= 0 {
 		maxFrameBytes = DefaultMaxFrameBytes
 	}
-	payloadSize = proto.Size(msg)
-	if payloadSize > maxFrameBytes {
-		return 0, 0, fmt.Errorf("%w: payload length %d > %d", ErrFrameTooLarge, payloadSize, maxFrameBytes)
+	payloadSize, fastOK = sizeRaftMessageFast(msg)
+	if !fastOK {
+		payloadSize = proto.Size(msg)
 	}
-	return payloadSize, maxFrameBytes, nil
+	if payloadSize > maxFrameBytes {
+		return 0, 0, false, fmt.Errorf("%w: payload length %d > %d", ErrFrameTooLarge, payloadSize, maxFrameBytes)
+	}
+	return payloadSize, maxFrameBytes, fastOK, nil
 }
 
 func encodeFramePooled(groupKey string, msg *raftpb.Message, maxFrameBytes int) (outboundFrame, error) {
-	payloadSize, limit, err := validateFrameInputs(groupKey, msg, maxFrameBytes)
+	payloadSize, limit, fastOK, err := validateFrameInputs(groupKey, msg, maxFrameBytes)
 	if err != nil {
 		return outboundFrame{}, err
 	}
 
 	total := wireHeaderBytes + len(groupKey) + payloadSize + wireChecksumBytes
 	buf, bp, idx := getFrameBuf(total)
-	out, err := encodeFrameSized(buf, groupKey, msg, payloadSize, limit)
+	out, err := encodeFrameSized(buf, groupKey, msg, payloadSize, limit, fastOK)
 	if err != nil {
 		putFrameBuf(bp, idx)
 		return outboundFrame{}, err
@@ -588,11 +765,11 @@ func encodeFramePooled(groupKey string, msg *raftpb.Message, maxFrameBytes int) 
 }
 
 func encodeFrame(groupKey string, msg *raftpb.Message, maxFrameBytes int) ([]byte, error) {
-	payloadSize, limit, err := validateFrameInputs(groupKey, msg, maxFrameBytes)
+	payloadSize, limit, fastOK, err := validateFrameInputs(groupKey, msg, maxFrameBytes)
 	if err != nil {
 		return nil, err
 	}
-	return encodeFrameSized(nil, groupKey, msg, payloadSize, limit)
+	return encodeFrameSized(nil, groupKey, msg, payloadSize, limit, fastOK)
 }
 
 func readFrame(r io.Reader, maxFrameBytes int) (string, *raftpb.Message, error) {
