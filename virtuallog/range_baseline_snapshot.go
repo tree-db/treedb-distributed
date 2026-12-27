@@ -736,8 +736,17 @@ func installIndex0SplitBaselineStream(
 	}
 	defer unlock()
 
+	if persistedWM, hasPersistedWM, rerr := readRawWM(db, partID); rerr != nil {
+		return replication.RangeSnapshotStats{}, fmt.Errorf("virtuallog: read destination range watermark: %w", rerr)
+	} else if hasPersistedWM && (persistedWM.index > 0 || (wm.Epoch > 0 && persistedWM.epoch > wm.Epoch)) {
+		return replication.RangeSnapshotStats{}, fmt.Errorf("%w: split-baseline index 0 cannot overwrite persisted watermark (epoch=%d, index=%d)", ErrStaleEpoch, persistedWM.epoch, persistedWM.index)
+	}
 	if opts.Applier != nil {
-		if curWM, werr := opts.Applier.AppliedWatermark(partID); werr == nil && curWM.Index > 0 {
+		curWM, werr := opts.Applier.AppliedWatermark(partID)
+		if werr != nil {
+			return replication.RangeSnapshotStats{}, fmt.Errorf("virtuallog: read destination applier watermark: %w", werr)
+		}
+		if curWM.Index > 0 || (wm.Epoch > 0 && curWM.Epoch > wm.Epoch) {
 			return replication.RangeSnapshotStats{}, fmt.Errorf("%w: split-baseline index 0 cannot overwrite applied watermark %+v", ErrStaleEpoch, curWM)
 		}
 	}

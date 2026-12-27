@@ -282,6 +282,23 @@ func TestPartitionHost_ExportAndInstallIndex0SplitChildBaseline(t *testing.T) {
 		t.Fatalf("freshDB range-3 missing transitive InheritedCuts (r1=%v r2=%v): %+v", hasRange1Cut, hasRange2Cut, meta3.InheritedCuts)
 	}
 
+	// Installing an index-0 baseline with Applier: nil onto a destination that
+	// already has a persisted watermark at Index > 0 MUST fail closed and
+	// preserve the destination's newer keys!
+	if _, err := grandChildHost.Propose(ctx, "post-split-r3-1", kvOpEnc([]byte("z9"), []byte("newer-r3-val")), nil); err != nil {
+		t.Fatalf("Propose(z9 on range-3): %v", err)
+	}
+	if _, err := virtuallog.InstallRangeSnapshotStream(ctx, srcDB, bytes.NewReader(grandSnap.Bytes()), replication.RangeSnapshotCutOptions{
+		Bounds:                  grandChildBounds,
+		UseSystemRangeNamespace: true,
+		Applier:                 nil,
+	}); !errors.Is(err, virtuallog.ErrStaleEpoch) {
+		t.Fatalf("index-0 install over index>0 destination with Applier=nil err = %v, want ErrStaleEpoch", err)
+	}
+	if got, gerr := srcDB.Get([]byte("z9")); gerr != nil || string(got) != "newer-r3-val" {
+		t.Fatalf("rejected index-0 install corrupted newer key z9: val=%q err=%v", got, gerr)
+	}
+
 	// Unverified fresh epoch-2 range (SplitOrigin == nil && !BaselineInstalled)
 	// MUST NOT be exportable at index 0.
 	unverifiedDB, err := treedb.Open(treedb.Options{
