@@ -40,6 +40,11 @@ const (
 	// Node's HTTP mux for transparent follower -> primary gateway mutation RPCs.
 	ForwardHTTPPath = "/v1/gateway/submit"
 
+	// ForwardReadBarrierHTTPPath is the internal cluster forwarding endpoint
+	// mounted on Node's HTTP mux for partial-placement remote range read
+	// barriers when a range is not mounted locally.
+	ForwardReadBarrierHTTPPath = "/v1/gateway/read-barrier"
+
 	headerGatewayHop = "X-TreeDB-Gateway-Hop"
 
 	gatewayCmdMagic        byte = 0x47 // 'G' — disjoint from node kvCommandVersionV1 (1)
@@ -48,6 +53,7 @@ const (
 
 	nativeFlagOmitResultIDs    byte = 1 << 0
 	nativeFlagOmitResponseMeta byte = 1 << 1
+	nativeFlagHasRoutingKey    byte = 1 << 2
 
 	nativeApplyStatusOK  byte = 0
 	nativeApplyStatusErr byte = 1
@@ -1094,9 +1100,12 @@ func (r *Router) HandleGatewayForwardHTTP(w http.ResponseWriter, req *http.Reque
 			return
 		}
 	}
-	routingKey := fwd.RoutingKey
-	if len(routingKey) == 0 && hasExtractedKey {
-		routingKey = extractedKey
+	// Never trust caller-supplied HTTP fwd.RoutingKey over the replicated
+	// envelope's embedded routing key so forwarding and WAL apply share the
+	// exact same non-spoofable key.
+	routingKey := extractedKey
+	if !hasExtractedKey {
+		routingKey = fwd.RoutingKey
 	}
 
 	res, err := host.ProposeWithRangeCheck(req.Context(), fwd.ExpectedEpoch, routingKey, fwd.IdemKey, payload, nil)
@@ -1162,9 +1171,12 @@ func ExtractPayloadRoutingKey(raw []byte) ([]byte, bool) {
 	}
 	switch raw[1] {
 	case gatewayOpNativeEntryV1:
-		entry, _, err := decodeNativeGatewayPayload(raw)
+		entry, _, routingKey, err := decodeNativeGatewayPayloadWithRoutingKey(raw)
 		if err != nil {
 			return nil, false
+		}
+		if len(routingKey) > 0 {
+			return append([]byte(nil), routingKey...), true
 		}
 		return extractNativeRoutingKeyFromEntry(entry)
 	case gatewayOpSQLStmtV1:
@@ -1182,6 +1194,10 @@ func ExtractPayloadRoutingKey(raw []byte) ([]byte, bool) {
 }
 
 func encodeNativeGatewayPayload(entry []byte, meta nativewire.ClusterRequestMetadata) ([]byte, error) {
+	return encodeNativeGatewayPayloadWithRoutingKey(entry, meta, nil)
+}
+
+func encodeNativeGatewayPayloadWithRoutingKey(entry []byte, meta nativewire.ClusterRequestMetadata, routingKey []byte) ([]byte, error) {
 	if len(entry) == 0 {
 		return nil, fmt.Errorf("%w: empty nativewire command entry", virtuallog.ErrInvalidConfig)
 	}
@@ -1192,23 +1208,38 @@ func encodeNativeGatewayPayload(entry []byte, meta nativewire.ClusterRequestMeta
 	if meta.OmitResponseMeta {
 		flags |= nativeFlagOmitResponseMeta
 	}
-	buf := make([]byte, 8+len(entry))
+	total := 8 + len(entry)
+	if len(routingKey) > 0 {
+		flags |= nativeFlagHasRoutingKey
+		total += 4 + len(routingKey)
+	}
+	buf := make([]byte, total)
 	buf[0] = gatewayCmdMagic
 	buf[1] = gatewayOpNativeEntryV1
 	buf[2] = byte(meta.AckPolicy)
 	buf[3] = flags
 	binary.BigEndian.PutUint32(buf[4:8], uint32(len(entry)))
-	copy(buf[8:], entry)
+	copy(buf[8:8+len(entry)], entry)
+	if len(routingKey) > 0 {
+		off := 8 + len(entry)
+		binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(routingKey)))
+		copy(buf[off+4:], routingKey)
+	}
 	return buf, nil
 }
 
 func decodeNativeGatewayPayload(raw []byte) ([]byte, nativewire.ClusterRequestMetadata, error) {
+	entry, meta, _, err := decodeNativeGatewayPayloadWithRoutingKey(raw)
+	return entry, meta, err
+}
+
+func decodeNativeGatewayPayloadWithRoutingKey(raw []byte) ([]byte, nativewire.ClusterRequestMetadata, []byte, error) {
 	if len(raw) < 8 || raw[0] != gatewayCmdMagic || raw[1] != gatewayOpNativeEntryV1 {
-		return nil, nativewire.ClusterRequestMetadata{}, errors.New("gateway: malformed native command payload")
+		return nil, nativewire.ClusterRequestMetadata{}, nil, errors.New("gateway: malformed native command payload")
 	}
 	entryLen := int(binary.BigEndian.Uint32(raw[4:8]))
-	if entryLen <= 0 || 8+entryLen != len(raw) {
-		return nil, nativewire.ClusterRequestMetadata{}, fmt.Errorf("gateway: invalid native entry length %d (total=%d)", entryLen, len(raw))
+	if entryLen <= 0 || 8+entryLen > len(raw) {
+		return nil, nativewire.ClusterRequestMetadata{}, nil, fmt.Errorf("gateway: invalid native entry length %d (total=%d)", entryLen, len(raw))
 	}
 	flags := raw[3]
 	meta := nativewire.ClusterRequestMetadata{
@@ -1216,7 +1247,230 @@ func decodeNativeGatewayPayload(raw []byte) ([]byte, nativewire.ClusterRequestMe
 		OmitResultIDs:    flags&nativeFlagOmitResultIDs != 0,
 		OmitResponseMeta: flags&nativeFlagOmitResponseMeta != 0,
 	}
-	return raw[8:], meta, nil
+	entry := raw[8 : 8+entryLen]
+	if flags&nativeFlagHasRoutingKey == 0 {
+		if 8+entryLen != len(raw) {
+			return nil, nativewire.ClusterRequestMetadata{}, nil, fmt.Errorf("gateway: invalid native entry length %d (total=%d)", entryLen, len(raw))
+		}
+		return entry, meta, nil, nil
+	}
+	off := 8 + entryLen
+	if off+4 > len(raw) {
+		return nil, nativewire.ClusterRequestMetadata{}, nil, fmt.Errorf("gateway: truncated native routing key length (total=%d)", len(raw))
+	}
+	rkLen := int(binary.BigEndian.Uint32(raw[off : off+4]))
+	if rkLen <= 0 || off+4+rkLen != len(raw) {
+		return nil, nativewire.ClusterRequestMetadata{}, nil, fmt.Errorf("gateway: invalid native routing key length %d (total=%d)", rkLen, len(raw))
+	}
+	return entry, meta, raw[off+4:], nil
+}
+
+type forwardReadBarrierRequest struct {
+	PartitionID   string                       `json:"partition_id"`
+	ExpectedEpoch uint64                       `json:"expected_epoch,omitempty"`
+	Policy        nativewire.ConsistencyPolicy `json:"policy"`
+}
+
+type forwardReadBarrierResponse struct {
+	OK           bool   `json:"ok,omitempty"`
+	AppliedIndex uint64 `json:"applied_index,omitempty"`
+	LeaderNode   string `json:"leader_node,omitempty"`
+	Code         string `json:"code,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
+// HandleGatewayReadBarrierHTTP handles POST /v1/gateway/read-barrier requests
+// forwarded from partial-placement nodes that do not mount the target range.
+func (r *Router) HandleGatewayReadBarrierHTTP(w http.ResponseWriter, req *http.Request) {
+	writeResp := func(status int, body forwardReadBarrierResponse) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(body)
+	}
+	if req.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeResp(http.StatusMethodNotAllowed, forwardReadBarrierResponse{Code: "method_not_allowed", Error: "POST required"})
+		return
+	}
+	if r == nil || r.provider == nil || r.provider.IsClosed() {
+		writeResp(http.StatusServiceUnavailable, forwardReadBarrierResponse{Code: "closed", Error: "node is closed"})
+		return
+	}
+	hop := strings.TrimSpace(req.Header.Get(headerGatewayHop))
+	if hop == "" {
+		writeResp(http.StatusBadRequest, forwardReadBarrierResponse{Code: "missing_hop", Error: "missing required X-TreeDB-Gateway-Hop: 1 header"})
+		return
+	}
+	if hop != "1" {
+		writeResp(http.StatusLoopDetected, forwardReadBarrierResponse{Code: "hop_limit_exceeded", Error: fmt.Sprintf("gateway forward hop limit exceeded (%q)", hop)})
+		return
+	}
+	req.Body = http.MaxBytesReader(w, req.Body, 1<<20)
+	rawBody, err := io.ReadAll(req.Body)
+	if err != nil {
+		writeResp(http.StatusBadRequest, forwardReadBarrierResponse{Code: "invalid_body", Error: err.Error()})
+		return
+	}
+	var fwd forwardReadBarrierRequest
+	if err := json.Unmarshal(rawBody, &fwd); err != nil {
+		writeResp(http.StatusBadRequest, forwardReadBarrierResponse{Code: "invalid_json", Error: err.Error()})
+		return
+	}
+	partID := strings.TrimSpace(fwd.PartitionID)
+	if partID == "" {
+		writeResp(http.StatusBadRequest, forwardReadBarrierResponse{Code: "invalid_request", Error: "partition_id is required"})
+		return
+	}
+	var readOpts virtuallog.ReadOptions
+	switch fwd.Policy {
+	case nativewire.ConsistencyLocalStale:
+		readOpts = virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}
+	case nativewire.ConsistencyLeaseRead:
+		readOpts = virtuallog.ReadOptions{
+			Consistency:  virtuallog.ReadBoundedStaleness,
+			MaxStaleness: r.cfg.DefaultMaxStaleness,
+		}
+	case nativewire.ConsistencyLeaderRead, nativewire.ConsistencyLinearizable:
+		readOpts = virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}
+	default:
+		writeResp(http.StatusBadRequest, forwardReadBarrierResponse{Code: "invalid_policy", Error: fmt.Sprintf("unsupported consistency policy %d", fwd.Policy)})
+		return
+	}
+
+	host := r.provider.LocalHost(partID)
+	if host == nil {
+		writeResp(http.StatusNotFound, forwardReadBarrierResponse{
+			Code:  "not_mounted",
+			Error: fmt.Sprintf("range %q not mounted on node %q", partID, r.provider.NodeID()),
+		})
+		return
+	}
+	if host.IsRetired() || (fwd.ExpectedEpoch > 0 && host.RangeEpoch() != fwd.ExpectedEpoch) {
+		writeResp(http.StatusConflict, forwardReadBarrierResponse{
+			Code:  "range_epoch_mismatch",
+			Error: virtuallog.ErrRangeEpochMismatch.Error(),
+		})
+		return
+	}
+	var appliedIdx uint64
+	err = host.Read(req.Context(), readOpts, func(_ *treedb.DB) error {
+		if host.IsRetired() {
+			return virtuallog.ErrRangeRetired
+		}
+		if fwd.ExpectedEpoch > 0 && host.RangeEpoch() != fwd.ExpectedEpoch {
+			return virtuallog.ErrRangeEpochMismatch
+		}
+		if ap := host.Applier(); ap != nil {
+			if wm, werr := ap.AppliedWatermark(partID); werr == nil {
+				appliedIdx = wm.Index
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		status := http.StatusServiceUnavailable
+		code := "read_barrier_failed"
+		switch {
+		case errors.Is(err, virtuallog.ErrRangeEpochMismatch), errors.Is(err, virtuallog.ErrRangeRetired), errors.Is(err, virtuallog.ErrPendingBarrierUnpublished):
+			status = http.StatusConflict
+			code = "range_epoch_mismatch"
+		case errors.Is(err, virtuallog.ErrNotLeader), errors.Is(err, virtuallog.ErrReadOnlyReplica):
+			status = http.StatusServiceUnavailable
+			code = "not_primary"
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+			status = http.StatusGatewayTimeout
+			code = "timeout"
+		}
+		writeResp(status, forwardReadBarrierResponse{Code: code, Error: err.Error()})
+		return
+	}
+	leaderNode := r.provider.NodeID()
+	if host.Role() != virtuallog.RolePrimary {
+		if hint, _ := host.LeaderHint(); hint != "" {
+			leaderNode = hint
+		}
+	}
+	writeResp(http.StatusOK, forwardReadBarrierResponse{
+		OK:           true,
+		AppliedIndex: appliedIdx,
+		LeaderNode:   leaderNode,
+	})
+}
+
+func (r *Router) forwardReadBarrierToReplica(
+	ctx context.Context,
+	partID string,
+	expectedEpoch uint64,
+	policy nativewire.ConsistencyPolicy,
+	forceRefresh bool,
+) (uint64, string, error) {
+	candidates := r.collectForwardCandidates(ctx, partID, forceRefresh)
+	if len(candidates) == 0 {
+		return 0, "", fmt.Errorf("%w: range %s not mounted locally and no peer replicas available", virtuallog.ErrNoActiveLoglet, partID)
+	}
+	reqBytes, err := json.Marshal(forwardReadBarrierRequest{
+		PartitionID:   partID,
+		ExpectedEpoch: expectedEpoch,
+		Policy:        policy,
+	})
+	if err != nil {
+		return 0, "", err
+	}
+	client := r.provider.ForwardHTTPClient()
+	if client == nil {
+		client = r.fallbackHTTPClient
+	}
+	var (
+		lastErr          error
+		sawEpochMismatch bool
+	)
+	for _, targetBase := range candidates {
+		if err := ctx.Err(); err != nil {
+			return 0, "", err
+		}
+		hopCtx, hopCancel := context.WithTimeout(ctx, r.cfg.ForwardTimeout)
+		httpReq, rerr := http.NewRequestWithContext(hopCtx, http.MethodPost, targetBase+ForwardReadBarrierHTTPPath, bytes.NewReader(reqBytes))
+		if rerr != nil {
+			hopCancel()
+			lastErr = rerr
+			continue
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "application/json")
+		httpReq.Header.Set(headerGatewayHop, "1")
+
+		resp, derr := client.Do(httpReq)
+		if derr != nil {
+			hopCancel()
+			lastErr = derr
+			continue
+		}
+		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		hopCancel()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		var decoded forwardReadBarrierResponse
+		_ = json.Unmarshal(rawResp, &decoded)
+		if resp.StatusCode == http.StatusOK && decoded.OK {
+			return decoded.AppliedIndex, decoded.LeaderNode, nil
+		}
+		if resp.StatusCode == http.StatusConflict && decoded.Code == "range_epoch_mismatch" {
+			sawEpochMismatch = true
+			lastErr = fmt.Errorf("%w: %s", virtuallog.ErrRangeEpochMismatch, decoded.Error)
+			continue
+		}
+		lastErr = fmt.Errorf("gateway: remote read barrier on %s failed (HTTP %d %s): %s", targetBase, resp.StatusCode, decoded.Code, decoded.Error)
+	}
+	if sawEpochMismatch {
+		return 0, "", fmt.Errorf("%w: %v", virtuallog.ErrRangeEpochMismatch, lastErr)
+	}
+	if lastErr == nil {
+		lastErr = virtuallog.ErrNoActiveLoglet
+	}
+	return 0, "", lastErr
 }
 
 func encodeNativeApplyOK(encodedResult []byte) []byte {

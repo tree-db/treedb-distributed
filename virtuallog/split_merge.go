@@ -157,6 +157,15 @@ type MergeApplyResult struct {
 	Duplicate     bool
 }
 
+// SplitOriginInfo records the parent partition and exact parent WAL watermark
+// at which a split child inherited its baseline keys with zero user-key copies.
+type SplitOriginInfo struct {
+	ParentPartitionID  string                `json:"parent_partition_id"`
+	ParentRangeID      uint64                `json:"parent_range_id,omitempty"`
+	ParentCutWatermark replication.Watermark `json:"parent_cut_watermark"`
+	SplitRangeEpoch    uint64                `json:"split_range_epoch"`
+}
+
 // LocalRangeMeta is persisted atomically under "\x00sys/range/<partID>/\x00meta"
 // inside the same treedb.Batch as the range watermark(s) so crash-restart
 // immediately restores post-split/post-merge bounds and pending _meta
@@ -168,6 +177,7 @@ type LocalRangeMeta struct {
 	Retired        bool                    `json:"retired,omitempty"`
 	FrozenForMerge *FrozenMergeState       `json:"frozen_for_merge,omitempty"`
 	MergedInto     *RangeBoundsDescriptor  `json:"merged_into,omitempty"`
+	SplitOrigin    *SplitOriginInfo        `json:"split_origin,omitempty"`
 	PendingSplit   *SplitBarrierPayload    `json:"pending_split,omitempty"`
 	PendingMerge   *MergeBarrierPayload    `json:"pending_merge,omitempty"`
 	LastSplit      *SplitBarrierPayload    `json:"last_split,omitempty"`
@@ -1318,6 +1328,12 @@ func (h *PartitionHost) applySplitBarrierUnderApplyMu(
 			PartitionID: p.NewPartitionID,
 			Bounds:      rightBounds.Clone(),
 			RangeEpoch:  p.NextRangeEpoch,
+			SplitOrigin: &SplitOriginInfo{
+				ParentPartitionID:  h.partitionID,
+				ParentRangeID:      parseRangeIDFromPartitionID(h.partitionID),
+				ParentCutWatermark: env.Watermark,
+				SplitRangeEpoch:    p.NextRangeEpoch,
+			},
 		}
 		rightMetaRaw, err = json.Marshal(rightMeta)
 		if err != nil {

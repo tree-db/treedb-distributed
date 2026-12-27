@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/prince776/go-dst-kit/dst"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	mongogateway "treedb.dev/protocol/mongo_gateway"
@@ -324,6 +325,102 @@ func (rr *RangeRouter) ReadKey(
 	})
 }
 
+// ErrSessionRangeChanged is returned by ReadKeyForRange when the key's current
+// owning RangeID differs from the session token's originating RangeID (e.g.
+// after a split or merge) so the caller can verify lineage or return a
+// retryable stale-token response without waiting on an unrelated range's WAL.
+var ErrSessionRangeChanged = errors.New("gateway: key owning range changed from session token range")
+
+// ReadKeyForRange is like ReadKeyWithWatermark, except when expectedRangeID > 0
+// it verifies that the resolved owning range matches expectedRangeID before
+// executing host.Read. If ownership moved to a different RangeID (split/merge),
+// it immediately returns (desc, ErrSessionRangeChanged) without waiting on the
+// new range's WAL.
+func (rr *RangeRouter) ReadKeyForRange(
+	ctx context.Context,
+	key []byte,
+	expectedRangeID rangedir.RangeID,
+	opts virtuallog.ReadOptions,
+	fn func(*treedb.DB, replication.Watermark) error,
+) (rangedir.RangeDescriptor, error) {
+	if expectedRangeID == 0 {
+		return rr.ReadKeyWithWatermark(ctx, key, opts, fn)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var lastErr error
+	for attempt := 0; attempt <= rr.maxEpochRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return rangedir.RangeDescriptor{}, err
+		}
+		desc, err := rr.cache.Resolve(ctx, key)
+		if err != nil {
+			return rangedir.RangeDescriptor{}, err
+		}
+		if desc.RangeID != expectedRangeID {
+			return desc, ErrSessionRangeChanged
+		}
+		host := rr.provider.LocalHost(desc.PartitionID())
+		if host == nil {
+			lastErr = fmt.Errorf("%w: range %s not mounted locally", virtuallog.ErrNoActiveLoglet, desc.PartitionID())
+			_ = rr.cache.Refresh(ctx)
+			continue
+		}
+		if host.IsRetired() || host.RangeEpoch() != desc.RangeEpoch {
+			lastErr = virtuallog.ErrRangeEpochMismatch
+			_ = rr.cache.Refresh(ctx)
+			continue
+		}
+		var cbErr error
+		err = host.Read(ctx, opts, func(db *treedb.DB) error {
+			if host.IsRetired() {
+				return virtuallog.ErrRangeRetired
+			}
+			if host.RangeEpoch() != desc.RangeEpoch {
+				return virtuallog.ErrRangeEpochMismatch
+			}
+			if bounds, hasBounds := host.RangeBounds(); hasBounds && !bounds.ContainsKey(key) {
+				return virtuallog.ErrRangeEpochMismatch
+			}
+			if fn != nil {
+				var wm replication.Watermark
+				if ap := host.Applier(); ap != nil {
+					if gotWM, werr := ap.AppliedWatermark(desc.PartitionID()); werr == nil {
+						wm = gotWM
+					}
+				}
+				cbErr = fn(db, wm)
+				return cbErr
+			}
+			return nil
+		})
+		if err == nil {
+			return desc, nil
+		}
+		if cbErr != nil && errors.Is(err, cbErr) {
+			return rangedir.RangeDescriptor{}, err
+		}
+		lastErr = err
+		if rr.ApplyMismatchError(desc, err) {
+			nextDesc, ok := rr.cache.Lookup(key)
+			if !ok || (nextDesc.RangeID == desc.RangeID && nextDesc.RangeEpoch == desc.RangeEpoch) {
+				_ = rr.cache.Refresh(ctx)
+			}
+			continue
+		}
+		if isRetryableRangeErr(err) {
+			_ = rr.cache.Refresh(ctx)
+			continue
+		}
+		return rangedir.RangeDescriptor{}, err
+	}
+	if lastErr == nil {
+		lastErr = virtuallog.ErrRangeEpochMismatch
+	}
+	return rangedir.RangeDescriptor{}, lastErr
+}
+
 // ReadKeyWithWatermark resolves key, verifies epoch fencing, and invokes fn
 // inside host.Read with the range's applied watermark captured under the same
 // protected read lock.
@@ -473,7 +570,8 @@ func (rr *RangeRouter) SubmitCommandEntryWithPreCommitV1(
 	if strings.TrimSpace(inspected.IdempotencyKey) == "" {
 		return nativewire.ClusterSubmitResult{}, fmt.Errorf("%w: missing idempotency key in CommandEntryV1", replication.ErrInvalidIdempotency)
 	}
-	payload, err := encodeNativeGatewayPayload(entry, metadata)
+	routingKey := rr.extractNativeRoutingKey(entry, metadata)
+	payload, err := encodeNativeGatewayPayloadWithRoutingKey(entry, metadata, routingKey)
 	if err != nil {
 		return nativewire.ClusterSubmitResult{}, err
 	}
@@ -484,7 +582,6 @@ func (rr *RangeRouter) SubmitCommandEntryWithPreCommitV1(
 		}
 	}
 
-	routingKey := rr.extractNativeRoutingKey(entry, metadata)
 	res, _, err := rr.SubmitKey(ctx, routingKey, inspected.IdempotencyKey, payload)
 	if err != nil {
 		return nativewire.ClusterSubmitResult{}, err
@@ -557,6 +654,41 @@ func hasCompleteKeyspaceCoverage(ranges []rangedir.RangeDescriptor) bool {
 	return len(ranges[len(ranges)-1].EndKey) == 0
 }
 
+type readRoutingScopeCtxKey struct{}
+
+// WithReadRoutingScope attaches a logical routing key (such as a collection or
+// table name) to ctx so RangeRouter.CoordinateRead fences only the owning range
+// instead of every active range in the cluster.
+func WithReadRoutingScope(ctx context.Context, routingKey []byte) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(routingKey) == 0 {
+		return ctx
+	}
+	cp := append([]byte(nil), routingKey...)
+	return context.WithValue(ctx, readRoutingScopeCtxKey{}, cp)
+}
+
+// ReadRoutingScopeFromContext returns the routing key attached by
+// WithReadRoutingScope, if any.
+func ReadRoutingScopeFromContext(ctx context.Context) ([]byte, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	k, ok := ctx.Value(readRoutingScopeCtxKey{}).([]byte)
+	if !ok || len(k) == 0 {
+		return nil, false
+	}
+	return k, true
+}
+
+// CoordinateScopedRead executes a read barrier scoped to routingKey's owning
+// range (falling back to full-coverage fencing when routingKey is empty).
+func (rr *RangeRouter) CoordinateScopedRead(ctx context.Context, routingKey []byte, req nativewire.ClusterReadRequest) (nativewire.ClusterReadResult, error) {
+	return rr.CoordinateRead(WithReadRoutingScope(ctx, routingKey), req)
+}
+
 // CoordinateRead implements nativewire.ClusterReadCoordinator using RangeCache.
 func (rr *RangeRouter) CoordinateRead(ctx context.Context, req nativewire.ClusterReadRequest) (nativewire.ClusterReadResult, error) {
 	if ctx == nil {
@@ -585,29 +717,39 @@ func (rr *RangeRouter) CoordinateRead(ctx context.Context, req nativewire.Cluste
 	default:
 		return nativewire.ClusterReadResult{}, fmt.Errorf("%w: unsupported consistency policy %d", virtuallog.ErrInvalidConfig, req.Policy)
 	}
-	// nativewire.ClusterReadRequest carries no collection/routing key, so fence
-	// ALL active ranges to ensure no acknowledged write in any range WAL is missed.
+	scopeKey, scoped := ReadRoutingScopeFromContext(ctx)
 	var lastErr error
 	for attempt := 0; attempt <= rr.maxEpochRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nativewire.ClusterReadResult{}, err
 		}
-		ranges := rr.cache.Snapshot()
-		if len(ranges) == 0 {
-			if err := rr.cache.Refresh(ctx); err != nil {
+		var ranges []rangedir.RangeDescriptor
+		if scoped {
+			desc, err := rr.cache.Resolve(ctx, scopeKey)
+			if err != nil {
 				return nativewire.ClusterReadResult{}, err
 			}
+			ranges = []rangedir.RangeDescriptor{desc}
+		} else {
+			// Unscoped request carries no collection/routing key, so fence ALL
+			// active ranges to ensure no acknowledged write in any range WAL is missed.
 			ranges = rr.cache.Snapshot()
 			if len(ranges) == 0 {
-				return nativewire.ClusterReadResult{}, fmt.Errorf("%w: no active ranges in catalog", virtuallog.ErrNoActiveLoglet)
+				if err := rr.cache.Refresh(ctx); err != nil {
+					return nativewire.ClusterReadResult{}, err
+				}
+				ranges = rr.cache.Snapshot()
+				if len(ranges) == 0 {
+					return nativewire.ClusterReadResult{}, fmt.Errorf("%w: no active ranges in catalog", virtuallog.ErrNoActiveLoglet)
+				}
 			}
-		}
-		if !hasCompleteKeyspaceCoverage(ranges) {
-			lastErr = virtuallog.ErrRangeEpochMismatch
-			if err := rr.cache.Refresh(ctx); err != nil {
-				return nativewire.ClusterReadResult{}, err
+			if !hasCompleteKeyspaceCoverage(ranges) {
+				lastErr = virtuallog.ErrRangeEpochMismatch
+				if err := rr.cache.Refresh(ctx); err != nil {
+					return nativewire.ClusterReadResult{}, err
+				}
+				continue
 			}
-			continue
 		}
 
 		var (
@@ -619,9 +761,25 @@ func (rr *RangeRouter) CoordinateRead(ctx context.Context, req nativewire.Cluste
 		for _, desc := range ranges {
 			host := rr.provider.LocalHost(desc.PartitionID())
 			if host == nil {
-				lastErr = fmt.Errorf("%w: range %s not mounted locally", virtuallog.ErrNoActiveLoglet, desc.PartitionID())
-				retry = true
-				break
+				// Partial placement: range is not mounted locally; execute the
+				// read barrier on a peer replica hosting desc.
+				remoteApplied, remoteLeader, rerr := rr.base.forwardReadBarrierToReplica(ctx, desc.PartitionID(), desc.RangeEpoch, req.Policy, attempt > 0)
+				if rerr != nil {
+					lastErr = rerr
+					if rr.ApplyMismatchError(desc, rerr) || isRetryableRangeErr(rerr) {
+						retry = true
+						break
+					}
+					return nativewire.ClusterReadResult{}, rerr
+				}
+				if !hasApplied || remoteApplied < minApplied {
+					minApplied = remoteApplied
+					hasApplied = true
+				}
+				if len(ranges) == 1 && remoteLeader != "" {
+					leaderNode = remoteLeader
+				}
+				continue
 			}
 			if host.IsRetired() || host.RangeEpoch() != desc.RangeEpoch {
 				lastErr = virtuallog.ErrRangeEpochMismatch
@@ -1237,40 +1395,97 @@ type rangeMongoReadBarrierConn struct {
 	buf []byte
 }
 
+func extractMongoReadRoutingKey(opCode wire.OpCode, body []byte) []byte {
+	if opCode != wire.OpMsg {
+		return nil
+	}
+	msg, err := wire.ParseMsg(body)
+	if err != nil || len(msg.Body) < 5 {
+		return nil
+	}
+	elem, err := bson.Raw(msg.Body).IndexErr(0)
+	if err != nil {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(elem.Key())) {
+	case "find", "count", "distinct", "aggregate", "collstats", "listindexes":
+		if coll, ok := elem.Value().StringValueOK(); ok && strings.TrimSpace(coll) != "" {
+			return []byte(strings.TrimSpace(coll))
+		}
+	}
+	return nil
+}
+
+func buildMongoBarrierErrorReply(opCode wire.OpCode, reqID int32, barrierErr error) ([]byte, bool) {
+	errDoc, err := bson.Marshal(bson.D{
+		{Key: "ok", Value: 0.0},
+		{Key: "errmsg", Value: barrierErr.Error()},
+		{Key: "code", Value: int32(10107)},
+		{Key: "codeName", Value: "NotWritablePrimary"},
+	})
+	if err != nil {
+		return nil, false
+	}
+	switch opCode {
+	case wire.OpMsg:
+		reply, err := wire.AppendMsgMessage(nil, reqID+1, reqID, 0, wire.Document(errDoc))
+		return reply, err == nil
+	case wire.OpQuery:
+		reply, err := wire.AppendReplyMessage(nil, reqID+1, reqID, 0, 0, 0, wire.Document(errDoc))
+		return reply, err == nil
+	default:
+		return nil, false
+	}
+}
+
 func (c *rangeMongoReadBarrierConn) Read(p []byte) (int, error) {
 	if len(c.buf) > 0 {
 		n := copy(p, c.buf)
 		c.buf = c.buf[n:]
 		return n, nil
 	}
-	var hdr [wire.HeaderLen]byte
-	if _, err := io.ReadFull(c.Conn, hdr[:]); err != nil {
-		return 0, err
-	}
-	msgLen := int(int32(binary.LittleEndian.Uint32(hdr[0:4])))
-	opCode := wire.OpCode(int32(binary.LittleEndian.Uint32(hdr[12:16])))
-	if msgLen < wire.HeaderLen || msgLen > maxMongoBarrierFrameBytes {
-		return 0, fmt.Errorf("gateway: invalid mongo message length %d", msgLen)
-	}
-	frame := make([]byte, msgLen)
-	copy(frame[:wire.HeaderLen], hdr[:])
-	if msgLen > wire.HeaderLen {
-		if _, err := io.ReadFull(c.Conn, frame[wire.HeaderLen:]); err != nil {
+	for {
+		var hdr [wire.HeaderLen]byte
+		if _, err := io.ReadFull(c.Conn, hdr[:]); err != nil {
 			return 0, err
 		}
-	}
-	if mongoMessageNeedsReadBarrier(opCode, frame[wire.HeaderLen:]) {
-		if _, err := c.rr.CoordinateRead(c.ctx, nativewire.ClusterReadRequest{
-			Policy: nativewire.ConsistencyLinearizable,
-		}); err != nil {
-			return 0, err
+		msgLen := int(int32(binary.LittleEndian.Uint32(hdr[0:4])))
+		reqID := int32(binary.LittleEndian.Uint32(hdr[4:8]))
+		opCode := wire.OpCode(int32(binary.LittleEndian.Uint32(hdr[12:16])))
+		if msgLen < wire.HeaderLen || msgLen > maxMongoBarrierFrameBytes {
+			return 0, fmt.Errorf("gateway: invalid mongo message length %d", msgLen)
 		}
+		frame := make([]byte, msgLen)
+		copy(frame[:wire.HeaderLen], hdr[:])
+		if msgLen > wire.HeaderLen {
+			if _, err := io.ReadFull(c.Conn, frame[wire.HeaderLen:]); err != nil {
+				return 0, err
+			}
+		}
+		body := frame[wire.HeaderLen:]
+		if mongoMessageNeedsReadBarrier(opCode, body) {
+			readCtx := c.ctx
+			if scopeKey := extractMongoReadRoutingKey(opCode, body); len(scopeKey) > 0 {
+				readCtx = WithReadRoutingScope(readCtx, scopeKey)
+			}
+			if _, err := c.rr.CoordinateRead(readCtx, nativewire.ClusterReadRequest{
+				Policy: nativewire.ConsistencyLinearizable,
+			}); err != nil {
+				if reply, ok := buildMongoBarrierErrorReply(opCode, reqID, err); ok {
+					if _, werr := c.Conn.Write(reply); werr != nil {
+						return 0, werr
+					}
+					continue
+				}
+				return 0, err
+			}
+		}
+		n := copy(p, frame)
+		if n < len(frame) {
+			c.buf = frame[n:]
+		}
+		return n, nil
 	}
-	n := copy(p, frame)
-	if n < len(frame) {
-		c.buf = frame[n:]
-	}
-	return n, nil
 }
 
 // StartRangeProtocolServers mounts nativewire, pgwire, and mongo_gateway over a

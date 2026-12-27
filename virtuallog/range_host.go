@@ -18,9 +18,18 @@ const (
 	maxRangeExportWatermarkRetries = 8
 	rangeSnapHeaderMagic           = "TDRS"
 	rangeSnapHeaderVersionV1       = uint8(1)
+	rangeSnapHeaderVersionV2       = uint8(2) // verified index-0 split-child baseline
 	rangeSnapHeaderFlagSysNS       = uint8(1 << 0)
 	rangeSnapFixedHeaderBytes      = 42
+	rangeSnapTagRecord             = byte(1)
+	rangeSnapTagEOF                = byte(2)
+	rangeSnapSubspaceRaw           = uint8(1)
+	rangeSnapSubspaceIntent        = uint8(2)
+	rangeSnapSubspaceTxn           = uint8(3)
+	rangeSnapSubspaceMVCC          = uint8(4)
+	rangeSnapSubspaceMeta          = uint8(5)
 	maxRangeSnapKeyBytes           = 64 << 10
+	maxRangeSnapValBytes           = 64 << 20
 	maxRangeStageInMemBytes        = 4 << 20 // 4 MiB in RAM, spill to temp file above
 )
 
@@ -204,7 +213,24 @@ func (h *PartitionHost) ExportRangeToWriter(ctx context.Context, w io.Writer) (r
 			return replication.RangeSnapshotStats{}, fmt.Errorf("virtuallog: read range watermark for export: %w", err)
 		}
 		if wm.Index == 0 {
-			return replication.RangeSnapshotStats{}, fmt.Errorf("%w: cannot export empty range %q with index 0", replication.ErrInvalidWatermark, h.partitionID)
+			meta, found, merr := ReadLocalRangeMeta(db, h.partitionID)
+			if merr != nil {
+				return replication.RangeSnapshotStats{}, fmt.Errorf("virtuallog: read local range meta for index-0 export: %w", merr)
+			}
+			if !found || meta.Retired || meta.RangeEpoch <= 1 || h.RangeEpoch() <= 1 ||
+				!bytes.Equal(meta.Bounds.StartKey, bounds.StartKey) ||
+				!bytes.Equal(meta.Bounds.EndKey, bounds.EndKey) {
+				return replication.RangeSnapshotStats{}, fmt.Errorf("%w: cannot export empty range %q with index 0", replication.ErrInvalidWatermark, h.partitionID)
+			}
+			stats, berr := h.exportIndex0SplitBaselineStream(ctx, db, applier, cw, wm, opts)
+			if berr == nil {
+				return stats, nil
+			}
+			if errors.Is(berr, replication.ErrWatermarkMismatch) && cw.n == 0 {
+				lastErr = berr
+				continue
+			}
+			return replication.RangeSnapshotStats{}, berr
 		}
 		stats, err := replication.ExportRangeSnapshotCutStream(ctx, db, cw, wm, opts)
 		if err == nil {
@@ -255,9 +281,9 @@ func (s *stagedRangeStream) close() {
 	s.mem = nil
 }
 
-func stageRangeStreamAndParseHeader(ctx context.Context, r io.Reader) (*stagedRangeStream, replication.Watermark, replication.RangeBounds, bool, error) {
+func stageRangeStreamAndParseHeader(ctx context.Context, r io.Reader) (*stagedRangeStream, uint8, replication.Watermark, replication.RangeBounds, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, replication.Watermark{}, replication.RangeBounds{}, false, err
+		return nil, 0, replication.Watermark{}, replication.RangeBounds{}, false, err
 	}
 	staged := &stagedRangeStream{}
 	cleanup := true
@@ -273,7 +299,7 @@ func stageRangeStreamAndParseHeader(ctx context.Context, r io.Reader) (*stagedRa
 	)
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, replication.Watermark{}, replication.RangeBounds{}, false, err
+			return nil, 0, replication.Watermark{}, replication.RangeBounds{}, false, err
 		}
 		n, readErr := r.Read(buf[:])
 		if n > 0 {
@@ -281,20 +307,20 @@ func stageRangeStreamAndParseHeader(ctx context.Context, r io.Reader) (*stagedRa
 			if staged.file == nil && total+int64(n) > maxRangeStageInMemBytes {
 				f, err := os.CreateTemp("", "treedb-range-stage-*")
 				if err != nil {
-					return nil, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("virtuallog: create range stage temp file: %w", err)
+					return nil, 0, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("virtuallog: create range stage temp file: %w", err)
 				}
 				staged.file = f
 				staged.path = f.Name()
 				if len(staged.mem) > 0 {
 					if _, werr := staged.file.Write(staged.mem); werr != nil {
-						return nil, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("virtuallog: spill range stage temp file: %w", werr)
+						return nil, 0, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("virtuallog: spill range stage temp file: %w", werr)
 					}
 					staged.mem = nil
 				}
 			}
 			if staged.file != nil {
 				if _, werr := staged.file.Write(chunk); werr != nil {
-					return nil, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("virtuallog: write range stage temp file: %w", werr)
+					return nil, 0, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("virtuallog: write range stage temp file: %w", werr)
 				}
 			} else {
 				staged.mem = append(staged.mem, chunk...)
@@ -305,24 +331,25 @@ func stageRangeStreamAndParseHeader(ctx context.Context, r io.Reader) (*stagedRa
 			break
 		}
 		if readErr != nil {
-			return nil, replication.Watermark{}, replication.RangeBounds{}, false, readErr
+			return nil, 0, replication.Watermark{}, replication.RangeBounds{}, false, readErr
 		}
 	}
 
 	rd, err := staged.reader()
 	if err != nil {
-		return nil, replication.Watermark{}, replication.RangeBounds{}, false, err
+		return nil, 0, replication.Watermark{}, replication.RangeBounds{}, false, err
 	}
 
 	var fixedHdr [rangeSnapFixedHeaderBytes]byte
 	if _, err := io.ReadFull(rd, fixedHdr[:]); err != nil {
-		return nil, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("%w: truncated range snapshot header: %v", replication.ErrCorruptEnvelope, err)
+		return nil, 0, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("%w: truncated range snapshot header: %v", replication.ErrCorruptEnvelope, err)
 	}
 	if string(fixedHdr[0:4]) != rangeSnapHeaderMagic {
-		return nil, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("%w: invalid range snapshot magic", replication.ErrCorruptEnvelope)
+		return nil, 0, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("%w: invalid range snapshot magic", replication.ErrCorruptEnvelope)
 	}
-	if fixedHdr[4] != rangeSnapHeaderVersionV1 {
-		return nil, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("%w: unsupported range snapshot version %d", replication.ErrCorruptEnvelope, fixedHdr[4])
+	streamVersion := fixedHdr[4]
+	if streamVersion != rangeSnapHeaderVersionV1 && streamVersion != rangeSnapHeaderVersionV2 {
+		return nil, 0, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("%w: unsupported range snapshot version %d", replication.ErrCorruptEnvelope, streamVersion)
 	}
 	streamSysNS := (fixedHdr[5] & rangeSnapHeaderFlagSysNS) != 0
 	epoch := binary.BigEndian.Uint64(fixedHdr[6:14])
@@ -332,19 +359,19 @@ func stageRangeStreamAndParseHeader(ctx context.Context, r io.Reader) (*stagedRa
 	startLen := binary.BigEndian.Uint32(fixedHdr[34:38])
 	endLen := binary.BigEndian.Uint32(fixedHdr[38:42])
 	if partLen == 0 || partLen > replication.MaxPartitionIDBytes || startLen > maxRangeSnapKeyBytes || endLen > maxRangeSnapKeyBytes {
-		return nil, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("%w: invalid range snapshot header lengths", replication.ErrCorruptEnvelope)
+		return nil, 0, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("%w: invalid range snapshot header lengths", replication.ErrCorruptEnvelope)
 	}
 
 	varBuf := make([]byte, int(partLen)+int(startLen)+int(endLen)+4)
 	if _, err := io.ReadFull(rd, varBuf); err != nil {
-		return nil, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("%w: truncated range snapshot header payload: %v", replication.ErrCorruptEnvelope, err)
+		return nil, 0, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("%w: truncated range snapshot header payload: %v", replication.ErrCorruptEnvelope, err)
 	}
 	hdrHash := crc32.New(rangeCastagnoliTable)
 	_, _ = hdrHash.Write(fixedHdr[:])
 	_, _ = hdrHash.Write(varBuf[:len(varBuf)-4])
 	wantHdrCRC := binary.BigEndian.Uint32(varBuf[len(varBuf)-4:])
 	if hdrHash.Sum32() != wantHdrCRC {
-		return nil, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("%w: range snapshot header crc32c mismatch", replication.ErrCorruptEnvelope)
+		return nil, 0, replication.Watermark{}, replication.RangeBounds{}, false, fmt.Errorf("%w: range snapshot header crc32c mismatch", replication.ErrCorruptEnvelope)
 	}
 
 	off := 0
@@ -365,7 +392,7 @@ func stageRangeStreamAndParseHeader(ctx context.Context, r io.Reader) (*stagedRa
 		EndKey:   endKey,
 	}
 	cleanup = false
-	return staged, wm, bounds, streamSysNS, nil
+	return staged, streamVersion, wm, bounds, streamSysNS, nil
 }
 
 // InstallRangeFromReader reads, checksum-verifies, and atomically installs a
@@ -450,7 +477,7 @@ func (h *PartitionHost) installRangeFromReaderUnderInstallMu(
 	// Phase 1 (LOCK-FREE for applyMu/opMu/dbMu): read entire stream into staging
 	// and validate header PartitionID, RangeBounds, namespace, Epoch, and
 	// watermark monotonicity BEFORE touching SharedDB.
-	staged, hdrWM, hdrBounds, hdrSysNS, err := stageRangeStreamAndParseHeader(ctx, r)
+	staged, streamVersion, hdrWM, hdrBounds, hdrSysNS, err := stageRangeStreamAndParseHeader(ctx, r)
 	if err != nil {
 		return replication.RangeSnapshotStats{}, err
 	}
@@ -469,8 +496,16 @@ func (h *PartitionHost) installRangeFromReaderUnderInstallMu(
 		return replication.RangeSnapshotStats{}, fmt.Errorf("%w: range snapshot bounds [%x,%x) != host [%x,%x)",
 			replication.ErrOutOfRangeBounds, hdrBounds.StartKey, hdrBounds.EndKey, curBounds.StartKey, curBounds.EndKey)
 	}
-	if hdrWM.Index == 0 {
+	if streamVersion == rangeSnapHeaderVersionV1 && hdrWM.Index == 0 {
 		return replication.RangeSnapshotStats{}, fmt.Errorf("%w: range snapshot watermark index must be >= 1", replication.ErrInvalidWatermark)
+	}
+	if streamVersion == rangeSnapHeaderVersionV2 {
+		if hdrWM.Index != 0 {
+			return replication.RangeSnapshotStats{}, fmt.Errorf("%w: split-baseline snapshot must have index 0 (got %d)", replication.ErrInvalidWatermark, hdrWM.Index)
+		}
+		if expectedRangeEpoch <= 1 && h.RangeEpoch() <= 1 {
+			return replication.RangeSnapshotStats{}, fmt.Errorf("%w: split-baseline snapshot requires range epoch > 1", replication.ErrInvalidWatermark)
+		}
 	}
 	if maxEpoch > 0 && hdrWM.Epoch > maxEpoch {
 		return replication.RangeSnapshotStats{}, fmt.Errorf("%w: range snapshot epoch %d > loglet epoch %d",
@@ -545,7 +580,7 @@ func (h *PartitionHost) installRangeFromReaderUnderInstallMu(
 		KeyPrefix:               h.keyPrefix,
 		Applier:                 h.applier,
 	}
-	stats, err := replication.InstallRangeSnapshotCutStream(ctx, h.db, stagedReader, opts)
+	stats, err := InstallRangeSnapshotStream(ctx, h.db, stagedReader, opts)
 	h.dbMu.Unlock()
 	if err != nil {
 		return replication.RangeSnapshotStats{}, err

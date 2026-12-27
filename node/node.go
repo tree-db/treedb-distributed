@@ -388,7 +388,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		if err := n.initMultiRangeMode(ctx, normCfg); err != nil {
 			return nil, err
 		}
-		protoCfg.MetadataStore = n.metaStore
+		protoCfg.MetadataStore = newLeaderForwardingMetaStore(n)
 		protoCfg.TxnCoordinator = n.txnCoord
 	} else {
 		dbDir := filepath.Join(normCfg.DataDir, "db")
@@ -611,8 +611,9 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	mux.HandleFunc("/admin/transfer-leader", n.handleTransferLeader)
 	mux.HandleFunc("/admin/drain", n.handleDrainNode)
 
-	// Unified multi-protocol gateway internal forwarding endpoint
+	// Unified multi-protocol gateway internal forwarding endpoints
 	mux.HandleFunc(gateway.ForwardHTTPPath, n.rejectClockFenced(protocols.Router().HandleGatewayForwardHTTP))
+	mux.HandleFunc(gateway.ForwardReadBarrierHTTPPath, n.rejectClockFenced(protocols.Router().HandleGatewayReadBarrierHTTP))
 
 	// Phase 2 Jepsen-wire-compatible HTTP/JSON data API
 	mux.HandleFunc("/v1/health", n.handleV1Health)
@@ -635,6 +636,8 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	mux.HandleFunc("/v1/ranges/exec-split-barrier", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesExecSplitBarrier)))
 	mux.HandleFunc("/v1/ranges/exec-merge-barrier", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesExecMergeBarrier)))
 	mux.HandleFunc("/v1/ranges/kv-submit", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesKVSubmit)))
+	mux.HandleFunc("/v1/meta/state", n.wrapRangeAdmin(n.handleV1MetaState))
+	mux.HandleFunc("/v1/meta/cas", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1MetaCAS)))
 
 	// Inter-node multi-range distributed transaction ShardRPC API (returns 501 when !MultiRange)
 	mux.HandleFunc(internalTxnPathPrefix, n.wrapInternalTxn(n.rejectClockFenced(n.handleInternalTxn)))

@@ -41,6 +41,7 @@ const (
 	mergeSourceDrainProbeTimeout = 500 * time.Millisecond
 	errCodeConflict              = "conflict"
 	errCodeRangeEpochMismatch    = "range_epoch_mismatch"
+	errCodeStaleSessionToken     = "stale_session_token"
 	errCodeNotImplemented        = "not_implemented"
 )
 
@@ -2390,6 +2391,13 @@ func (n *Node) handleMultiRangeKVGet(w http.ResponseWriter, r *http.Request, key
 			return
 		}
 		opts.MinEpoch = v
+	} else if raw := strings.TrimSpace(r.Header.Get("X-TreeDB-Epoch")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("invalid X-TreeDB-Epoch %q", raw))
+			return
+		}
+		opts.MinEpoch = v
 	}
 	if raw := strings.TrimSpace(q.Get("min_index")); raw != "" {
 		v, err := strconv.ParseUint(raw, 10, 64)
@@ -2398,6 +2406,35 @@ func (n *Node) handleMultiRangeKVGet(w http.ResponseWriter, r *http.Request, key
 			return
 		}
 		opts.MinIndex = v
+	} else if raw := strings.TrimSpace(r.Header.Get("X-TreeDB-Index")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("invalid X-TreeDB-Index %q", raw))
+			return
+		}
+		opts.MinIndex = v
+	}
+
+	var tokenRangeID rangedir.RangeID
+	if rawQ := strings.TrimSpace(q.Get("range_id")); rawQ != "" {
+		v, err := strconv.ParseUint(rawQ, 10, 64)
+		if err != nil || v == 0 {
+			writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("invalid range_id %q", rawQ))
+			return
+		}
+		tokenRangeID = rangedir.RangeID(v)
+	}
+	if rawH := strings.TrimSpace(r.Header.Get("X-TreeDB-Range-ID")); rawH != "" {
+		v, err := strconv.ParseUint(rawH, 10, 64)
+		if err != nil || v == 0 {
+			writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("invalid X-TreeDB-Range-ID %q", rawH))
+			return
+		}
+		if tokenRangeID != 0 && tokenRangeID != rangedir.RangeID(v) {
+			writeAPIError(w, http.StatusBadRequest, errCodeInvalidRequest, fmt.Sprintf("conflicting range_id %d and X-TreeDB-Range-ID %d", tokenRangeID, v))
+			return
+		}
+		tokenRangeID = rangedir.RangeID(v)
 	}
 
 	dbKey := makeKVDBKey(key)
@@ -2420,11 +2457,41 @@ func (n *Node) handleMultiRangeKVGet(w http.ResponseWriter, r *http.Request, key
 		val = got
 		return nil
 	}
-	desc, err := n.rangeRouter.ReadKeyWithWatermark(r.Context(), dbKey, opts, readFn)
-	if err != nil {
-		// Reconcile once if a newly-split range has not finished mounting locally yet.
-		_ = n.reconcileRangesOnce(r.Context())
+
+	var (
+		desc rangedir.RangeDescriptor
+		err  error
+	)
+	if opts.Consistency == virtuallog.ReadSession && tokenRangeID != 0 {
+		desc, err = n.rangeRouter.ReadKeyForRange(r.Context(), dbKey, tokenRangeID, opts, readFn)
+		if err != nil && !errors.Is(err, gateway.ErrSessionRangeChanged) {
+			_ = n.reconcileRangesOnce(r.Context())
+			desc, err = n.rangeRouter.ReadKeyForRange(r.Context(), dbKey, tokenRangeID, opts, readFn)
+		}
+		if errors.Is(err, gateway.ErrSessionRangeChanged) {
+			if !n.sessionTokenSatisfiedByLineage(desc, tokenRangeID, opts.MinEpoch, opts.MinIndex) {
+				// Reconcile once in case local metadata is catching up to the split/merge.
+				_ = n.reconcileRangesOnce(r.Context())
+			}
+			if n.sessionTokenSatisfiedByLineage(desc, tokenRangeID, opts.MinEpoch, opts.MinIndex) {
+				// Verified split/merge lineage proves desc already inherited the
+				// parent/source cut at or beyond (MinEpoch, MinIndex). Satisfy
+				// without waiting on desc's unrelated WAL index.
+				desc, err = n.rangeRouter.ReadKeyWithWatermark(r.Context(), dbKey, virtuallog.ReadOptions{Consistency: virtuallog.ReadEventual}, readFn)
+			} else {
+				writeAPIError(w, http.StatusConflict, errCodeStaleSessionToken,
+					fmt.Sprintf("stale session token: token range_id=%d (epoch=%d, index=%d) does not match owning range_id=%d; retry with a fresh token or linearizable read",
+						tokenRangeID, opts.MinEpoch, opts.MinIndex, desc.RangeID))
+				return
+			}
+		}
+	} else {
 		desc, err = n.rangeRouter.ReadKeyWithWatermark(r.Context(), dbKey, opts, readFn)
+		if err != nil {
+			// Reconcile once if a newly-split range has not finished mounting locally yet.
+			_ = n.reconcileRangesOnce(r.Context())
+			desc, err = n.rangeRouter.ReadKeyWithWatermark(r.Context(), dbKey, opts, readFn)
+		}
 	}
 	if err != nil {
 		writeMappedError(w, err)
@@ -2441,6 +2508,78 @@ func (n *Node) handleMultiRangeKVGet(w http.ResponseWriter, r *http.Request, key
 	w.Header().Set("Content-Length", strconv.Itoa(len(val)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(val)
+}
+
+func watermarkAtOrBefore(reqEpoch, reqIndex, cutEpoch, cutIndex uint64) bool {
+	if reqEpoch == 0 && reqIndex == 0 {
+		return true
+	}
+	if reqEpoch != 0 && cutEpoch != 0 {
+		if reqEpoch < cutEpoch {
+			return true
+		}
+		if reqEpoch > cutEpoch {
+			return false
+		}
+	}
+	return reqIndex <= cutIndex
+}
+
+// sessionTokenSatisfiedByLineage reports whether verified persisted split/merge
+// metadata in SharedDB proves that currentDesc has already inherited all
+// committed writes from tokenRangeID up to (reqEpoch, reqIndex).
+func (n *Node) sessionTokenSatisfiedByLineage(
+	currentDesc rangedir.RangeDescriptor,
+	tokenRangeID rangedir.RangeID,
+	reqEpoch, reqIndex uint64,
+) bool {
+	if n == nil || n.rangeMgr == nil || n.rangeMgr.DB() == nil || !currentDesc.RangeID.Valid() || !tokenRangeID.Valid() {
+		return false
+	}
+	db := n.rangeMgr.DB()
+	host := n.rangeMgr.Host(currentDesc.RangeID)
+	if host == nil || host.IsRetired() || host.RangeEpoch() < currentDesc.RangeEpoch {
+		return false
+	}
+
+	// 1. Check split lineage chain (currentDesc <- parent <- ... <- tokenRangeID).
+	curPartID := currentDesc.PartitionID()
+	for hop := 0; hop < 16; hop++ {
+		meta, found, err := virtuallog.ReadLocalRangeMeta(db, curPartID)
+		if err != nil || !found || meta.SplitOrigin == nil {
+			break
+		}
+		origin := meta.SplitOrigin
+		if origin.ParentRangeID == uint64(tokenRangeID) {
+			if meta.RangeEpoch >= origin.SplitRangeEpoch &&
+				watermarkAtOrBefore(reqEpoch, reqIndex, origin.ParentCutWatermark.Epoch, origin.ParentCutWatermark.Index) {
+				return true
+			}
+			return false
+		}
+		if origin.ParentPartitionID == "" || origin.ParentPartitionID == curPartID {
+			break
+		}
+		curPartID = origin.ParentPartitionID
+	}
+
+	// 2. Check merge lineage (tokenRangeID was merged into currentDesc).
+	if curMeta, found, err := virtuallog.ReadLocalRangeMeta(db, currentDesc.PartitionID()); err == nil && found && !curMeta.Retired {
+		if curMeta.LastMerge != nil && curMeta.LastMerge.RightRangeID == uint64(tokenRangeID) {
+			if curMeta.RangeEpoch >= curMeta.LastMerge.NextRangeEpoch &&
+				watermarkAtOrBefore(reqEpoch, reqIndex, curMeta.LastMerge.RightSealedEpoch, curMeta.LastMerge.RightSealedIndex) {
+				return true
+			}
+		}
+	}
+	if srcMeta, found, err := virtuallog.ReadLocalRangeMeta(db, tokenRangeID.PartitionID()); err == nil && found &&
+		srcMeta.Retired && srcMeta.MergedInto != nil && srcMeta.MergedInto.RangeID == uint64(currentDesc.RangeID) &&
+		srcMeta.FrozenForMerge != nil {
+		if watermarkAtOrBefore(reqEpoch, reqIndex, srcMeta.FrozenForMerge.RightSealedEpoch, srcMeta.FrozenForMerge.RightSealedIndex) {
+			return true
+		}
+	}
+	return false
 }
 
 type rangeKVForwardRequest struct {
@@ -2725,6 +2864,8 @@ func (n *Node) handleV1RangesKVSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("X-TreeDB-Range-ID", strconv.FormatUint(uint64(desc.RangeID), 10))
+	w.Header().Set("X-TreeDB-Epoch", strconv.FormatUint(res.Watermark.Epoch, 10))
+	w.Header().Set("X-TreeDB-Index", strconv.FormatUint(res.Watermark.Index, 10))
 	writeJSON(w, http.StatusOK, KVWriteResponse{
 		Watermark: res.Watermark,
 		Duplicate: res.Duplicate,
@@ -2761,6 +2902,8 @@ func (n *Node) proposeMultiRangeKV(w http.ResponseWriter, r *http.Request, op kv
 		return
 	}
 	w.Header().Set("X-TreeDB-Range-ID", strconv.FormatUint(uint64(desc.RangeID), 10))
+	w.Header().Set("X-TreeDB-Epoch", strconv.FormatUint(res.Watermark.Epoch, 10))
+	w.Header().Set("X-TreeDB-Index", strconv.FormatUint(res.Watermark.Index, 10))
 	writeJSON(w, http.StatusOK, KVWriteResponse{
 		Watermark: res.Watermark,
 		Duplicate: res.Duplicate,

@@ -1,0 +1,186 @@
+package virtuallog_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	treedb "treedb.dev"
+	"treedb.dev/replication"
+
+	"github.com/tree-db/treedb-distributed/virtuallog"
+)
+
+func TestPartitionHost_ExportAndInstallIndex0SplitChildBaseline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. Source SharedDB: write pre-split keys across ["", ""), then split at "m".
+	srcDB, err := treedb.Open(treedb.Options{
+		Dir:          filepath.Join(t.TempDir(), "src-db"),
+		MemtableMode: "cow_btree",
+	})
+	if err != nil {
+		t.Fatalf("open srcDB: %v", err)
+	}
+	defer func() { _ = srcDB.Close() }()
+
+	parentBounds := replication.RangeBounds{}
+	parentLog := newMemRangeLoglet("range-1", 1)
+	parentHost, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:       "range-1",
+		OwnerID:           "node-1",
+		SharedDB:          srcDB,
+		RangeBounds:       &parentBounds,
+		RangeEpoch:        1,
+		Loglet:            parentLog,
+		ApplyFunc:         smKVApplyFunc,
+		ExtractRoutingKey: kvExtractRoutingKey,
+	})
+	if err != nil {
+		t.Fatalf("open parentHost: %v", err)
+	}
+	defer func() { _ = parentHost.Close() }()
+
+	// Empty epoch-1 range at index 0 MUST still reject export.
+	var emptyBuf bytes.Buffer
+	if _, err := parentHost.ExportRangeToWriter(ctx, &emptyBuf); !errors.Is(err, replication.ErrInvalidWatermark) {
+		t.Fatalf("empty epoch-1 export err = %v, want ErrInvalidWatermark", err)
+	}
+
+	for _, kv := range [][2]string{
+		{"a1", "va1"},
+		{"b2", "vb2"},
+		{"m0", "vm0"},
+		{"x9", "vx9"},
+		{"z7", "vz7"},
+	} {
+		if _, err := parentHost.Propose(ctx, "put-"+kv[0], kvOpEnc([]byte(kv[0]), []byte(kv[1])), nil); err != nil {
+			t.Fatalf("Propose(%s): %v", kv[0], err)
+		}
+	}
+
+	splitRes, err := parentHost.ProposeSplitBarrier(ctx, virtuallog.SplitBarrierPayload{
+		ParentPartitionID: "range-1",
+		NewPartitionID:    "range-2",
+		NewRangeID:        2,
+		SplitKey:          []byte("m"),
+		NextRangeEpoch:    2,
+	})
+	if err != nil {
+		t.Fatalf("ProposeSplitBarrier: %v", err)
+	}
+	if err := parentHost.MarkSplitPublished(ctx, 2); err != nil {
+		t.Fatalf("MarkSplitPublished: %v", err)
+	}
+
+	// Open split child range-2 on srcDB BEFORE any post-split write (index == 0!).
+	childBounds := splitRes.Right.Bounds.Clone()
+	childLog := newMemRangeLoglet("range-2", 1)
+	srcChildHost, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:       "range-2",
+		OwnerID:           "node-1",
+		SharedDB:          srcDB,
+		RangeBounds:       &childBounds,
+		RangeEpoch:        2,
+		Loglet:            childLog,
+		ApplyFunc:         smKVApplyFunc,
+		ExtractRoutingKey: kvExtractRoutingKey,
+	})
+	if err != nil {
+		t.Fatalf("open srcChildHost: %v", err)
+	}
+	defer func() { _ = srcChildHost.Close() }()
+
+	if wm, err := srcChildHost.Watermark(); err != nil || wm.Index != 0 {
+		t.Fatalf("srcChildHost watermark = %+v, err=%v, want Index=0", wm, err)
+	}
+
+	// 2. Export index-0 split child baseline.
+	var snapBuf bytes.Buffer
+	exportStats, err := srcChildHost.ExportRangeToWriter(ctx, &snapBuf)
+	if err != nil {
+		t.Fatalf("ExportRangeToWriter(index-0 split child): %v", err)
+	}
+	if exportStats.Watermark.Index != 0 {
+		t.Fatalf("exportStats.Watermark.Index = %d, want 0", exportStats.Watermark.Index)
+	}
+	if exportStats.RawKeys != 3 {
+		t.Fatalf("exportStats.RawKeys = %d, want 3 (m0, x9, z7)", exportStats.RawKeys)
+	}
+
+	// 3. Target SharedDB (lagging replica that missed parent replay): install via
+	// PartitionHost.InstallRangeFromReader and verify all inherited keys + meta!
+	dstDB, err := treedb.Open(treedb.Options{
+		Dir:          filepath.Join(t.TempDir(), "dst-db"),
+		MemtableMode: "cow_btree",
+	})
+	if err != nil {
+		t.Fatalf("open dstDB: %v", err)
+	}
+	defer func() { _ = dstDB.Close() }()
+
+	// Seed an unrelated sibling key on dstDB to prove range-scoped install does
+	// not disturb sibling ranges.
+	if err := dstDB.Set([]byte("a1"), []byte("sibling-untouched")); err != nil {
+		t.Fatalf("seed sibling key: %v", err)
+	}
+
+	dstChildHost, err := virtuallog.OpenReplicaHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:       "range-2",
+		OwnerID:           "node-2",
+		SharedDB:          dstDB,
+		RangeBounds:       &childBounds,
+		RangeEpoch:        2,
+		Loglet:            childLog,
+		ApplyFunc:         smKVApplyFunc,
+		ExtractRoutingKey: kvExtractRoutingKey,
+	}, virtuallog.ReplicaOptions{})
+	if err != nil {
+		t.Fatalf("open dstChildHost: %v", err)
+	}
+	defer func() { _ = dstChildHost.Close() }()
+
+	// Truncated stream must fail closed with zero partial keys installed.
+	if _, err := dstChildHost.InstallRangeFromReader(ctx, bytes.NewReader(snapBuf.Bytes()[:len(snapBuf.Bytes())-5])); !errors.Is(err, replication.ErrCorruptEnvelope) {
+		t.Fatalf("truncated baseline install err = %v, want ErrCorruptEnvelope", err)
+	}
+	if got, err := dstDB.Get([]byte("m0")); err != nil || len(got) != 0 {
+		t.Fatalf("truncated install leaked key m0: val=%q err=%v", got, err)
+	}
+
+	// Full stream succeeds and restores all inherited keys + LocalRangeMeta.
+	installStats, err := dstChildHost.InstallRangeFromReader(ctx, bytes.NewReader(snapBuf.Bytes()))
+	if err != nil {
+		t.Fatalf("InstallRangeFromReader(index-0 split child): %v", err)
+	}
+	if installStats.Watermark.Index != 0 || installStats.RawKeys != 3 {
+		t.Fatalf("unexpected installStats: %+v", installStats)
+	}
+
+	for _, kv := range [][2]string{
+		{"m0", "vm0"},
+		{"x9", "vx9"},
+		{"z7", "vz7"},
+	} {
+		got, gerr := dstDB.Get([]byte(kv[0]))
+		if gerr != nil || string(got) != kv[1] {
+			t.Fatalf("dstDB.Get(%q) = %q, %v; want %q", kv[0], got, gerr, kv[1])
+		}
+	}
+	// Sibling range key must remain untouched.
+	if got, gerr := dstDB.Get([]byte("a1")); gerr != nil || string(got) != "sibling-untouched" {
+		t.Fatalf("sibling key a1 = %q, %v; want sibling-untouched", got, gerr)
+	}
+
+	meta, found, err := virtuallog.ReadLocalRangeMeta(dstDB, "range-2")
+	if err != nil || !found {
+		t.Fatalf("ReadLocalRangeMeta(range-2) found=%v err=%v", found, err)
+	}
+	if meta.RangeEpoch != 2 || meta.SplitOrigin == nil || meta.SplitOrigin.ParentRangeID != 1 {
+		t.Fatalf("unexpected restored LocalRangeMeta: %+v", meta)
+	}
+}
