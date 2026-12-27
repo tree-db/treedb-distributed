@@ -1683,3 +1683,251 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 		}
 	})
 }
+
+// TestNativeWire_UnifiedDirectAndTxnMVCCStore verifies that NativeMVCCServer +
+// NativeTxnHandler route BOTH direct nativewire operations (CreateCollection,
+// ListCollections, OpenCollection/CloseCollection, InsertBatch, ReplaceBatch,
+// DeleteBatch, UpdateBSONSet, GetMany, OpenScan/CursorNext) and transactional
+// nativewire operations (BeginTxn/TxnGet/TxnInsert/TxnPut/TxnDelete/CommitTxn)
+// onto the exact same authoritative TxnCoordinator MVCC store, and fail closed
+// on unsupported secondary-index DDL/reads.
+func TestNativeWire_UnifiedDirectAndTxnMVCCStore(t *testing.T) {
+	coord, _ := buildGatewayMultiShardCoordinator(t, [][]byte{
+		[]byte("native/ledger/"),
+	})
+
+	handler, err := gateway.NewNativeTxnHandler(coord, nil)
+	if err != nil {
+		t.Fatalf("NewNativeTxnHandler: %v", err)
+	}
+	srv, err := gateway.NewNativeMVCCServer(handler)
+	if err != nil {
+		t.Fatalf("NewNativeMVCCServer: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		_ = srv.Close()
+		_ = ln.Close()
+	}()
+	go func() { _ = srv.Serve(ctx, ln) }()
+
+	cli := dialNativeTest(t, ctx, ln.Addr().String())
+	defer func() { _ = cli.Close() }()
+
+	// 1. CreateCollection succeeds for plain collection and fails closed when secondary indexes are requested.
+	if _, err := cli.CreateCollection(ctx, collections.CollectionMeta{
+		Name:    "accounts",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection(accounts): %v", err)
+	}
+	if _, err := cli.CreateCollection(ctx, collections.CollectionMeta{
+		Name:    "indexed_coll",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		Indexes: []collections.IndexDefinition{{Name: "idx_x", Field: "x", ValueType: collections.IndexValueString}},
+	}); err == nil {
+		t.Fatalf("expected CreateCollection with secondary index to fail closed on distributed MVCC store")
+	}
+
+	// 2. Direct InsertBatch -> transactional TxnGet sees the document AND transactional duplicate TxnInsert fails!
+	ids, err := cli.InsertBatch(ctx, "accounts", collections.DocumentFormatJSON,
+		[][]byte{[]byte("a1"), []byte("a2")},
+		[][]byte{[]byte(`{"_id":"a1","bal":100}`), []byte(`{"_id":"a2","bal":200}`)},
+		nativewire.AckVisible,
+	)
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("direct InsertBatch(accounts): ids=%v err=%v", ids, err)
+	}
+
+	roTx, err := cli.BeginTxn(ctx, collections.TransactionOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginTxn RO: %v", err)
+	}
+	gotA1, okA1, err := cli.TxnGet(ctx, roTx, "accounts", []byte("a1"))
+	if err != nil || !okA1 || string(gotA1) != `{"_id":"a1","bal":100}` {
+		t.Fatalf("TxnGet after direct InsertBatch = (%q, %v, %v)", gotA1, okA1, err)
+	}
+	if err := cli.CommitTxn(ctx, roTx); err != nil {
+		t.Fatalf("CommitTxn RO: %v", err)
+	}
+
+	// Transactional duplicate insert for "a1" MUST fail with duplicate document conflict!
+	dupTx, err := cli.BeginTxn(ctx, collections.TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BeginTxn dup: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, dupTx, "accounts", []byte("a1"), []byte(`{"_id":"a1","bal":999}`)); err != nil {
+		// Depending on client/server staging, conflict may surface on TxnInsert or CommitTxn.
+		_ = cli.AbortTxn(ctx, dupTx)
+	} else {
+		if err := cli.CommitTxn(ctx, dupTx); err == nil {
+			t.Fatalf("expected transactional duplicate TxnInsert for direct-inserted ID a1 to fail, got nil")
+		}
+	}
+
+	// Direct duplicate InsertBatch for "a1" MUST also fail!
+	if _, err := cli.InsertBatch(ctx, "accounts", collections.DocumentFormatJSON,
+		[][]byte{[]byte("a1")},
+		[][]byte{[]byte(`{"_id":"a1","bal":999}`)},
+		nativewire.AckVisible,
+	); err == nil {
+		t.Fatalf("expected direct duplicate InsertBatch for a1 to fail")
+	}
+
+	// 3. Transactional TxnInsert -> direct GetMany AND direct OpenScan/CursorNext see the exact document!
+	wTx, err := cli.BeginTxn(ctx, collections.TransactionOptions{TrackReadSet: true})
+	if err != nil {
+		t.Fatalf("BeginTxn write: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, wTx, "accounts", []byte("a3"), []byte(`{"_id":"a3","bal":300}`)); err != nil {
+		t.Fatalf("TxnInsert a3: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, wTx, "ledger", []byte("l1"), []byte(`{"_id":"l1","delta":300}`)); err != nil {
+		t.Fatalf("TxnInsert l1: %v", err)
+	}
+	if err := cli.CommitTxn(ctx, wTx); err != nil {
+		t.Fatalf("CommitTxn write: %v", err)
+	}
+
+	docs, present, err := cli.GetMany(ctx, "accounts", [][]byte{[]byte("a1"), []byte("a3"), []byte("missing")})
+	if err != nil {
+		t.Fatalf("direct GetMany(accounts): %v", err)
+	}
+	if len(present) != 3 || !present[0] || !present[1] || present[2] {
+		t.Fatalf("direct GetMany present = %v, want [true true false]", present)
+	}
+	if string(docs[1]) != `{"_id":"a3","bal":300}` {
+		t.Fatalf("direct GetMany a3 = %q, want bal=300", docs[1])
+	}
+
+	// Paginated OpenScan + CursorNext across all 3 accounts docs (MaxItems=2 -> 2 + 1).
+	scan1, err := cli.OpenScan(ctx, "accounts", nativewire.CursorLimits{MaxItems: 2})
+	if err != nil {
+		t.Fatalf("OpenScan(accounts): %v", err)
+	}
+	if len(scan1.Docs) != 2 || !scan1.Cursor.HasMore || scan1.Cursor.CursorID == 0 {
+		t.Fatalf("OpenScan page 1 unexpected: len=%d cursor=%+v", len(scan1.Docs), scan1.Cursor)
+	}
+	scan2, err := cli.CursorNext(ctx, scan1.Cursor.CursorID, nativewire.CursorLimits{MaxItems: 2})
+	if err != nil {
+		t.Fatalf("CursorNext(accounts): %v", err)
+	}
+	if len(scan2.Docs) != 1 || scan2.Cursor.HasMore {
+		t.Fatalf("OpenScan page 2 unexpected: len=%d cursor=%+v", len(scan2.Docs), scan2.Cursor)
+	}
+	if string(scan2.IDs[0]) != "a3" || string(scan2.Docs[0]) != `{"_id":"a3","bal":300}` {
+		t.Fatalf("OpenScan page 2 doc = (%q, %q)", scan2.IDs[0], scan2.Docs[0])
+	}
+
+	// ListCollections sees both explicitly created "accounts" and implicitly created "ledger".
+	metas, err := cli.ListCollections(ctx)
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+	seenColls := make(map[string]bool, len(metas))
+	for _, m := range metas {
+		seenColls[m.Name] = true
+	}
+	if !seenColls["accounts"] || !seenColls["ledger"] {
+		t.Fatalf("ListCollections missing expected collections: %+v", seenColls)
+	}
+
+	// 4. Direct ReplaceBatch & DeleteBatch after transactional write -> transactional TxnGet sees updates!
+	matched, modified, err := cli.ReplaceBatch(ctx, "accounts", collections.DocumentFormatJSON,
+		[][]byte{[]byte("a3")},
+		[][]byte{[]byte(`{"_id":"a3","bal":350}`)},
+		nativewire.AckVisible,
+	)
+	if err != nil || matched != 1 || modified != 1 {
+		t.Fatalf("ReplaceBatch(a3) = (%d, %d, %v), want (1, 1, nil)", matched, modified, err)
+	}
+	deleted, err := cli.DeleteBatch(ctx, "ledger", [][]byte{[]byte("l1")}, nativewire.AckVisible)
+	if err != nil || deleted != 1 {
+		t.Fatalf("DeleteBatch(l1) = (%d, %v), want (1, nil)", deleted, err)
+	}
+
+	roTx2, err := cli.BeginTxn(ctx, collections.TransactionOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginTxn RO2: %v", err)
+	}
+	gotA3, okA3, err := cli.TxnGet(ctx, roTx2, "accounts", []byte("a3"))
+	if err != nil || !okA3 || string(gotA3) != `{"_id":"a3","bal":350}` {
+		t.Fatalf("TxnGet a3 after direct ReplaceBatch = (%q, %v, %v)", gotA3, okA3, err)
+	}
+	_, okL1, err := cli.TxnGet(ctx, roTx2, "ledger", []byte("l1"))
+	if err != nil || okL1 {
+		t.Fatalf("TxnGet l1 after direct DeleteBatch = (ok=%v, err=%v), want (false, nil)", okL1, err)
+	}
+	_ = cli.CommitTxn(ctx, roTx2)
+
+	// 5. Transactional TxnPut & TxnDelete after direct write -> direct GetMany sees updates!
+	updTx, err := cli.BeginTxn(ctx, collections.TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BeginTxn updTx: %v", err)
+	}
+	if _, err := cli.TxnReplace(ctx, updTx, "accounts", []byte("a1"), []byte(`{"_id":"a1","bal":111}`)); err != nil {
+		t.Fatalf("TxnReplace a1: %v", err)
+	}
+	if _, err := cli.TxnDelete(ctx, updTx, "accounts", []byte("a2")); err != nil {
+		t.Fatalf("TxnDelete a2: %v", err)
+	}
+	if err := cli.CommitTxn(ctx, updTx); err != nil {
+		t.Fatalf("CommitTxn updTx: %v", err)
+	}
+
+	docs2, pres2, err := cli.GetMany(ctx, "accounts", [][]byte{[]byte("a1"), []byte("a2")})
+	if err != nil {
+		t.Fatalf("GetMany after txn update/delete: %v", err)
+	}
+	if !pres2[0] || string(docs2[0]) != `{"_id":"a1","bal":111}` || pres2[1] {
+		t.Fatalf("GetMany after txn update/delete = docs=%q pres=%v", docs2, pres2)
+	}
+
+	// 6. Direct BSON InsertBatch + UpdateBSONSet + Handle-based OpenCollection/GetManyHandle/CloseCollection!
+	bsonDoc, err := bson.Marshal(bson.D{{Key: "_id", Value: "b1"}, {Key: "score", Value: int32(10)}})
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	h, err := cli.OpenCollection(ctx, "bson_coll")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := cli.InsertBatchHandle(ctx, h, collections.DocumentFormatBSON, [][]byte{[]byte("b1")}, [][]byte{bsonDoc}, nativewire.AckVisible); err != nil {
+		t.Fatalf("InsertBatchHandle: %v", err)
+	}
+	valType, valBytes, err := bson.MarshalValue(int32(42))
+	if err != nil {
+		t.Fatalf("bson.MarshalValue: %v", err)
+	}
+	bm, bmod, err := cli.UpdateBSONSetHandle(ctx, h, []byte("b1"), []collections.BSONSetField{
+		{Key: "score", Value: bson.RawValue{Type: valType, Value: valBytes}},
+	}, nativewire.AckVisible)
+	if err != nil || bm != 1 || bmod != 1 {
+		t.Fatalf("UpdateBSONSetHandle = (%d, %d, %v), want (1, 1, nil)", bm, bmod, err)
+	}
+	bDocs, bPres, err := cli.GetManyHandle(ctx, h, [][]byte{[]byte("b1")})
+	if err != nil || len(bPres) != 1 || !bPres[0] {
+		t.Fatalf("GetManyHandle: pres=%v err=%v", bPres, err)
+	}
+	var decoded struct {
+		ID    string `bson:"_id"`
+		Score int32  `bson:"score"`
+	}
+	if err := bson.Unmarshal(bDocs[0], &decoded); err != nil || decoded.Score != 42 {
+		t.Fatalf("decoded updated BSON = %+v err=%v, want score=42", decoded, err)
+	}
+	if err := cli.CloseCollection(ctx, h); err != nil {
+		t.Fatalf("CloseCollection: %v", err)
+	}
+
+	// 7. Unsupported secondary-index read fails closed with ErrUnsupportedFeature.
+	if _, _, err := cli.IndexLookup(ctx, "accounts", "idx_x", "foo", nativewire.CursorLimits{MaxItems: 10}); err == nil {
+		t.Fatalf("expected IndexLookup to fail closed on distributed MVCC store")
+	}
+}

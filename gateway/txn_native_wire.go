@@ -1,0 +1,1267 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math/bits"
+	"sort"
+	"strconv"
+	"strings"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/protocol/nativewire"
+
+	"github.com/tree-db/treedb-distributed/txn"
+)
+
+// NativeWire v1 binary protocol constants matching treedb.dev/internal/nativewire.
+const (
+	nwFrameMagic          = "TDB1"
+	nwProtocolMajorV1     = uint16(1)
+	nwProtocolMinorV1     = uint16(1)
+	nwFrameHeaderLenV1    = 40
+	nwFrameFlagCompressed = uint32(1 << 0)
+
+	nwFrameHello    uint16 = 1
+	nwFrameHelloOK  uint16 = 2
+	nwFrameRequest  uint16 = 3
+	nwFrameResponse uint16 = 4
+	nwFrameError    uint16 = 6
+	nwFrameCancel   uint16 = 7
+	nwFramePing     uint16 = 8
+	nwFramePong     uint16 = 9
+	nwFrameGoaway   uint16 = 10
+
+	nwSecCommandHeader     uint64 = 1
+	nwSecError             uint64 = 2
+	nwSecConsistencyPolicy uint64 = 7
+	nwSecCompression       uint64 = 10
+	nwSecResponseMeta      uint64 = 11
+	nwSecCursorMeta        uint64 = 12
+	nwSecCollectionRef     uint64 = 100
+	nwSecDocumentFormat    uint64 = 101
+	nwSecDocumentIDs       uint64 = 102
+	nwSecDocuments         uint64 = 103
+	nwSecTemplateRecords   uint64 = 104
+	nwSecReplacementMode   uint64 = 106
+	nwSecCollectionMeta    uint64 = 107
+	nwSecCollectionHandle  uint64 = 110
+	nwSecCursorRef         uint64 = 114
+	nwSecCursorLimits      uint64 = 115
+	nwSecPresenceBitmap    uint64 = 116
+	nwSecTruncated         uint64 = 117
+	nwSecUpdateFieldNames  uint64 = 121
+	nwSecUpdateFieldValues uint64 = 122
+	nwSecTier1Payload      uint64 = 155
+
+	nwCmdCreateCollection   uint64 = 10
+	nwCmdListCollections    uint64 = 11
+	nwCmdListIndexes        uint64 = 13
+	nwCmdOpenCollection     uint64 = 15
+	nwCmdCloseCollection    uint64 = 16
+	nwCmdInsertBatch        uint64 = 30
+	nwCmdReplaceBatch       uint64 = 31
+	nwCmdDeleteBatch        uint64 = 32
+	nwCmdUpdateBSONSet      uint64 = 36
+	nwCmdGetMany            uint64 = 50
+	nwCmdIndexLookup        uint64 = 51
+	nwCmdIndexRange         uint64 = 52
+	nwCmdOpenScan           uint64 = 53
+	nwCmdCursorNext         uint64 = 54
+	nwCmdCursorClose        uint64 = 55
+	nwCmdStats              uint64 = 57
+	nwCmdVectorStatus       uint64 = 58
+	nwCmdVectorSearchStrict uint64 = 59
+	nwCmdVectorSearchFast   uint64 = 60
+	nwCmdVectorPinSnapshot  uint64 = 61
+	nwCmdVectorSearchPin    uint64 = 62
+	nwCmdVectorClosePin     uint64 = 63
+	nwCmdDenseVectorSearch  uint64 = 64
+	nwCmdVectorInsert       uint64 = 66
+	nwCmdVectorReplace      uint64 = 71
+	nwCmdVectorDelete       uint64 = 72
+
+	nwErrMalformedFrame         uint64 = 1
+	nwErrUnsupportedVersion     uint64 = 2
+	nwErrUnsupportedFeature     uint64 = 3
+	nwErrInvalidCommand         uint64 = 6
+	nwErrCollectionNotFound     uint64 = 7
+	nwErrDuplicateDocumentID    uint64 = 9
+	nwErrDocumentExists         uint64 = 10
+	nwErrTimeout                uint64 = 14
+	nwErrCanceled               uint64 = 15
+	nwErrResourceExhausted      uint64 = 16
+	nwErrInternal               uint64 = 17
+	nwErrDurabilityUnavailable  uint64 = 18
+	nwErrConsistencyUnavailable uint64 = 19
+	nwErrCursorNotFound         uint64 = 20
+
+	nwCollectionRefTagName   byte = 1
+	nwCollectionRefTagHandle byte = 2
+
+	nwDocFormatDefault uint64 = 0
+	nwDocFormatJSON    uint64 = 1
+	nwDocFormatBSON    uint64 = 2
+
+	nwDeterministicMagic   = "TDC1"
+	nwDeterministicVersion = uint64(1)
+
+	nwClusterResultFlagCommittedRecoverable byte = 1 << 0
+	nwClusterResultFlagCommittedApplied     byte = 1 << 1
+	nwClusterResultFlagHasCatalogVersion    byte = 1 << 2
+
+	nwMaxFrameBytes      = 64 << 20
+	nwMaxSections        = 64
+	nwMaxByteVectorItems = 1 << 20
+	nwDefaultMaxScanDocs = 10000
+
+	nativeMetaKeyPrefix = "native_meta/"
+)
+
+type nwSection struct {
+	ID    uint64
+	Flags uint64
+	Bytes []byte
+}
+
+type nwDeterministicEntry struct {
+	Version        uint64
+	CommandID      uint64
+	CommandVersion uint64
+	CommandFlags   uint64
+	Sections       []nwSection
+}
+
+func nwReadUvarint(src []byte) (uint64, int, error) {
+	v, n := binary.Uvarint(src)
+	if n <= 0 {
+		return 0, 0, errors.New("gateway: invalid nativewire uvarint")
+	}
+	expected := 1
+	if v > 0 {
+		expected = (bits.Len64(v) + 6) / 7
+	}
+	if n != expected {
+		return 0, 0, errors.New("gateway: non-minimal nativewire uvarint")
+	}
+	return v, n, nil
+}
+
+func nwReadString(src []byte, off *int) (string, error) {
+	if off == nil || *off > len(src) {
+		return "", errors.New("gateway: invalid string offset")
+	}
+	n, read, err := nwReadUvarint(src[*off:])
+	if err != nil {
+		return "", err
+	}
+	*off += read
+	if n > uint64(len(src)-*off) {
+		return "", errors.New("gateway: string length exceeds payload")
+	}
+	out := string(src[*off : *off+int(n)])
+	*off += int(n)
+	return out, nil
+}
+
+func nwAppendString(dst []byte, s string) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(s)))
+	return append(dst, s...)
+}
+
+func nwAppendSection(dst []byte, id, flags uint64, payload []byte) []byte {
+	dst = binary.AppendUvarint(dst, id)
+	dst = binary.AppendUvarint(dst, flags)
+	dst = binary.AppendUvarint(dst, uint64(len(payload)))
+	return append(dst, payload...)
+}
+
+func nwDecodeSections(src []byte) ([]nwSection, error) {
+	var out []nwSection
+	for off := 0; off < len(src); {
+		if len(out) >= nwMaxSections {
+			return nil, errors.New("gateway: nativewire section count exceeds limit")
+		}
+		id, n, err := nwReadUvarint(src[off:])
+		if err != nil {
+			return nil, err
+		}
+		off += n
+		flags, n, err := nwReadUvarint(src[off:])
+		if err != nil {
+			return nil, err
+		}
+		off += n
+		secLen, n, err := nwReadUvarint(src[off:])
+		if err != nil {
+			return nil, err
+		}
+		off += n
+		if secLen > uint64(len(src)-off) {
+			return nil, fmt.Errorf("gateway: nativewire section %d length %d exceeds remaining %d", id, secLen, len(src)-off)
+		}
+		next := off + int(secLen)
+		out = append(out, nwSection{ID: id, Flags: flags, Bytes: src[off:next]})
+		off = next
+	}
+	return out, nil
+}
+
+func nwSingletonSection(sections []nwSection, id uint64) ([]byte, bool, error) {
+	var out []byte
+	found := false
+	for _, s := range sections {
+		if s.ID != id {
+			continue
+		}
+		if found {
+			return nil, false, fmt.Errorf("gateway: duplicate nativewire section %d", id)
+		}
+		out = s.Bytes
+		found = true
+	}
+	return out, found, nil
+}
+
+func nwDecodeCommandHeader(src []byte) (id, version, flags uint64, err error) {
+	id, off, err := nwReadUvarint(src)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	version, n, err := nwReadUvarint(src[off:])
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	off += n
+	flags, n, err = nwReadUvarint(src[off:])
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	off += n
+	if off != len(src) {
+		return 0, 0, 0, errors.New("gateway: trailing bytes in command header")
+	}
+	return id, version, flags, nil
+}
+
+func nwAppendByteVector(dst []byte, items ...[]byte) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(items)))
+	for _, item := range items {
+		dst = binary.AppendUvarint(dst, uint64(len(item)))
+	}
+	for _, item := range items {
+		dst = append(dst, item...)
+	}
+	return dst
+}
+
+func nwDecodeByteVector(src []byte) ([][]byte, error) {
+	count64, off, err := nwReadUvarint(src)
+	if err != nil {
+		return nil, err
+	}
+	if count64 > nwMaxByteVectorItems {
+		return nil, fmt.Errorf("gateway: byte vector count %d exceeds limit", count64)
+	}
+	count := int(count64)
+	lengths := make([]int, count)
+	var total uint64
+	for i := 0; i < count; i++ {
+		l, n, err := nwReadUvarint(src[off:])
+		if err != nil {
+			return nil, err
+		}
+		off += n
+		if l > uint64(len(src)-off) || total+l < total || total+l > uint64(len(src)-off) {
+			return nil, errors.New("gateway: byte vector payload length exceeds bounds")
+		}
+		lengths[i] = int(l)
+		total += l
+	}
+	if total != uint64(len(src)-off) {
+		return nil, errors.New("gateway: byte vector payload size mismatch")
+	}
+	items := make([][]byte, count)
+	for i, l := range lengths {
+		items[i] = src[off : off+l]
+		off += l
+	}
+	return items, nil
+}
+
+func nwAppendStringMap(dst []byte, values map[string]string) []byte {
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	dst = binary.AppendUvarint(dst, uint64(len(keys)))
+	for _, k := range keys {
+		dst = nwAppendString(dst, k)
+		dst = nwAppendString(dst, values[k])
+	}
+	return dst
+}
+
+func nwDecodeDeterministicEntry(entry []byte) (nwDeterministicEntry, error) {
+	if len(entry) < len(nwDeterministicMagic) || string(entry[:4]) != nwDeterministicMagic {
+		return nwDeterministicEntry{}, errors.New("gateway: invalid deterministic entry magic")
+	}
+	off := 4
+	ver, n, err := nwReadUvarint(entry[off:])
+	if err != nil {
+		return nwDeterministicEntry{}, err
+	}
+	off += n
+	if ver != nwDeterministicVersion {
+		return nwDeterministicEntry{}, fmt.Errorf("gateway: unsupported deterministic entry version %d", ver)
+	}
+	cmdID, n, err := nwReadUvarint(entry[off:])
+	if err != nil {
+		return nwDeterministicEntry{}, err
+	}
+	off += n
+	cmdVer, n, err := nwReadUvarint(entry[off:])
+	if err != nil {
+		return nwDeterministicEntry{}, err
+	}
+	off += n
+	cmdFlags, n, err := nwReadUvarint(entry[off:])
+	if err != nil {
+		return nwDeterministicEntry{}, err
+	}
+	off += n
+	secCount, n, err := nwReadUvarint(entry[off:])
+	if err != nil {
+		return nwDeterministicEntry{}, err
+	}
+	off += n
+	if secCount > nwMaxSections {
+		return nwDeterministicEntry{}, fmt.Errorf("gateway: deterministic entry section count %d exceeds limit", secCount)
+	}
+	sections := make([]nwSection, 0, int(secCount))
+	for i := uint64(0); i < secCount; i++ {
+		secID, n, err := nwReadUvarint(entry[off:])
+		if err != nil {
+			return nwDeterministicEntry{}, err
+		}
+		off += n
+		secLen, n, err := nwReadUvarint(entry[off:])
+		if err != nil {
+			return nwDeterministicEntry{}, err
+		}
+		off += n
+		if secLen > uint64(len(entry)-off) {
+			return nwDeterministicEntry{}, fmt.Errorf("gateway: deterministic section %d truncated", secID)
+		}
+		sections = append(sections, nwSection{
+			ID:    secID,
+			Bytes: entry[off : off+int(secLen)],
+		})
+		off += int(secLen)
+	}
+	if off != len(entry) {
+		return nwDeterministicEntry{}, errors.New("gateway: trailing bytes in deterministic entry")
+	}
+	return nwDeterministicEntry{
+		Version:        ver,
+		CommandID:      cmdID,
+		CommandVersion: cmdVer,
+		CommandFlags:   cmdFlags,
+		Sections:       sections,
+	}, nil
+}
+
+func nwBuildClusterSubmitResult(
+	actualAck nativewire.AckPolicy,
+	committedRecoverable, committedApplied bool,
+	hasCatalogVersion bool,
+	catalogVersion uint64,
+	sections []nwSection,
+) (nativewire.ClusterSubmitResult, error) {
+	var flags byte
+	if committedRecoverable {
+		flags |= nwClusterResultFlagCommittedRecoverable
+	}
+	if committedApplied {
+		flags |= nwClusterResultFlagCommittedApplied
+	}
+	if hasCatalogVersion {
+		flags |= nwClusterResultFlagHasCatalogVersion
+	}
+	raw := make([]byte, 0, 64)
+	raw = append(raw, 'T', 'C', 'R', '1', flags, byte(actualAck))
+	raw = binary.AppendUvarint(raw, catalogVersion)
+	raw = binary.AppendUvarint(raw, uint64(len(sections)))
+	for _, sec := range sections {
+		raw = nwAppendSection(raw, sec.ID, sec.Flags, sec.Bytes)
+	}
+	return nativewire.DecodeClusterSubmitResultV1(raw)
+}
+
+func nwDecodeStringMap(src []byte) (map[string]string, error) {
+	count, off, err := nwReadUvarint(src)
+	if err != nil {
+		return nil, err
+	}
+	if count > 4096 {
+		return nil, fmt.Errorf("gateway: string map count %d exceeds limit", count)
+	}
+	out := make(map[string]string, int(count))
+	for i := uint64(0); i < count; i++ {
+		k, err := nwReadString(src, &off)
+		if err != nil {
+			return nil, err
+		}
+		v, err := nwReadString(src, &off)
+		if err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	if off != len(src) {
+		return nil, errors.New("gateway: trailing bytes in string map")
+	}
+	return out, nil
+}
+
+func nwAckMetaSection(policy nativewire.AckPolicy, catalogVersion uint64, counts map[string]int) nwSection {
+	fields := make(map[string]string, 2+len(counts))
+	fields["actual_ack_policy"] = strconv.FormatUint(uint64(policy), 10)
+	fields["catalog_version"] = strconv.FormatUint(catalogVersion, 10)
+	for k, v := range counts {
+		fields[k] = strconv.Itoa(v)
+	}
+	return nwSection{
+		ID:    nwSecResponseMeta,
+		Bytes: nwAppendStringMap(nil, fields),
+	}
+}
+
+// CatalogVersion returns the handler's current monotonic catalog version.
+func (h *NativeTxnHandler) CatalogVersion() uint64 {
+	return h.catalogVersion.Load()
+}
+
+func nwDecodeCollectionNameRef(raw []byte) (string, error) {
+	if len(raw) < 2 || raw[0] != nwCollectionRefTagName {
+		return "", errors.New("gateway: expected collection name ref")
+	}
+	name := string(raw[1:])
+	if strings.TrimSpace(name) == "" {
+		return "", errors.New("gateway: empty collection name")
+	}
+	return name, nil
+}
+
+// nwInspectCollectionMeta parses a nativewire CollectionMeta section (v1..v7)
+// to extract the collection name and verify that no unsupported secondary,
+// vector, text, or column-store indexes are requested on the distributed MVCC store.
+func nwInspectCollectionMeta(raw []byte) (name string, err error) {
+	ver, off, err := nwReadUvarint(raw)
+	if err != nil {
+		return "", err
+	}
+	if ver < 1 || ver > 7 {
+		return "", fmt.Errorf("gateway: unsupported collection_meta version %d", ver)
+	}
+	if ver == 7 {
+		meta, derr := collections.DecodeCatalogCreateCollectionCommandWALPayload(raw[off:], true)
+		if derr != nil {
+			return "", derr
+		}
+		if len(meta.Indexes) > 0 || len(meta.VectorIndexes) > 0 || len(meta.TextIndexes) > 0 || meta.Options.ColumnStore != nil {
+			return "", fmt.Errorf("%w: distributed MVCC nativewire does not support secondary/vector/text/column indexes on collection %q",
+				backenddb.ErrNativeSemanticUnsupported, meta.Name)
+		}
+		return meta.Name, nil
+	}
+	name, err = nwReadString(raw, &off)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(name) == "" {
+		return "", errors.New("gateway: empty collection name in collection_meta")
+	}
+	// Skip docFormat, dataPolicy, indexStatePolicy (3 uvarints).
+	for i := 0; i < 3; i++ {
+		_, n, err := nwReadUvarint(raw[off:])
+		if err != nil {
+			return "", err
+		}
+		off += n
+	}
+	// Skip 3 bools (allowArray, disableMemtables, bufferedWrites).
+	if off+3 > len(raw) {
+		return "", errors.New("gateway: truncated collection_meta bools")
+	}
+	off += 3
+	// Skip 3 varints (maxDocs, maxBytes, maxRootRuns).
+	for i := 0; i < 3; i++ {
+		_, n := binary.Varint(raw[off:])
+		if n <= 0 {
+			return "", errors.New("gateway: invalid collection_meta varint")
+		}
+		off += n
+	}
+	// Skip 2 bools (asyncFlush, overlayRoots).
+	if off+2 > len(raw) {
+		return "", errors.New("gateway: truncated collection_meta flush bools")
+	}
+	off += 2
+	// Skip 1 varint (maxQueued).
+	if _, n := binary.Varint(raw[off:]); n <= 0 {
+		return "", errors.New("gateway: invalid collection_meta maxQueued varint")
+	} else {
+		off += n
+	}
+	indexCount, n, err := nwReadUvarint(raw[off:])
+	if err != nil {
+		return "", err
+	}
+	off += n
+	if indexCount > 0 {
+		return "", fmt.Errorf("%w: distributed MVCC nativewire does not support secondary indexes on collection %q",
+			backenddb.ErrNativeSemanticUnsupported, name)
+	}
+	if ver >= 2 {
+		vecCount, n, err := nwReadUvarint(raw[off:])
+		if err != nil {
+			return "", err
+		}
+		off += n
+		if vecCount > 0 {
+			return "", fmt.Errorf("%w: distributed MVCC nativewire does not support vector indexes on collection %q",
+				backenddb.ErrNativeSemanticUnsupported, name)
+		}
+	}
+	if ver >= 6 {
+		colSchema, err := nwReadString(raw, &off)
+		if err != nil {
+			return "", err
+		}
+		if colSchema != "" {
+			return "", fmt.Errorf("%w: distributed MVCC nativewire does not support column store on collection %q",
+				backenddb.ErrNativeSemanticUnsupported, name)
+		}
+	}
+	if off != len(raw) {
+		return "", errors.New("gateway: trailing bytes in collection_meta")
+	}
+	return name, nil
+}
+
+// nwEncodeMinimalCollectionMetaV5 encodes a valid v5 nativewire CollectionMeta
+// for a collection that was implicitly created via transactional writes without
+// an explicit CreateCollection call.
+func nwEncodeMinimalCollectionMetaV5(name string) []byte {
+	dst := binary.AppendUvarint(nil, 5) // version 5
+	dst = nwAppendString(dst, name)
+	dst = binary.AppendUvarint(dst, nwDocFormatJSON) // JSON default
+	dst = binary.AppendUvarint(dst, 1)               // RootStorageFast
+	dst = binary.AppendUvarint(dst, 1)               // RootStorageFast
+	dst = append(dst, 0, 0, 0)                       // 3 bools
+	dst = binary.AppendVarint(dst, 0)                // maxDocs
+	dst = binary.AppendVarint(dst, 0)                // maxBytes
+	dst = binary.AppendVarint(dst, 0)                // maxRootRuns
+	dst = append(dst, 0, 0)                          // 2 bools
+	dst = binary.AppendVarint(dst, 0)                // maxQueued
+	dst = binary.AppendUvarint(dst, 0)               // 0 indexes
+	dst = binary.AppendUvarint(dst, 0)               // 0 vector indexes
+	return dst
+}
+
+func nwRejectDuplicateIDs(ids [][]byte) error {
+	if len(ids) <= 1 {
+		for _, id := range ids {
+			if len(id) == 0 {
+				return errors.New("gateway: empty document id")
+			}
+		}
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if len(id) == 0 {
+			return errors.New("gateway: empty document id")
+		}
+		k := string(id)
+		if _, dup := seen[k]; dup {
+			return collections.ErrDuplicateDocumentID
+		}
+		seen[k] = struct{}{}
+	}
+	return nil
+}
+
+func nwDecodeDocFormat(sections []nwSection) (uint64, error) {
+	raw, ok, err := nwSingletonSection(sections, nwSecDocumentFormat)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return nwDocFormatDefault, nil
+	}
+	v, n, err := nwReadUvarint(raw)
+	if err != nil || n != len(raw) {
+		return 0, errors.New("gateway: invalid document_format section")
+	}
+	switch v {
+	case nwDocFormatDefault, nwDocFormatJSON, nwDocFormatBSON:
+		return v, nil
+	default:
+		return 0, fmt.Errorf("%w: unsupported document format %d", backenddb.ErrNativeSemanticUnsupported, v)
+	}
+}
+
+func nwValidateBSONDocs(docs [][]byte) error {
+	for i, doc := range docs {
+		if err := bson.Raw(doc).Validate(); err != nil {
+			return fmt.Errorf("gateway: invalid BSON document at index %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func nwApplyBSONSet(cur []byte, names [][]byte, rawValues [][]byte) ([]byte, bool, error) {
+	if err := bson.Raw(cur).Validate(); err != nil {
+		return nil, false, fmt.Errorf("gateway: existing document is not valid BSON: %w", err)
+	}
+	if len(names) == 0 || len(names) != len(rawValues) {
+		return nil, false, errors.New("gateway: invalid update_bson_set field sections")
+	}
+	type fieldUpdate struct {
+		key string
+		val bson.RawValue
+	}
+	updates := make([]fieldUpdate, len(names))
+	updateByKey := make(map[string]bson.RawValue, len(names))
+	for i := range names {
+		k := string(names[i])
+		if k == "" || k == "_id" || strings.ContainsRune(k, 0) {
+			return nil, false, fmt.Errorf("gateway: invalid update_bson_set field %q", k)
+		}
+		if strings.ContainsRune(k, '.') {
+			return nil, false, fmt.Errorf("%w: nested update_bson_set path %q is not supported on distributed MVCC store",
+				backenddb.ErrNativeSemanticUnsupported, k)
+		}
+		if _, dup := updateByKey[k]; dup {
+			return nil, false, fmt.Errorf("gateway: duplicate update_bson_set field %q", k)
+		}
+		rv := rawValues[i]
+		if len(rv) == 0 {
+			return nil, false, fmt.Errorf("gateway: missing BSON type for field %q", k)
+		}
+		val := bson.RawValue{Type: bson.Type(rv[0]), Value: rv[1:]}
+		if err := val.Validate(); err != nil {
+			return nil, false, fmt.Errorf("gateway: invalid BSON value for field %q: %w", k, err)
+		}
+		updates[i] = fieldUpdate{key: k, val: val}
+		updateByKey[k] = val
+	}
+
+	elems, err := bson.Raw(cur).Elements()
+	if err != nil {
+		return nil, false, err
+	}
+	var body []byte
+	replaced := make(map[string]bool, len(updates))
+	appendElem := func(key string, val bson.RawValue) {
+		body = append(body, byte(val.Type))
+		body = append(body, key...)
+		body = append(body, 0)
+		body = append(body, val.Value...)
+	}
+	for _, elem := range elems {
+		k, err := elem.KeyErr()
+		if err != nil {
+			return nil, false, err
+		}
+		if newVal, ok := updateByKey[k]; ok {
+			appendElem(k, newVal)
+			replaced[k] = true
+			continue
+		}
+		val, err := elem.ValueErr()
+		if err != nil {
+			return nil, false, err
+		}
+		appendElem(k, val)
+	}
+	for _, u := range updates {
+		if !replaced[u.key] {
+			appendElem(u.key, u.val)
+		}
+	}
+	totalLen := 4 + len(body) + 1
+	out := make([]byte, totalLen)
+	binary.LittleEndian.PutUint32(out[:4], uint32(totalLen))
+	copy(out[4:], body)
+	out[totalLen-1] = 0
+	if err := bson.Raw(out).Validate(); err != nil {
+		return nil, false, err
+	}
+	return out, !bytes.Equal(cur, out), nil
+}
+
+func nwEffectiveAck(requested nativewire.AckPolicy) (nativewire.AckPolicy, error) {
+	if requested == 0 {
+		return nativewire.AckVisible, nil
+	}
+	switch requested {
+	case nativewire.AckVisible, nativewire.AckFlushed, nativewire.AckRaftCommitted:
+		return requested, nil
+	case nativewire.AckSynced:
+		return 0, collections.ErrDurabilityUnavailable
+	default:
+		return 0, fmt.Errorf("gateway: unsupported ack policy %d", requested)
+	}
+}
+
+// SubmitCommandEntryV1 implements nativewire.ClusterSubmitter by decoding
+// deterministic v1 mutation entries and applying them directly against the
+// handler's authoritative TxnCoordinator MVCC document store
+// (`native/<collection>/<id>` + `native_meta/<collection>`), unifying direct
+// and transactional nativewire operations onto one store.
+//
+// Supported commands: CreateCollection, InsertBatch, ReplaceBatch, DeleteBatch,
+// UpdateBSONSet (top-level fields). Unsupported commands or index definitions
+// fail closed with ErrNativeSemanticUnsupported rather than splitting writes
+// onto a disjoint store.
+func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byte, metadata nativewire.ClusterRequestMetadata) (nativewire.ClusterSubmitResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nativewire.ClusterSubmitResult{}, err
+	}
+	decoded, err := nwDecodeDeterministicEntry(entry)
+	if err != nil {
+		return nativewire.ClusterSubmitResult{}, err
+	}
+	actualAck, err := nwEffectiveAck(metadata.AckPolicy)
+	if err != nil {
+		return nativewire.ClusterSubmitResult{}, err
+	}
+	recoverable := actualAck == nativewire.AckRaftCommitted
+
+	switch decoded.CommandID {
+	case nwCmdCreateCollection:
+		rawMeta, ok, err := nwSingletonSection(decoded.Sections, nwSecCollectionMeta)
+		if err != nil || !ok {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: create_collection missing collection_meta")
+		}
+		collName, err := nwInspectCollectionMeta(rawMeta)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		metaKey := []byte(nativeMetaKeyPrefix + collName)
+		tx := h.coord.Begin(txn.IsolationSerializable)
+		_, exists, gerr := tx.Get(ctx, metaKey)
+		if gerr != nil {
+			_ = tx.Abort(ctx)
+			return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(gerr)
+		}
+		if !exists {
+			if err := tx.Put(metaKey, bytes.Clone(rawMeta)); err != nil {
+				_ = tx.Abort(ctx)
+				return nativewire.ClusterSubmitResult{}, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				_ = tx.Abort(ctx)
+				return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(err)
+			}
+			h.catalogVersion.Add(1)
+		} else {
+			_ = tx.Abort(ctx)
+		}
+		catVer := h.catalogVersion.Load()
+		return nwBuildClusterSubmitResult(actualAck, recoverable, true, true, catVer, []nwSection{
+			{ID: nwSecCollectionMeta, Bytes: bytes.Clone(rawMeta)},
+		})
+
+	case nwCmdInsertBatch:
+		if _, hasTpl, err := nwSingletonSection(decoded.Sections, nwSecTemplateRecords); err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		} else if hasTpl {
+			return nativewire.ClusterSubmitResult{}, fmt.Errorf("%w: template_records are not supported on distributed MVCC nativewire",
+				backenddb.ErrNativeSemanticUnsupported)
+		}
+		rawRef, ok, err := nwSingletonSection(decoded.Sections, nwSecCollectionRef)
+		if err != nil || !ok {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: insert_batch missing collection_ref")
+		}
+		collName, err := nwDecodeCollectionNameRef(rawRef)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		docFormat, err := nwDecodeDocFormat(decoded.Sections)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		rawIDs, ok, err := nwSingletonSection(decoded.Sections, nwSecDocumentIDs)
+		if err != nil || !ok {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: insert_batch missing document_ids")
+		}
+		rawDocs, ok, err := nwSingletonSection(decoded.Sections, nwSecDocuments)
+		if err != nil || !ok {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: insert_batch missing documents")
+		}
+		ids, err := nwDecodeByteVector(rawIDs)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		docs, err := nwDecodeByteVector(rawDocs)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		if len(ids) != len(docs) {
+			return nativewire.ClusterSubmitResult{}, fmt.Errorf("gateway: insert_batch ids (%d) != docs (%d)", len(ids), len(docs))
+		}
+		if err := nwRejectDuplicateIDs(ids); err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		if docFormat == nwDocFormatBSON {
+			if err := nwValidateBSONDocs(docs); err != nil {
+				return nativewire.ClusterSubmitResult{}, err
+			}
+		}
+
+		if len(ids) > 0 {
+			tx := h.coord.Begin(txn.IsolationSerializable)
+			for i := range ids {
+				key, kerr := h.docKeyForCollection(collName, ids[i])
+				if kerr != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, kerr
+				}
+				_, found, gerr := tx.Get(ctx, key)
+				if gerr != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(gerr)
+				}
+				if found {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, collections.ErrDocumentExists
+				}
+				if err := tx.Put(key, bytes.Clone(docs[i])); err != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, err
+				}
+			}
+			if err := tx.Commit(ctx); err != nil {
+				_ = tx.Abort(ctx)
+				return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(err)
+			}
+		}
+
+		catVer := h.catalogVersion.Load()
+		var respSections []nwSection
+		if !metadata.OmitResultIDs {
+			respSections = append(respSections, nwSection{
+				ID:    nwSecDocumentIDs,
+				Bytes: nwAppendByteVector(nil, ids...),
+			})
+		}
+		if !metadata.OmitResponseMeta {
+			respSections = append(respSections, nwAckMetaSection(actualAck, catVer, map[string]int{
+				"inserted_count": len(ids),
+			}))
+		}
+		return nwBuildClusterSubmitResult(actualAck, recoverable, true, true, catVer, respSections)
+
+	case nwCmdReplaceBatch:
+		if _, hasTpl, err := nwSingletonSection(decoded.Sections, nwSecTemplateRecords); err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		} else if hasTpl {
+			return nativewire.ClusterSubmitResult{}, fmt.Errorf("%w: template_records are not supported on distributed MVCC nativewire",
+				backenddb.ErrNativeSemanticUnsupported)
+		}
+		if rawMode, hasMode, err := nwSingletonSection(decoded.Sections, nwSecReplacementMode); err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		} else if hasMode {
+			mode, n, uerr := nwReadUvarint(rawMode)
+			if uerr != nil || n != len(rawMode) || mode != 1 {
+				return nativewire.ClusterSubmitResult{}, errors.New("gateway: unsupported replacement_mode")
+			}
+		}
+		rawRef, ok, err := nwSingletonSection(decoded.Sections, nwSecCollectionRef)
+		if err != nil || !ok {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: replace_batch missing collection_ref")
+		}
+		collName, err := nwDecodeCollectionNameRef(rawRef)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		docFormat, err := nwDecodeDocFormat(decoded.Sections)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		rawIDs, ok, err := nwSingletonSection(decoded.Sections, nwSecDocumentIDs)
+		if err != nil || !ok {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: replace_batch missing document_ids")
+		}
+		rawDocs, ok, err := nwSingletonSection(decoded.Sections, nwSecDocuments)
+		if err != nil || !ok {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: replace_batch missing documents")
+		}
+		ids, err := nwDecodeByteVector(rawIDs)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		docs, err := nwDecodeByteVector(rawDocs)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		if len(ids) != len(docs) {
+			return nativewire.ClusterSubmitResult{}, fmt.Errorf("gateway: replace_batch ids (%d) != docs (%d)", len(ids), len(docs))
+		}
+		if err := nwRejectDuplicateIDs(ids); err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		if docFormat == nwDocFormatBSON {
+			if err := nwValidateBSONDocs(docs); err != nil {
+				return nativewire.ClusterSubmitResult{}, err
+			}
+		}
+
+		matched, modified := 0, 0
+		if len(ids) > 0 {
+			tx := h.coord.Begin(txn.IsolationSerializable)
+			for i := range ids {
+				key, kerr := h.docKeyForCollection(collName, ids[i])
+				if kerr != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, kerr
+				}
+				cur, found, gerr := tx.Get(ctx, key)
+				if gerr != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(gerr)
+				}
+				if !found {
+					continue
+				}
+				matched++
+				if !bytes.Equal(cur, docs[i]) {
+					if err := tx.Put(key, bytes.Clone(docs[i])); err != nil {
+						_ = tx.Abort(ctx)
+						return nativewire.ClusterSubmitResult{}, err
+					}
+					modified++
+				}
+			}
+			if modified > 0 {
+				if err := tx.Commit(ctx); err != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(err)
+				}
+			} else {
+				_ = tx.Abort(ctx)
+			}
+		}
+
+		catVer := h.catalogVersion.Load()
+		var respSections []nwSection
+		if !metadata.OmitResponseMeta {
+			respSections = append(respSections, nwAckMetaSection(actualAck, catVer, map[string]int{
+				"matched_count":  matched,
+				"modified_count": modified,
+			}))
+		}
+		return nwBuildClusterSubmitResult(actualAck, recoverable, true, true, catVer, respSections)
+
+	case nwCmdDeleteBatch:
+		rawRef, ok, err := nwSingletonSection(decoded.Sections, nwSecCollectionRef)
+		if err != nil || !ok {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: delete_batch missing collection_ref")
+		}
+		collName, err := nwDecodeCollectionNameRef(rawRef)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		rawIDs, ok, err := nwSingletonSection(decoded.Sections, nwSecDocumentIDs)
+		if err != nil || !ok {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: delete_batch missing document_ids")
+		}
+		ids, err := nwDecodeByteVector(rawIDs)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		if err := nwRejectDuplicateIDs(ids); err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+
+		deleted := 0
+		if len(ids) > 0 {
+			tx := h.coord.Begin(txn.IsolationSerializable)
+			for i := range ids {
+				key, kerr := h.docKeyForCollection(collName, ids[i])
+				if kerr != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, kerr
+				}
+				_, found, gerr := tx.Get(ctx, key)
+				if gerr != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(gerr)
+				}
+				if !found {
+					continue
+				}
+				if err := tx.Delete(key); err != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, err
+				}
+				deleted++
+			}
+			if deleted > 0 {
+				if err := tx.Commit(ctx); err != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(err)
+				}
+			} else {
+				_ = tx.Abort(ctx)
+			}
+		}
+
+		catVer := h.catalogVersion.Load()
+		var respSections []nwSection
+		if !metadata.OmitResponseMeta {
+			respSections = append(respSections, nwAckMetaSection(actualAck, catVer, map[string]int{
+				"deleted_count": deleted,
+			}))
+		}
+		return nwBuildClusterSubmitResult(actualAck, recoverable, true, true, catVer, respSections)
+
+	case nwCmdUpdateBSONSet:
+		rawRef, ok, err := nwSingletonSection(decoded.Sections, nwSecCollectionRef)
+		if err != nil || !ok {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: update_bson_set missing collection_ref")
+		}
+		collName, err := nwDecodeCollectionNameRef(rawRef)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		rawIDs, ok, err := nwSingletonSection(decoded.Sections, nwSecDocumentIDs)
+		if err != nil || !ok {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: update_bson_set missing document_ids")
+		}
+		ids, err := nwDecodeByteVector(rawIDs)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		if len(ids) != 1 || len(ids[0]) == 0 {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: update_bson_set requires exactly one document id")
+		}
+		rawNames, ok, err := nwSingletonSection(decoded.Sections, nwSecUpdateFieldNames)
+		if err != nil || !ok {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: update_bson_set missing update_field_names")
+		}
+		rawValues, ok, err := nwSingletonSection(decoded.Sections, nwSecUpdateFieldValues)
+		if err != nil || !ok {
+			return nativewire.ClusterSubmitResult{}, errors.New("gateway: update_bson_set missing update_field_values")
+		}
+		names, err := nwDecodeByteVector(rawNames)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+		values, err := nwDecodeByteVector(rawValues)
+		if err != nil {
+			return nativewire.ClusterSubmitResult{}, err
+		}
+
+		matched, modified := 0, 0
+		tx := h.coord.Begin(txn.IsolationSerializable)
+		key, kerr := h.docKeyForCollection(collName, ids[0])
+		if kerr != nil {
+			_ = tx.Abort(ctx)
+			return nativewire.ClusterSubmitResult{}, kerr
+		}
+		cur, found, gerr := tx.Get(ctx, key)
+		if gerr != nil {
+			_ = tx.Abort(ctx)
+			return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(gerr)
+		}
+		if found {
+			matched = 1
+			updated, changed, uerr := nwApplyBSONSet(cur, names, values)
+			if uerr != nil {
+				_ = tx.Abort(ctx)
+				return nativewire.ClusterSubmitResult{}, uerr
+			}
+			if changed {
+				if err := tx.Put(key, updated); err != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, err
+				}
+				if err := tx.Commit(ctx); err != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, mapMongoTxnErr(err)
+				}
+				modified = 1
+			} else {
+				_ = tx.Abort(ctx)
+			}
+		} else {
+			_ = tx.Abort(ctx)
+		}
+
+		catVer := h.catalogVersion.Load()
+		var respSections []nwSection
+		if !metadata.OmitResponseMeta {
+			respSections = append(respSections, nwAckMetaSection(actualAck, catVer, map[string]int{
+				"matched_count":  matched,
+				"modified_count": modified,
+			}))
+		}
+		return nwBuildClusterSubmitResult(actualAck, recoverable, true, true, catVer, respSections)
+
+	default:
+		return nativewire.ClusterSubmitResult{}, fmt.Errorf("%w: nativewire command %d is not supported on distributed MVCC store",
+			backenddb.ErrNativeSemanticUnsupported, decoded.CommandID)
+	}
+}
+
+// GetDocuments reads documents by ID from the authoritative TxnCoordinator MVCC
+// store at a single linearizable SERIALIZABLE snapshot.
+func (h *NativeTxnHandler) GetDocuments(ctx context.Context, collection string, ids [][]byte) ([][]byte, []bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	docs := make([][]byte, len(ids))
+	present := make([]bool, len(ids))
+	if len(ids) == 0 {
+		return docs, present, nil
+	}
+	tx := h.coord.BeginReadOnly(txn.IsolationSerializable)
+	defer func() { _ = tx.Abort(ctx) }()
+	for i, id := range ids {
+		key, err := h.docKeyForCollection(collection, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		val, found, err := tx.Get(ctx, key)
+		if err != nil {
+			return nil, nil, mapMongoTxnErr(err)
+		}
+		if found {
+			docs[i] = val
+			present[i] = true
+		} else {
+			docs[i] = []byte{}
+		}
+	}
+	return docs, present, nil
+}
+
+// ScanDocuments scans all committed documents in collection from the
+// authoritative TxnCoordinator MVCC store at a single linearizable SERIALIZABLE
+// snapshot.
+func (h *NativeTxnHandler) ScanDocuments(ctx context.Context, collection string, maxDocs int) ([]collections.DocumentRecord, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	prefix, err := h.collPrefixForCollection(collection)
+	if err != nil {
+		return nil, false, err
+	}
+	tx := h.coord.BeginReadOnly(txn.IsolationSerializable)
+	defer func() { _ = tx.Abort(ctx) }()
+	entries, err := tx.Scan(ctx, prefix, sqlPrefixUpper(prefix))
+	if err != nil {
+		return nil, false, mapMongoTxnErr(err)
+	}
+	truncated := false
+	if maxDocs > 0 && len(entries) > maxDocs {
+		entries = entries[:maxDocs]
+		truncated = true
+	}
+	records := make([]collections.DocumentRecord, 0, len(entries))
+	for _, e := range entries {
+		if !bytes.HasPrefix(e.Key, prefix) {
+			continue
+		}
+		id := bytes.Clone(e.Key[len(prefix):])
+		records = append(records, collections.DocumentRecord{
+			ID:       id,
+			Document: e.Value,
+		})
+	}
+	return records, truncated, nil
+}
+
+// ListCollections returns encoded nativewire CollectionMeta blobs for all
+// collections registered in `native_meta/` plus any collections with committed
+// documents under `native/` in the authoritative TxnCoordinator MVCC store.
+func (h *NativeTxnHandler) ListCollections(ctx context.Context) ([][]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx := h.coord.BeginReadOnly(txn.IsolationSerializable)
+	defer func() { _ = tx.Abort(ctx) }()
+
+	metaPrefix := []byte(nativeMetaKeyPrefix)
+	metaEntries, err := tx.Scan(ctx, metaPrefix, sqlPrefixUpper(metaPrefix))
+	if err != nil {
+		return nil, mapMongoTxnErr(err)
+	}
+	byName := make(map[string][]byte, len(metaEntries))
+	for _, e := range metaEntries {
+		if !bytes.HasPrefix(e.Key, metaPrefix) {
+			continue
+		}
+		name := string(e.Key[len(metaPrefix):])
+		if name != "" {
+			byName[name] = e.Value
+		}
+	}
+
+	// Also discover collections written via TxnInsert without explicit CreateCollection.
+	docPrefix := []byte("native/")
+	docEntries, err := tx.Scan(ctx, docPrefix, sqlPrefixUpper(docPrefix))
+	if err != nil {
+		return nil, mapMongoTxnErr(err)
+	}
+	for _, e := range docEntries {
+		if !bytes.HasPrefix(e.Key, docPrefix) {
+			continue
+		}
+		rest := string(e.Key[len(docPrefix):])
+		var collName string
+		if len(h.routes) == 0 {
+			if idx := strings.IndexByte(rest, '/'); idx > 0 {
+				collName = rest[:idx]
+			}
+		} else {
+			// Format: <groupID>/<collection>/<id>
+			if first := strings.IndexByte(rest, '/'); first > 0 && first+1 < len(rest) {
+				afterGroup := rest[first+1:]
+				if second := strings.IndexByte(afterGroup, '/'); second > 0 {
+					collName = afterGroup[:second]
+				}
+			}
+		}
+		if collName != "" {
+			if _, exists := byName[collName]; !exists {
+				byName[collName] = nwEncodeMinimalCollectionMetaV5(collName)
+			}
+		}
+	}
+
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([][]byte, len(names))
+	for i, name := range names {
+		out[i] = byName[name]
+	}
+	return out, nil
+}

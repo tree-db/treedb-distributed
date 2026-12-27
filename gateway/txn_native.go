@@ -45,11 +45,12 @@ type nativePreparedTxn struct {
 // with TrackReadSet OCC/SSI verification) and direct single-range 1-phase fast
 // path / multi-range 1-RTT Parallel Commit ExecuteBatch calls.
 type NativeTxnHandler struct {
-	coord     *txn.TxnCoordinator
-	routes    map[string]string
-	fallback  nativewire.ClusterSubmitter
-	lsnSeq    atomic.Uint64
-	isolation txn.IsolationLevel
+	coord          *txn.TxnCoordinator
+	routes         map[string]string
+	fallback       nativewire.ClusterSubmitter
+	lsnSeq         atomic.Uint64
+	catalogVersion atomic.Uint64
+	isolation      txn.IsolationLevel
 
 	mu             sync.Mutex
 	active         map[string]*nativePreparedTxn
@@ -110,6 +111,28 @@ func (h *NativeTxnHandler) docKey(groupID, collection string, docID []byte) []by
 	return nativeDocKey(groupID, collection, docID)
 }
 
+func (h *NativeTxnHandler) docKeyForCollection(collection string, docID []byte) ([]byte, error) {
+	if len(h.routes) == 0 {
+		return h.docKey("", collection, docID), nil
+	}
+	gid, err := h.resolveGroup("", collection)
+	if err != nil {
+		return nil, err
+	}
+	return h.docKey(gid, collection, docID), nil
+}
+
+func (h *NativeTxnHandler) collPrefixForCollection(collection string) ([]byte, error) {
+	if len(h.routes) == 0 {
+		return []byte("native/" + collection + "/"), nil
+	}
+	gid, err := h.resolveGroup("", collection)
+	if err != nil {
+		return nil, err
+	}
+	return []byte("native/" + gid + "/" + collection + "/"), nil
+}
+
 func (h *NativeTxnHandler) resolveGroup(dbName, collection string) (string, error) {
 	if dbName != "" {
 		if g, ok := h.routes[dbName+"."+collection]; ok && g != "" {
@@ -166,16 +189,6 @@ func (h *NativeTxnHandler) ClusterAdmissionStatus(ctx context.Context) (nativewi
 		return nativewire.ClusterAdmissionStatus{}, ctx.Err()
 	}
 	return nativewire.ClusterLeaderAdmission(), nil
-}
-
-func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byte, metadata nativewire.ClusterRequestMetadata) (nativewire.ClusterSubmitResult, error) {
-	h.mu.Lock()
-	fb := h.fallback
-	h.mu.Unlock()
-	if fb != nil {
-		return fb.SubmitCommandEntryV1(ctx, entry, metadata)
-	}
-	return nativewire.ClusterSubmitResult{}, errors.New("gateway: direct SubmitCommandEntryV1 requires fallback ClusterSubmitter")
 }
 
 // ResolveRouteGroup implements nativewire.ClusterMultiShardTxnProvider.

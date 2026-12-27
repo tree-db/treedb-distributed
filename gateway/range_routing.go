@@ -1312,30 +1312,41 @@ func StartRangeProtocolServers(ctx context.Context, rr *RangeRouter, cfg Protoco
 		if err != nil {
 			return nil, fmt.Errorf("gateway: listen nativewire %q: %w", addr, err)
 		}
-		var submitter nativewire.ClusterSubmitter = &rangeSubmitterAdapter{rr: rr}
 		if cfg.TxnCoordinator != nil {
 			nativeHandler, herr := NewNativeTxnHandler(cfg.TxnCoordinator, nil)
 			if herr != nil {
 				_ = ln.Close()
 				return nil, fmt.Errorf("gateway: init nativewire multi-shard txn handler: %w", herr)
 			}
-			nativeHandler.SetFallbackSubmitter(&rangeSubmitterAdapter{rr: rr})
-			submitter = nativeHandler
+			mvccSrv, serr := NewNativeMVCCServer(nativeHandler)
+			if serr != nil {
+				_ = ln.Close()
+				return nil, fmt.Errorf("gateway: init nativewire MVCC server: %w", serr)
+			}
+			ps.nativeMVCCSrv = mvccSrv
+			ps.nativeLn = ln
+			ps.nativeAddr = ln.Addr().String()
+			ps.wg.Add(1)
+			go func() {
+				defer ps.wg.Done()
+				_ = mvccSrv.Serve(serveCtx, ln)
+			}()
+		} else {
+			srv := nativewire.NewServer(nativewire.ServerOptions{
+				Collections:            mgr,
+				Backend:                backend,
+				ClusterSubmitter:       &rangeSubmitterAdapter{rr: rr},
+				ClusterReadCoordinator: rr,
+			})
+			ps.nativeSrv = srv
+			ps.nativeLn = ln
+			ps.nativeAddr = ln.Addr().String()
+			ps.wg.Add(1)
+			go func() {
+				defer ps.wg.Done()
+				_ = srv.Serve(serveCtx, ln)
+			}()
 		}
-		srv := nativewire.NewServer(nativewire.ServerOptions{
-			Collections:            mgr,
-			Backend:                backend,
-			ClusterSubmitter:       submitter,
-			ClusterReadCoordinator: rr,
-		})
-		ps.nativeSrv = srv
-		ps.nativeLn = ln
-		ps.nativeAddr = ln.Addr().String()
-		ps.wg.Add(1)
-		go func() {
-			defer ps.wg.Done()
-			_ = srv.Serve(serveCtx, ln)
-		}()
 	}
 
 	if addr := strings.TrimSpace(cfg.PGAddr); addr != "" {
