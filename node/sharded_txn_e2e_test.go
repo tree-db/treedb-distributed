@@ -1259,5 +1259,131 @@ func TestShardedTxn_3NodeRemotePaginatedScanRetryIdempotencyAndMergeReroute(t *t
 	}
 }
 
+// TestShardedTxn_3NodeNativeWireUnifiedDirectAndTxnMVCC verifies across a real
+// 3-node ModeSelfHosted -multi-range cluster with split ranges led by distinct
+// nodes that direct nativewire writes/reads and transactional nativewire
+// operations share ONE authoritative TxnCoordinator MVCC document store.
+func TestShardedTxn_3NodeNativeWireUnifiedDirectAndTxnMVCC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	c := startShardedTxnCluster(t, ctx)
+
+	// Split at "native/ledger/" so native/accounts/* lives on Range 1 (leader=node1)
+	// and native/ledger/* lives on Range 2 (leader=node2).
+	s1 := c.splitRange(1, "native/ledger/")
+	c.waitRangeCount(2)
+	c.transferRangeLeader(1, 1)
+	c.transferRangeLeader(s1.Right.RangeID, 2)
+
+	dialNW := func(idx int) *nativewire.Client {
+		t.Helper()
+		cli, err := nativewire.DialContext(ctx, "tcp", c.nodes[idx].NativeAddr())
+		if err != nil {
+			t.Fatalf("nativewire.DialContext node %d: %v", idx+1, err)
+		}
+		if err := cli.Hello(ctx); err != nil {
+			_ = cli.Close()
+			t.Fatalf("nativewire.Hello node %d: %v", idx+1, err)
+		}
+		t.Cleanup(func() { _ = cli.Close() })
+		return cli
+	}
+
+	nw1 := dialNW(0)
+	nw2 := dialNW(1)
+	nw3 := dialNW(2)
+
+	// 1. Direct InsertBatch on Node 1 -> transactional TxnGet on Node 2 sees it
+	//    AND transactional duplicate TxnInsert on Node 3 fails with duplicate conflict!
+	if _, err := nw1.InsertBatch(ctx, "accounts", collections.DocumentFormatJSON,
+		[][]byte{[]byte("direct-1")},
+		[][]byte{[]byte(`{"_id":"direct-1","bal":100}`)},
+		nativewire.AckVisible,
+	); err != nil {
+		t.Fatalf("Node 1 direct InsertBatch: %v", err)
+	}
+
+	roTx, err := nw2.BeginTxn(ctx, collections.TransactionOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("Node 2 BeginTxn RO: %v", err)
+	}
+	gotD1, okD1, err := nw2.TxnGet(ctx, roTx, "accounts", []byte("direct-1"))
+	if err != nil || !okD1 || string(gotD1) != `{"_id":"direct-1","bal":100}` {
+		t.Fatalf("Node 2 TxnGet(direct-1) = (%q, %v, %v)", gotD1, okD1, err)
+	}
+	if err := nw2.CommitTxn(ctx, roTx); err != nil {
+		t.Fatalf("Node 2 CommitTxn RO: %v", err)
+	}
+
+	dupTx, err := nw3.BeginTxn(ctx, collections.TransactionOptions{})
+	if err != nil {
+		t.Fatalf("Node 3 BeginTxn dup: %v", err)
+	}
+	if err := nw3.TxnInsert(ctx, dupTx, "accounts", []byte("direct-1"), []byte(`{"_id":"direct-1","bal":999}`)); err != nil {
+		_ = nw3.AbortTxn(ctx, dupTx)
+	} else if err := nw3.CommitTxn(ctx, dupTx); err == nil {
+		t.Fatalf("expected Node 3 transactional duplicate TxnInsert for direct-1 to fail")
+	}
+
+	// 2. Transactional cross-range TxnInsert on Node 2 -> direct GetMany & OpenScan on Node 3 see both docs!
+	wTx, err := nw2.BeginTxn(ctx, collections.TransactionOptions{TrackReadSet: true})
+	if err != nil {
+		t.Fatalf("Node 2 BeginTxn write: %v", err)
+	}
+	if err := nw2.TxnInsert(ctx, wTx, "accounts", []byte("txn-1"), []byte(`{"_id":"txn-1","bal":250}`)); err != nil {
+		t.Fatalf("Node 2 TxnInsert accounts/txn-1: %v", err)
+	}
+	if err := nw2.TxnInsert(ctx, wTx, "ledger", []byte("led-1"), []byte(`{"_id":"led-1","delta":250}`)); err != nil {
+		t.Fatalf("Node 2 TxnInsert ledger/led-1: %v", err)
+	}
+	if err := nw2.CommitTxn(ctx, wTx); err != nil {
+		t.Fatalf("Node 2 CommitTxn write: %v", err)
+	}
+
+	docs, pres, err := nw3.GetMany(ctx, "accounts", [][]byte{[]byte("direct-1"), []byte("txn-1")})
+	if err != nil || len(pres) != 2 || !pres[0] || !pres[1] {
+		t.Fatalf("Node 3 direct GetMany(accounts): pres=%v err=%v", pres, err)
+	}
+	if string(docs[1]) != `{"_id":"txn-1","bal":250}` {
+		t.Fatalf("Node 3 direct GetMany txn-1 = %q", docs[1])
+	}
+	scanRes, err := nw3.OpenScan(ctx, "ledger", nativewire.CursorLimits{MaxItems: 10})
+	if err != nil || len(scanRes.Docs) != 1 || string(scanRes.IDs[0]) != "led-1" {
+		t.Fatalf("Node 3 direct OpenScan(ledger): ids=%q docs=%q err=%v", scanRes.IDs, scanRes.Docs, err)
+	}
+
+	// 3. Direct ReplaceBatch & DeleteBatch on Node 3 after transactional write,
+	//    and transactional TxnPut & TxnDelete on Node 1 after direct write!
+	if m, mod, err := nw3.ReplaceBatch(ctx, "accounts", collections.DocumentFormatJSON,
+		[][]byte{[]byte("txn-1")}, [][]byte{[]byte(`{"_id":"txn-1","bal":275}`)}, nativewire.AckVisible,
+	); err != nil || m != 1 || mod != 1 {
+		t.Fatalf("Node 3 direct ReplaceBatch(txn-1) = (%d,%d,%v)", m, mod, err)
+	}
+	if del, err := nw3.DeleteBatch(ctx, "ledger", [][]byte{[]byte("led-1")}, nativewire.AckVisible); err != nil || del != 1 {
+		t.Fatalf("Node 3 direct DeleteBatch(led-1) = (%d,%v)", del, err)
+	}
+
+	txUpd, err := nw1.BeginTxn(ctx, collections.TransactionOptions{})
+	if err != nil {
+		t.Fatalf("Node 1 BeginTxn upd: %v", err)
+	}
+	gotT1, okT1, err := nw1.TxnGet(ctx, txUpd, "accounts", []byte("txn-1"))
+	if err != nil || !okT1 || string(gotT1) != `{"_id":"txn-1","bal":275}` {
+		t.Fatalf("Node 1 TxnGet(txn-1) after direct ReplaceBatch = (%q,%v,%v)", gotT1, okT1, err)
+	}
+	if _, err := nw1.TxnDelete(ctx, txUpd, "accounts", []byte("direct-1")); err != nil {
+		t.Fatalf("Node 1 TxnDelete(direct-1): %v", err)
+	}
+	if err := nw1.CommitTxn(ctx, txUpd); err != nil {
+		t.Fatalf("Node 1 CommitTxn upd: %v", err)
+	}
+
+	finalDocs, finalPres, err := nw2.GetMany(ctx, "accounts", [][]byte{[]byte("direct-1"), []byte("txn-1")})
+	if err != nil || finalPres[0] || !finalPres[1] || string(finalDocs[1]) != `{"_id":"txn-1","bal":275}` {
+		t.Fatalf("Node 2 final direct GetMany = docs=%q pres=%v err=%v", finalDocs, finalPres, err)
+	}
+}
+
 // Keep errors import used if needed across build tags.
 var _ = errors.Is
