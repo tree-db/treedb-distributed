@@ -308,6 +308,29 @@ func TestMultiRange_RangeScopedSessionTokensAcrossSplit(t *testing.T) {
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("chained-merge stale-ahead range-6 token status=%d body=%s, want 409", resp.StatusCode, string(body))
 	}
+
+	// 9. Mixed merge + split lineage (range 6 -> merged into 5 -> merged into 1
+	// -> now split 1 into (1, 7) at "kv/m"): pre-merge range-6 token MUST still
+	// validate on newly split range 7 via self-contained InheritedCuts!
+	c.splitRange(1, "kv/m")
+	c.waitRangeCount(2)
+	c.waitRangeLeader(7)
+
+	resp, body = getSession(
+		fmt.Sprintf("%s/kv/z6?consistency=session&range_id=6&min_epoch=%s&min_index=%s", leader.HTTPURL(), ep6, idx6),
+		nil,
+	)
+	if resp.StatusCode != http.StatusOK || string(body) != "vz6" || resp.Header.Get("X-TreeDB-Range-ID") != "7" {
+		t.Fatalf("mixed-merge-then-split range-6 token on range-7 status=%d body=%q rid=%q, want 200 \"vz6\" rid=7",
+			resp.StatusCode, string(body), resp.Header.Get("X-TreeDB-Range-ID"))
+	}
+	resp, body = getSession(
+		fmt.Sprintf("%s/kv/z6?consistency=session&range_id=6&min_epoch=%s&min_index=999999", leader.HTTPURL(), ep6),
+		nil,
+	)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("mixed-merge-then-split stale-ahead range-6 token status=%d body=%s, want 409", resp.StatusCode, string(body))
+	}
 }
 
 func TestMultiRange_PlacementDDLForwardedFromMetaFollowerPGWire(t *testing.T) {

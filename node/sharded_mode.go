@@ -2542,6 +2542,18 @@ func (n *Node) sessionTokenSatisfiedByLineage(
 		return false
 	}
 
+	// 0. Fast self-contained check: InheritedCuts persisted directly in
+	// currentDesc's LocalRangeMeta covers any mixed split+merge history AND
+	// transitive split-baseline snapshots without requiring ancestor metadata
+	// to exist locally on this node.
+	if curMeta, found, err := virtuallog.ReadLocalRangeMeta(db, currentDesc.PartitionID()); err == nil && found && !curMeta.Retired {
+		for _, cut := range curMeta.InheritedCuts {
+			if cut.RangeID == uint64(tokenRangeID) {
+				return watermarkAtOrBefore(reqEpoch, reqIndex, cut.Watermark.Epoch, cut.Watermark.Index)
+			}
+		}
+	}
+
 	// 1. Check split lineage chain (currentDesc <- parent <- ... <- tokenRangeID).
 	curPartID := currentDesc.PartitionID()
 	for hop := 0; hop < 16; hop++ {

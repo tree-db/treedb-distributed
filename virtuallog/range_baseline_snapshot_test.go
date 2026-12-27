@@ -214,6 +214,74 @@ func TestPartitionHost_ExportAndInstallIndex0SplitChildBaseline(t *testing.T) {
 		t.Fatalf("unexpected restored LocalRangeMeta: %+v", meta)
 	}
 
+	// Transitive split-baseline snapshot: split range-2 -> range-3 on srcDB,
+	// export range-3 at index 0, and install onto a brand-new DB that has ZERO
+	// metadata for range-1 or range-2. Range-3's restored LocalRangeMeta MUST
+	// carry range-1's transitive InheritedRangeCut self-contained!
+	splitRes3, err := srcChildHost.ProposeSplitBarrier(ctx, virtuallog.SplitBarrierPayload{
+		ParentPartitionID: "range-2",
+		NewPartitionID:    "range-3",
+		NewRangeID:        3,
+		SplitKey:          []byte("t"),
+		NextRangeEpoch:    3,
+	})
+	if err != nil {
+		t.Fatalf("ProposeSplitBarrier(range-2 -> range-3): %v", err)
+	}
+	if err := srcChildHost.MarkSplitPublished(ctx, 3); err != nil {
+		t.Fatalf("MarkSplitPublished(range-2): %v", err)
+	}
+	grandChildBounds := splitRes3.Right.Bounds.Clone()
+	grandChildHost, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID:       "range-3",
+		OwnerID:           "node-1",
+		SharedDB:          srcDB,
+		RangeBounds:       &grandChildBounds,
+		RangeEpoch:        3,
+		Loglet:            newMemRangeLoglet("range-3", 1),
+		ApplyFunc:         smKVApplyFunc,
+		ExtractRoutingKey: kvExtractRoutingKey,
+	})
+	if err != nil {
+		t.Fatalf("open grandChildHost: %v", err)
+	}
+	defer func() { _ = grandChildHost.Close() }()
+
+	var grandSnap bytes.Buffer
+	if _, err := grandChildHost.ExportRangeToWriter(ctx, &grandSnap); err != nil {
+		t.Fatalf("ExportRangeToWriter(range-3 index-0): %v", err)
+	}
+	freshDB, err := treedb.Open(treedb.Options{
+		Dir:          filepath.Join(t.TempDir(), "fresh-r3-db"),
+		MemtableMode: "cow_btree",
+	})
+	if err != nil {
+		t.Fatalf("open freshDB: %v", err)
+	}
+	defer func() { _ = freshDB.Close() }()
+	if _, err := virtuallog.InstallRangeSnapshotStream(ctx, freshDB, bytes.NewReader(grandSnap.Bytes()), replication.RangeSnapshotCutOptions{
+		Bounds:                  grandChildBounds,
+		UseSystemRangeNamespace: true,
+	}); err != nil {
+		t.Fatalf("InstallRangeSnapshotStream(range-3 onto freshDB): %v", err)
+	}
+	meta3, found3, err := virtuallog.ReadLocalRangeMeta(freshDB, "range-3")
+	if err != nil || !found3 {
+		t.Fatalf("ReadLocalRangeMeta(range-3 on freshDB) found=%v err=%v", found3, err)
+	}
+	var hasRange1Cut, hasRange2Cut bool
+	for _, cut := range meta3.InheritedCuts {
+		if cut.RangeID == 1 && cut.Watermark.Index >= 5 {
+			hasRange1Cut = true
+		}
+		if cut.RangeID == 2 {
+			hasRange2Cut = true
+		}
+	}
+	if !hasRange1Cut || !hasRange2Cut {
+		t.Fatalf("freshDB range-3 missing transitive InheritedCuts (r1=%v r2=%v): %+v", hasRange1Cut, hasRange2Cut, meta3.InheritedCuts)
+	}
+
 	// Unverified fresh epoch-2 range (SplitOrigin == nil && !BaselineInstalled)
 	// MUST NOT be exportable at index 0.
 	unverifiedDB, err := treedb.Open(treedb.Options{
