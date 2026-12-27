@@ -87,6 +87,7 @@ type IntentStore struct {
 	heartbeatTTL         time.Duration
 	stagingRecoveryGrace time.Duration
 	durable              bool
+	orderedWALRelaxed    bool // true iff backing DB resolved to ProfileCommandWALRelaxed
 	pushTxnFn            PushTxnFunc
 	ownsAnchorFn         func([]byte) bool
 
@@ -137,10 +138,15 @@ func NewIntentStore(cfg IntentStoreConfig) (*IntentStore, error) {
 	if grace > ttl {
 		grace = ttl
 	}
+	orderedWALRelaxed := false
+	if stats := cfg.DB.Stats(); stats != nil {
+		orderedWALRelaxed = stats["treedb.profile.resolved"] == string(treedb.ProfileCommandWALRelaxed)
+	}
 	return &IntentStore{
 		db: cfg.DB, mvcc: mvccStore, latches: latches, waitQueue: wq,
 		clock: clk, world: w, heartbeatTTL: ttl, stagingRecoveryGrace: grace,
-		durable: cfg.Durable, pushTxnFn: cfg.PushTxnFunc, ownsAnchorFn: cfg.OwnsAnchorFunc,
+		durable: cfg.Durable, orderedWALRelaxed: orderedWALRelaxed,
+		pushTxnFn: cfg.PushTxnFunc, ownsAnchorFn: cfg.OwnsAnchorFunc,
 		localAnchors: make(map[TxnID][]byte),
 		coalescer:    newCommitCoalescer(cfg.DB, mvccStore, w),
 		recovering:   make(map[TxnID]*stagingRecoveryCall),
@@ -650,9 +656,16 @@ func (s *IntentStore) resolveSingleIntent(ctx context.Context, txnID TxnID, stat
 		}
 		return derr
 	}
-	// Caller already observed authoritative TxnAborted on the anchor record, so
-	// stripping the stale intent is idempotent and crash-safe without an extra fsync.
-	derr := s.writeRawRelaxed([]intentKVOp{{key: intentKey, del: true}})
+	// Caller already observed authoritative TxnAborted on the anchor record.
+	// On ProfileCommandWALRelaxed (ordered Command WAL), stripping the stale
+	// intent is idempotent and crash-safe without an extra fsync; on other
+	// profiles preserve the explicit durable delete path.
+	var derr error
+	if s.durable && s.orderedWALRelaxed {
+		derr = s.writeRawRelaxed([]intentKVOp{{key: intentKey, del: true}})
+	} else {
+		derr = s.deleteRaw(intentKey)
+	}
 	guard.Release()
 	if derr == nil {
 		s.waitQueue.NotifyResolved(txnID, TxnResolution{TxnID: txnID, State: state, CommitTS: commitTS})
@@ -689,14 +702,38 @@ func (s *IntentStore) filterUncommittedMVCC(commitMVCC uint64, mutations []mvcc.
 }
 
 // commitResolveAtomically executes a commit resolution's TxnRecord(COMMITTED),
-// MVCC mutations, and intent deletions. Under Durable=true it uses relaxed
-// non-blocking writes while holding the caller's LatchGuard and issues a single
-// shared WAL sync barrier (instead of 2-3 sequential WriteSync calls), keeping
-// crash atomicity (TxnRecord -> MVCC -> intent delete in order) while cutting
-// per-resolution fdatasyncs up to 3x.
+// MVCC mutations, and intent deletions.
+//
+// Crash-safety & durability contract:
+//  1. When preOps is non-empty (first-time COMMITTED transition of an anchor
+//     TxnRecord), the anchor record is ALWAYS persisted durably FIRST via
+//     s.coalescer.writeRawDurable(preOps) BEFORE any MVCC mutation or intent
+//     deletion is attempted — guaranteeing that an unsynced COMMITTED decision
+//     is never exposed to PushTxnRecord, FinalizeStagingTxnRecord, or retries,
+//     and that MVCC validation errors never publish a spurious COMMITTED record
+//     (mutations are pre-validated before persisting preOps).
+//  2. Once the anchor COMMITTED decision is durable (either persisted in step 1
+//     or already durably finalized via FinalizeStagingRecord), on a backing DB
+//     whose resolved profile is ProfileCommandWALRelaxed (ordered Command WAL),
+//     subsequent MVCC mutations and intent deletions append sequentially to the
+//     same WAL without redundant fdatasync calls:
+//     - Crash before MVCC hits disk: durable intent + COMMITTED anchor remain
+//       and roll forward idempotently on restart.
+//     - Crash after MVCC hits disk, before intent delete: idempotent retry
+//       skips MVCC and deletes the intent.
+//     - Because both writes append sequentially to the same Command WAL
+//       (L_mvcc < L_del), intent deletion can never survive a crash without
+//       the preceding MVCC write.
+//  3. On other profiles (e.g., ProfileNoWALFast without an ordered Command WAL,
+//     or ProfileCommandWALDurable), explicit durable writes are preserved.
 func (s *IntentStore) commitResolveAtomically(preOps []intentKVOp, commitMVCC uint64, muts []mvcc.Mutation, postOps []intentKVOp) error {
 	if len(preOps) == 0 && len(muts) == 0 && len(postOps) == 0 {
 		return nil
+	}
+	if len(muts) > 0 {
+		if err := validateMVCCMutations(commitMVCC, muts); err != nil {
+			return err
+		}
 	}
 	if !s.durable {
 		if len(preOps) > 0 {
@@ -714,24 +751,18 @@ func (s *IntentStore) commitResolveAtomically(preOps []intentKVOp, commitMVCC ui
 		}
 		return nil
 	}
-	// Durable resolution: if preOps is non-empty (we are persisting the
-	// authoritative COMMITTED anchor TxnRecord for the first time), we MUST
-	// end with a durable WriteSync() so the commit decision is on disk.
-	//
-	// If preOps is empty (the anchor TxnRecord was ALREADY durably finalized to
-	// COMMITTED by FinalizeStagingRecord, and all participant WriteIntents were
-	// ALREADY durably staged by StageIntentBatch), then both the commit decision
-	// and the intent payloads are already durable on disk. Appending MVCC
-	// mutations followed by intent deletions sequentially to the shard's WAL
-	// (relaxed) is strictly crash-safe without an extra fdatasync:
-	//   - Crash before MVCC hits disk: durable intent + COMMITTED anchor remain
-	//     and roll forward idempotently on restart.
-	//   - Crash after MVCC hits disk, before intent delete: idempotent retry
-	//     skips MVCC and deletes the intent.
-	//   - Crash after both hit disk: fully resolved.
-	// Because both writes append to the same sequential WAL in order (L1 < L2),
-	// intent deletion can never survive a crash without the preceding MVCC write.
-	if len(preOps) == 0 {
+	// Step 1: Durably persist the authoritative COMMITTED anchor TxnRecord FIRST
+	// whenever preOps is non-empty. Never publish an unsynced COMMITTED record.
+	if len(preOps) > 0 {
+		if err := s.coalescer.writeRawDurable(preOps); err != nil {
+			return err
+		}
+	}
+	// Step 2: On ProfileCommandWALRelaxed (ordered Command WAL), the durable
+	// anchor COMMITTED decision + durable staged intents already guarantee
+	// crash recovery; append MVCC mutations followed by intent deletions
+	// sequentially without redundant fdatasync calls.
+	if s.orderedWALRelaxed {
 		if len(muts) > 0 {
 			if err := s.mvcc.CommitAt(commitMVCC, muts, mvcc.CommitRelaxed); err != nil {
 				return err
@@ -742,37 +773,38 @@ func (s *IntentStore) commitResolveAtomically(preOps []intentKVOp, commitMVCC ui
 		}
 		return nil
 	}
-	if len(muts) == 0 {
-		allOps := make([]intentKVOp, 0, len(preOps)+len(postOps))
-		allOps = append(allOps, preOps...)
-		allOps = append(allOps, postOps...)
-		return s.coalescer.writeRawDurable(allOps)
+	// Non-ordered-WAL profiles: preserve explicit durable MVCC + intent deletion.
+	if len(muts) > 0 {
+		if err := s.coalescer.commitMVCCDurable(commitMVCC, muts); err != nil {
+			return err
+		}
 	}
-	// Pre-validate MVCC mutation inputs (non-zero timestamp, non-empty keys, no
-	// duplicate keys) BEFORE writing the relaxed COMMITTED anchor record, and if
-	// the MVCC write or final durable sync fails after preOps has been written
-	// to memory, durably sync preOps before returning so the visible COMMITTED
-	// decision is never left unsynced across retries or PushTxnRecord reads.
+	if len(postOps) > 0 {
+		return s.coalescer.writeRawDurable(postOps)
+	}
+	return nil
+}
+
+func validateMVCCMutations(commitMVCC uint64, muts []mvcc.Mutation) error {
 	if commitMVCC == 0 {
 		return mvcc.ErrZeroTimestamp
 	}
-	if err := s.writeRawRelaxed(preOps); err != nil {
-		return err
-	}
-	if len(postOps) == 0 {
-		if err := s.coalescer.commitMVCCDurable(commitMVCC, muts); err != nil {
-			_ = s.coalescer.writeRawDurable(preOps)
-			return err
+	if len(muts) == 1 {
+		if len(muts[0].Key) == 0 {
+			return mvcc.ErrInvalidKey
 		}
 		return nil
 	}
-	if err := s.mvcc.CommitAt(commitMVCC, muts, mvcc.CommitRelaxed); err != nil {
-		_ = s.coalescer.writeRawDurable(preOps)
-		return err
-	}
-	if err := s.coalescer.writeRawDurable(postOps); err != nil {
-		_ = s.coalescer.writeRawDurable(preOps)
-		return err
+	seen := make(map[string]struct{}, len(muts))
+	for i := range muts {
+		if len(muts[i].Key) == 0 {
+			return mvcc.ErrInvalidKey
+		}
+		k := string(muts[i].Key)
+		if _, dup := seen[k]; dup {
+			return mvcc.ErrDuplicateKey
+		}
+		seen[k] = struct{}{}
 	}
 	return nil
 }
@@ -917,9 +949,10 @@ func (s *IntentStore) persistAbortLocked(rec *TxnRecord, deleteKeys [][]byte) er
 	for _, dk := range deleteKeys {
 		ops = append(ops, intentKVOp{key: dk, del: true})
 	}
-	// If rec == nil (anchor is already durably ABORTED elsewhere), stripping
+	// If rec == nil (anchor is already durably ABORTED elsewhere) and the backing
+	// DB uses ProfileCommandWALRelaxed (ordered Command WAL), stripping stale
 	// participant intents is idempotent and crash-safe without an extra fsync.
-	if rec == nil {
+	if rec == nil && s.durable && s.orderedWALRelaxed {
 		return s.writeRawRelaxed(ops)
 	}
 	return s.writeRawOps(ops)

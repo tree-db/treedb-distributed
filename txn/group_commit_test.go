@@ -3,7 +3,9 @@ package txn
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -415,26 +417,34 @@ func TestIntentStore_DurableResolveSingleFsyncSurvivesReopen(t *testing.T) {
 		_ = db.Close()
 		t.Fatalf("WriteIntentBatch: %v", err)
 	}
+	parseSyncCount := func(d *treedb.DB) uint64 {
+		v, perr := strconv.ParseUint(d.Stats()["treedb.command_wal.sync.count_total"], 10, 64)
+		if perr != nil {
+			t.Fatalf("parse treedb.command_wal.sync.count_total=%q: %v", d.Stats()["treedb.command_wal.sync.count_total"], perr)
+		}
+		return v
+	}
 	before := store.GroupCommitStats()
+	beforeSyncs := parseSyncCount(db)
 	commitTS := clk.Now()
 	if err := store.ResolveIntentBatch(ctx, tid, TxnCommitted, commitTS, [][]byte{key}); err != nil {
 		_ = db.Close()
 		t.Fatalf("ResolveIntentBatch: %v", err)
 	}
 	after := store.GroupCommitStats()
-	// Single-fsync commit resolution must issue at most 1 durable wave (not 3).
+	afterSyncs := parseSyncCount(db)
+	// Single-fsync commit resolution must issue exactly 1 durable wave AND
+	// exactly 1 physical Command WAL sync barrier (anchor COMMITTED durable,
+	// MVCC + intent delete appended sequentially on ProfileCommandWALRelaxed).
 	rawDelta := after.RawWaves - before.RawWaves
 	mvccDelta := after.MVCCWaves - before.MVCCWaves
 	if rawDelta+mvccDelta != 1 {
 		_ = db.Close()
 		t.Fatalf("expected exactly 1 durable wave for ResolveIntentBatch, got raw=%d mvcc=%d", rawDelta, mvccDelta)
 	}
-	// Verify TreeDB actually executed a physical Command WAL sync barrier for the
-	// durable resolution (not merely an in-memory coalescer counter bump).
-	beforeSyncs := db.Stats()["treedb.command_wal.sync.count_total"]
-	if beforeSyncs == "" || beforeSyncs == "0" {
+	if syncDelta := afterSyncs - beforeSyncs; syncDelta != 1 {
 		_ = db.Close()
-		t.Fatalf("expected non-zero treedb.command_wal.sync.count_total after durable ResolveIntentBatch, got %q", beforeSyncs)
+		t.Fatalf("expected physical treedb.command_wal.sync.count_total delta=1, got %d (before=%d after=%d)", syncDelta, beforeSyncs, afterSyncs)
 	}
 
 	// Verify intent was deleted before close and remains absent after reopen.
@@ -469,27 +479,95 @@ func TestIntentStore_DurableResolveSingleFsyncSurvivesReopen(t *testing.T) {
 		t.Fatalf("after reopen ReadKey = (%q, %v, %v), want (%q, true, nil)", got, ok, rerr, val)
 	}
 
-	// Verify failure-path durability preservation: if preOps succeeds relaxed
-	// and MVCC fails (e.g., timestamp below discard floor), commitResolveAtomically
-	// must durably sync preOps before returning the error.
+	// Verify invalid MVCC batch (duplicate key) is rejected BEFORE persisting
+	// preOps so no spurious COMMITTED anchor record is ever written.
 	tid2 := makeTestTxnID(902)
-	recKey2 := EncodeTxnRecordKey([]byte("anchor-err"), tid2)
-	rec2 := TxnRecord{ID: tid2, AnchorKey: []byte("anchor-err"), State: TxnCommitted, CommitTS: clk.Now()}
+	anchorKey2 := []byte("anchor-err")
+	recKey2 := EncodeTxnRecordKey(anchorKey2, tid2)
+	rec2 := TxnRecord{ID: tid2, AnchorKey: anchorKey2, State: TxnCommitted, CommitTS: clk.Now()}
 	rawRec2, merr := rec2.MarshalBinary()
 	if merr != nil {
 		t.Fatalf("MarshalBinary rec2: %v", merr)
 	}
-	statsBeforeErr := store2.GroupCommitStats()
-	if err := store2.commitResolveAtomically(
+	syncsBeforeErr := parseSyncCount(db2)
+	err = store2.commitResolveAtomically(
 		[]intentKVOp{{key: recKey2, val: rawRec2}},
 		10,
-		[]mvcc.Mutation{{Key: []byte("k"), Value: []byte("v")}, {Key: []byte("k"), Value: []byte("v")}}, // duplicate key triggers mvcc.ErrDuplicateKey
+		[]mvcc.Mutation{{Key: []byte("k"), Value: []byte("v")}, {Key: []byte("k"), Value: []byte("v")}},
 		[]intentKVOp{{key: EncodeIntentKey([]byte("k")), del: true}},
-	); err == nil {
-		t.Fatalf("expected duplicate-key MVCC error, got nil")
+	)
+	if !errors.Is(err, mvcc.ErrDuplicateKey) {
+		t.Fatalf("expected mvcc.ErrDuplicateKey, got %v", err)
 	}
-	statsAfterErr := store2.GroupCommitStats()
-	if statsAfterErr.RawWaves <= statsBeforeErr.RawWaves {
-		t.Fatalf("expected fallback durable sync of preOps on MVCC error, waves before=%d after=%d", statsBeforeErr.RawWaves, statsAfterErr.RawWaves)
+	if _, found, gerr := store2.getTxnRecordRaw(anchorKey2, tid2); gerr != nil || found {
+		t.Fatalf("spurious COMMITTED anchor persisted after MVCC validation failure: found=%v err=%v", found, gerr)
+	}
+	if parseSyncCount(db2) != syncsBeforeErr {
+		t.Fatalf("unexpected WAL sync on rejected MVCC batch: before=%d after=%d", syncsBeforeErr, parseSyncCount(db2))
+	}
+}
+
+type blockingResolveRPC struct {
+	ShardRPC
+	inFlight    atomic.Int64
+	maxInFlight atomic.Int64
+	gate        chan struct{}
+}
+
+func (b *blockingResolveRPC) ResolveIntentBatch(ctx context.Context, shardID string, txnID TxnID, state TxnState, commitTS hlc.Timestamp, keys [][]byte) error {
+	cur := b.inFlight.Add(1)
+	for {
+		prev := b.maxInFlight.Load()
+		if cur <= prev || b.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer b.inFlight.Add(-1)
+	select {
+	case <-b.gate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return b.ShardRPC.ResolveIntentBatch(ctx, shardID, txnID, state, commitTS, keys)
+}
+
+func TestTxnCoordinator_AsyncResolveFanoutBounded(t *testing.T) {
+	clk, err := hlc.NewClock(hlc.Config{})
+	if err != nil {
+		t.Fatalf("hlc.NewClock: %v", err)
+	}
+	_, _, router := buildMultiRangeTestCluster(t, nil, [][]byte{[]byte("c"), []byte("f"), []byte("i"), []byte("l")}, clk)
+	rpc := &blockingResolveRPC{ShardRPC: router, gate: make(chan struct{})}
+
+	const workers = 2
+	coord, err := NewTxnCoordinator(CoordinatorConfig{
+		RPC:                 rpc,
+		Clock:               clk,
+		AsyncResolveWorkers: workers,
+	})
+	if err != nil {
+		t.Fatalf("NewTxnCoordinator: %v", err)
+	}
+	defer coord.Close()
+
+	// Enqueue 4 multi-shard tasks spanning 5 shards each; concurrent in-flight
+	// ResolveIntentBatch RPCs across all workers must stay <= 2*workers (workers
+	// inline + resolveRPCSem permits).
+	for i := 0; i < 4; i++ {
+		coord.enqueueAsyncResolve(asyncResolveTask{
+			txnID:    makeTestTxnID(uint64(1000 + i)),
+			commitTS: clk.Now(),
+			state:    TxnCommitted,
+			keys:     [][]byte{[]byte("a1"), []byte("d1"), []byte("g1"), []byte("j1"), []byte("n1")},
+		})
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for rpc.inFlight.Load() < workers && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	close(rpc.gate)
+	coord.Close()
+	if got := rpc.maxInFlight.Load(); got > 2*workers {
+		t.Fatalf("max concurrent ResolveIntentBatch RPCs = %d, want <= %d", got, 2*workers)
 	}
 }
