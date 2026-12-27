@@ -1007,6 +1007,12 @@ func (h *PartitionHost) FreezeForMergeWithExpectation(
 		curWM.Epoch = sealedEpoch
 	}
 
+	var preservedOrigin *SplitOriginInfo
+	if existingMeta, hasMeta, merr := ReadLocalRangeMeta(h.db, h.partitionID); merr == nil && hasMeta && existingMeta.SplitOrigin != nil {
+		cp := *existingMeta.SplitOrigin
+		preservedOrigin = &cp
+	}
+
 	st := h.loadRangeState()
 	frozen := FrozenMergeState{
 		LeftPartitionID:  leftPartitionID,
@@ -1020,6 +1026,7 @@ func (h *PartitionHost) FreezeForMergeWithExpectation(
 		RangeEpoch:     st.epoch, // Keep current epoch; do NOT publish uncommitted N+1!
 		Retired:        true,
 		FrozenForMerge: &frozen,
+		SplitOrigin:    preservedOrigin,
 	}
 	metaRaw, err := json.Marshal(meta)
 	if err != nil {
@@ -1604,11 +1611,21 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 		RangeEpoch:  p.NextRangeEpoch,
 	}
 	mergedPtr := mergedDesc.clone()
-	var frozenState *FrozenMergeState
-	if existingRightMeta, hasRightMeta, rerr := ReadLocalRangeMeta(h.db, p.RightPartitionID); rerr == nil && hasRightMeta && existingRightMeta.FrozenForMerge != nil {
-		cp := *existingRightMeta.FrozenForMerge
-		frozenState = &cp
-	} else {
+	var (
+		frozenState        *FrozenMergeState
+		preservedRightOrig *SplitOriginInfo
+	)
+	if existingRightMeta, hasRightMeta, rerr := ReadLocalRangeMeta(h.db, p.RightPartitionID); rerr == nil && hasRightMeta {
+		if existingRightMeta.FrozenForMerge != nil {
+			cp := *existingRightMeta.FrozenForMerge
+			frozenState = &cp
+		}
+		if existingRightMeta.SplitOrigin != nil {
+			cp := *existingRightMeta.SplitOrigin
+			preservedRightOrig = &cp
+		}
+	}
+	if frozenState == nil {
 		frozenState = &FrozenMergeState{
 			LeftPartitionID:  h.partitionID,
 			LeftRangeID:      parseRangeIDFromPartitionID(h.partitionID),
@@ -1626,6 +1643,7 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 		Retired:        true,
 		FrozenForMerge: frozenState,
 		MergedInto:     &mergedPtr,
+		SplitOrigin:    preservedRightOrig,
 	}
 	rightMetaRaw, err := json.Marshal(rightMeta)
 	if err != nil {

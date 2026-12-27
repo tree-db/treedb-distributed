@@ -238,6 +238,19 @@ func TestMultiRange_RangeScopedSessionTokensAcrossSplit(t *testing.T) {
 	c.waitRangeCount(2)
 	c.waitRangeLeader(1)
 
+	// While range 4 ["kv/t", "") is still active and its intermediate split
+	// parent (range 2) has been retired via merge into range 1, traversing
+	// range 4 -> retired range 2 -> range 1 must STILL validate the original
+	// pre-first-split range-1 session token!
+	resp, body = getSession(
+		fmt.Sprintf("%s/kv/z1?consistency=session&range_id=1&min_epoch=%s&min_index=%s", leader.HTTPURL(), epZ, idxZ),
+		nil,
+	)
+	if resp.StatusCode != http.StatusOK || string(body) != "vz1" || resp.Header.Get("X-TreeDB-Range-ID") != "4" {
+		t.Fatalf("post-parent-retire range-4 multi-hop lineage read status=%d body=%q rid=%q, want 200 \"vz1\" rid=4",
+			resp.StatusCode, string(body), resp.Header.Get("X-TreeDB-Range-ID"))
+	}
+
 	doMerge(1, 4)
 	c.waitRangeCount(1)
 	c.waitRangeLeader(1)
