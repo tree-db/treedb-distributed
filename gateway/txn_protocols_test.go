@@ -1575,5 +1575,35 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 		if res := c.SimpleQuery(`DELETE FROM self_fk WHERE id = 1`); res.err != nil {
 			t.Fatalf("expected DELETE self-referencing row 1 to succeed with no other child, got: %v", res.err)
 		}
+
+		// 20. Self-referencing FK UPDATE validates prospective newRow (not old persisted row).
+		if res := c.SimpleQuery(`INSERT INTO self_fk (id, parent_id) VALUES (1, NULL)`); res.err != nil {
+			t.Fatalf("INSERT self_fk (1, NULL): %v", res.err)
+		}
+		if res := c.SimpleQuery(`UPDATE self_fk SET id = 2, parent_id = 1 WHERE id = 1`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for UPDATE (1, NULL) -> (2, 1), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`UPDATE self_fk SET parent_id = 1 WHERE id = 1`); res.err != nil {
+			t.Fatalf("expected UPDATE (1, NULL) -> (1, 1) to succeed, got: %v", res.err)
+		}
+		if res := c.SimpleQuery(`UPDATE self_fk SET id = 2, parent_id = 1 WHERE id = 1`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 for UPDATE (1, 1) -> (2, 1), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`UPDATE self_fk SET id = 2, parent_id = 2 WHERE id = 1`); res.err != nil {
+			t.Fatalf("expected UPDATE (1, 1) -> (2, 2) to succeed, got: %v", res.err)
+		}
+
+		// 21. Undeclared columns in INSERT, UPDATE, DELETE, and SELECT WHERE return 42703.
+		for _, badQ := range []string{
+			`INSERT INTO dflt_items (id, vlaue) VALUES ('x', 'y')`,
+			`UPDATE dflt_items SET vlaue = 'x' WHERE id = 'a'`,
+			`UPDATE dflt_items SET status = 'x' WHERE vlaue = 'a'`,
+			`DELETE FROM dflt_items WHERE vlaue = 'a'`,
+			`SELECT id FROM dflt_items WHERE vlaue = 'a'`,
+		} {
+			if res := c.SimpleQuery(badQ); res.err == nil || !strings.Contains(res.err.Error(), "42703") {
+				t.Fatalf("expected 42703 for %q, got: %+v", badQ, res)
+			}
+		}
 	})
 }

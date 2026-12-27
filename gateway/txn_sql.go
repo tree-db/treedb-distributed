@@ -694,13 +694,13 @@ func (c *distributedSQLConn) QueryContext(ctx context.Context, query string, arg
 		}
 	}
 	for _, term := range sel.orderBy {
-		if !slices.ContainsFunc(def.Columns, func(col string) bool {
-			return strings.EqualFold(col, term.col)
-		}) {
-			return nil, &tdbsql.SQLStateError{
-				Code:    "42703",
-				Message: fmt.Sprintf("column %q does not exist", term.col),
-			}
+		if err := requireTableColumn(def, term.col); err != nil {
+			return nil, err
+		}
+	}
+	if sel.whereCol != "" {
+		if err := requireTableColumn(def, sel.whereCol); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1043,6 +1043,11 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 	if len(cols) != len(vals) {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateSyntaxError, Message: "INSERT column/value count mismatch"}
 	}
+	for _, col := range cols {
+		if err := requireTableColumn(def, col); err != nil {
+			return 0, err
+		}
+	}
 	pkLower := strings.ToLower(def.PKCol)
 	row := make(map[string]*string, len(cols))
 	for i, col := range cols {
@@ -1162,6 +1167,16 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 	}
 	if !ok {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateUndefinedTable, Message: fmt.Sprintf("relation %q does not exist", table)}
+	}
+	if whereCol != "" {
+		if err := requireTableColumn(def, whereCol); err != nil {
+			return 0, err
+		}
+	}
+	for k := range sets {
+		if err := requireTableColumn(def, k); err != nil {
+			return 0, err
+		}
 	}
 	if whereCol == "" || !strings.EqualFold(whereCol, def.PKCol) {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateFeatureNotSupported, Message: "UPDATE requires WHERE <pk> = <val>"}
@@ -1332,6 +1347,11 @@ func (c *distributedSQLConn) execDelete(ctx context.Context, tx *txn.Coordinator
 	}
 	if !ok {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateUndefinedTable, Message: fmt.Sprintf("relation %q does not exist", table)}
+	}
+	if whereCol != "" {
+		if err := requireTableColumn(def, whereCol); err != nil {
+			return 0, err
+		}
 	}
 	if whereCol == "" || !strings.EqualFold(whereCol, def.PKCol) {
 		return 0, &tdbsql.SQLStateError{Code: pgwire.SQLStateFeatureNotSupported, Message: "DELETE requires WHERE <pk> = <val>"}
@@ -1700,6 +1720,18 @@ func parseNumericRank(raw string) (*big.Rat, int) {
 	return nil, 3
 }
 
+func requireTableColumn(def *sqlTableDef, col string) error {
+	if def != nil && slices.ContainsFunc(def.Columns, func(c string) bool {
+		return strings.EqualFold(c, col)
+	}) {
+		return nil
+	}
+	return &tdbsql.SQLStateError{
+		Code:    "42703",
+		Message: fmt.Sprintf("column %q of relation %q does not exist", col, def.Name),
+	}
+}
+
 func sqlColType(def *sqlTableDef, colLower string) string {
 	if def == nil || def.ColumnTypes == nil {
 		return ""
@@ -1968,34 +2000,13 @@ func (c *distributedSQLConn) enforceNoReferencingChildren(ctx context.Context, t
 				return cerr
 			}
 			for _, ce := range childRows {
-				if isSelfTable && len(selfRowKey) > 0 && bytes.Equal(ce.Key, selfRowKey) {
-					if isDelete {
-						continue
-					}
-					stillRefsOld := true
-					for i, cc := range fk.Columns {
-						ccLower := strings.ToLower(cc)
-						nPtr, nPresent := newRow[ccLower]
-						if !nPresent || nPtr == nil {
-							stillRefsOld = false
-							break
-						}
-						rcLower := strings.ToLower(refCols[i])
-						eq, eqErr := sqlValuesEqualTyped(rcLower, sqlColType(parentDef, rcLower), *nPtr, oldVals[i])
-						if eqErr != nil {
-							return eqErr
-						}
-						if !eq {
-							stillRefsOld = false
-							break
-						}
-					}
-					if !stillRefsOld {
-						continue
-					}
-				}
 				var cRow map[string]*string
-				if uerr := json.Unmarshal(ce.Value, &cRow); uerr != nil {
+				if isSelfTable && len(selfRowKey) > 0 && bytes.Equal(ce.Key, selfRowKey) {
+					if isDelete || newRow == nil {
+						continue
+					}
+					cRow = newRow
+				} else if uerr := json.Unmarshal(ce.Value, &cRow); uerr != nil {
 					return uerr
 				}
 				match := true
