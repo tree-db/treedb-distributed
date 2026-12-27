@@ -116,14 +116,16 @@ type SplitBarrierPayload struct {
 // lagging followers fail closed with ErrRightRangeNotDrained until R_right has
 // drained all committed records into SharedDB before R_left expands over [B, C).
 type MergeBarrierPayload struct {
-	LeftPartitionID  string `json:"left_partition_id"`
-	RightPartitionID string `json:"right_partition_id"`
-	RightRangeID     uint64 `json:"right_range_id"`
-	RightStartKey    []byte `json:"right_start_key"`
-	RightEndKey      []byte `json:"right_end_key,omitempty"`
-	RightSealedEpoch uint64 `json:"right_sealed_epoch,omitempty"`
-	RightSealedIndex uint64 `json:"right_sealed_index,omitempty"`
-	NextRangeEpoch   uint64 `json:"next_range_epoch"`
+	LeftPartitionID       string `json:"left_partition_id"`
+	RightPartitionID      string `json:"right_partition_id"`
+	RightRangeID          uint64 `json:"right_range_id"`
+	RightStartKey         []byte `json:"right_start_key"`
+	RightEndKey           []byte `json:"right_end_key,omitempty"`
+	RightSealedEpoch      uint64 `json:"right_sealed_epoch,omitempty"`
+	RightSealedIndex      uint64 `json:"right_sealed_index,omitempty"`
+	RightReadFenceWall    int64  `json:"right_read_fence_wall,omitempty"`
+	RightReadFenceLogical uint32 `json:"right_read_fence_logical,omitempty"`
+	NextRangeEpoch        uint64 `json:"next_range_epoch"`
 }
 
 // FrozenMergeState is persisted on R_right when FreezeForMerge seals and drains
@@ -551,6 +553,10 @@ func (h *PartitionHost) applyRestoredLocalRangeMeta(m *LocalRangeMeta) {
 		}
 	}
 	h.rangeState.Store(next)
+	if m.LastMerge != nil && h.onBeforeMergePublish != nil &&
+		(m.LastMerge.RightReadFenceWall > 0 || m.LastMerge.RightReadFenceLogical > 0) {
+		h.onBeforeMergePublish(h.partitionID, m.LastMerge.RightPartitionID, m.LastMerge.RightReadFenceWall, m.LastMerge.RightReadFenceLogical)
+	}
 }
 
 // LocalRangeMeta returns the persisted local structural metadata for this host.
@@ -1613,6 +1619,12 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 	h.applier = newApplier
 	h.applierOpts = newApplierOpts
 	h.rangeBounds = mergedBounds.Clone()
+	// Install any carried right-range read fence BEFORE publishing expanded
+	// bounds so no write to the absorbed key span can slip in below R_right's
+	// pre-merge read timestamps.
+	if h.onBeforeMergePublish != nil {
+		h.onBeforeMergePublish(h.partitionID, p.RightPartitionID, p.RightReadFenceWall, p.RightReadFenceLogical)
+	}
 	// Publish expanded bounds, new epoch, hint, and pending state BEFORE
 	// releasing dbMu so readers observing the merge barrier watermark also
 	// observe the updated ownership state together.

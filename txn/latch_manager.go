@@ -12,8 +12,12 @@ import (
 const numLatchStripes = 256
 
 type latchStripe struct {
-	mu dst.RWMutex
-	_  [64]byte // cache-line isolation across stripes
+	mu             dst.Mutex
+	cond           *dst.Cond
+	readers        int32
+	writer         bool
+	waitingWriters int32
+	_              [32]byte // cache-line isolation across stripes
 }
 
 type activeSpan struct {
@@ -39,6 +43,9 @@ type LatchManager struct {
 func NewLatchManager(world *dst.World) *LatchManager {
 	w := dst.Or(world)
 	lm := &LatchManager{world: w}
+	for i := range lm.stripes {
+		lm.stripes[i].cond = dst.NewCond(&lm.stripes[i].mu)
+	}
 	lm.spanCond = dst.NewCond(&lm.spanMu)
 	return lm
 }
@@ -82,20 +89,81 @@ func (g *LatchGuard) Release() {
 	}
 }
 
-func (lm *LatchManager) lockStripe(s uint8, write bool) {
+func (lm *LatchManager) lockStripe(ctx context.Context, s uint8, write bool) error {
+	st := &lm.stripes[s]
+	st.mu.Lock()
 	if write {
-		lm.stripes[s].mu.Lock()
+		if !st.writer && st.readers == 0 {
+			st.writer = true
+			st.mu.Unlock()
+			return nil
+		}
 	} else {
-		lm.stripes[s].mu.RLock()
+		if !st.writer && st.waitingWriters == 0 {
+			st.readers++
+			st.mu.Unlock()
+			return nil
+		}
 	}
+
+	if ctx != nil && ctx.Done() != nil && ctx.Err() != nil {
+		st.mu.Unlock()
+		return ctx.Err()
+	}
+
+	if write {
+		st.waitingWriters++
+	}
+	var stop func() bool
+	if ctx != nil && ctx.Done() != nil {
+		stop = dst.AfterDone(ctx, func() {
+			st.mu.Lock()
+			st.cond.Broadcast()
+			st.mu.Unlock()
+		})
+	}
+	for (write && (st.writer || st.readers > 0)) || (!write && (st.writer || st.waitingWriters > 0)) {
+		if ctx != nil && ctx.Done() != nil && ctx.Err() != nil {
+			if write {
+				st.waitingWriters--
+				if st.waitingWriters == 0 && !st.writer {
+					st.cond.Broadcast()
+				}
+			}
+			st.mu.Unlock()
+			if stop != nil {
+				stop()
+			}
+			return ctx.Err()
+		}
+		st.cond.Wait()
+	}
+	if write {
+		st.waitingWriters--
+		st.writer = true
+	} else {
+		st.readers++
+	}
+	st.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	return nil
 }
 
 func (lm *LatchManager) unlockStripe(s uint8, write bool) {
+	st := &lm.stripes[s]
+	st.mu.Lock()
 	if write {
-		lm.stripes[s].mu.Unlock()
+		st.writer = false
+		st.cond.Broadcast()
 	} else {
-		lm.stripes[s].mu.RUnlock()
+		st.readers--
+		if st.readers == 0 {
+			st.cond.Broadcast()
+		}
 	}
+	st.mu.Unlock()
 }
 
 // AcquirePoint acquires a shared or exclusive point latch on key's stripe.
@@ -105,7 +173,9 @@ func (lm *LatchManager) AcquirePoint(ctx context.Context, key []byte, write bool
 	}
 	s := hashLatchKey(key)
 	for {
-		lm.lockStripe(s, write)
+		if err := lm.lockStripe(ctx, s, write); err != nil {
+			return LatchGuard{}, err
+		}
 		if lm.activeSpans.Load() == 0 {
 			return LatchGuard{lm: lm, inline: [4]uint8{s}, n: 1, write: write}, nil
 		}
@@ -148,8 +218,20 @@ func (lm *LatchManager) AcquirePoints(ctx context.Context, keys [][]byte, write 
 		}
 	}
 	for {
+		acquired := 0
+		var lockErr error
 		for _, s := range stripes {
-			lm.lockStripe(s, write)
+			if err := lm.lockStripe(ctx, s, write); err != nil {
+				lockErr = err
+				break
+			}
+			acquired++
+		}
+		if lockErr != nil {
+			for i := acquired - 1; i >= 0; i-- {
+				lm.unlockStripe(stripes[i], write)
+			}
+			return LatchGuard{}, lockErr
 		}
 		if lm.activeSpans.Load() == 0 {
 			return lm.makeMultiGuard(stripes, write), nil
@@ -199,7 +281,10 @@ func (lm *LatchManager) AcquireSpan(ctx context.Context, start, end []byte, writ
 	lm.spanMu.Unlock()
 
 	for i := range lm.stripes {
-		lm.lockStripe(uint8(i), write)
+		if err := lm.lockStripe(ctx, uint8(i), write); err != nil {
+			lm.releaseSpan(id)
+			return LatchGuard{}, err
+		}
 		lm.unlockStripe(uint8(i), write)
 	}
 	return LatchGuard{lm: lm, spanID: id, write: write}, nil
