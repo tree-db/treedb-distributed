@@ -4,6 +4,7 @@ import (
 	"context"
 	stdsql "database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -914,4 +915,491 @@ func TestRangeRouter_SubmitKey_FastLocalSplitRecovery_SimulatedClock(t *testing.
 			t.Fatalf("simulated SubmitKey stalled %v waiting for LocalHost(R_right) (want < 2ms)", elapsed)
 		}
 	})
+}
+
+type splitDuringBarrierLoglet struct {
+	*gwMemLoglet
+	onBarrier func()
+	once      sync.Once
+}
+
+func (l *splitDuringBarrierLoglet) LinearizableWatermark(ctx context.Context) (replication.Watermark, error) {
+	wm, err := l.gwMemLoglet.LinearizableWatermark(ctx)
+	l.once.Do(func() {
+		if l.onBarrier != nil {
+			l.onBarrier()
+		}
+	})
+	return wm, err
+}
+
+func TestRangeRouter_ReadKey_RevalidatesOwnershipAfterBarrier(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	provider := newRangeGatewayHostProvider(t)
+	defer provider.CloseAll()
+
+	dir, err := rangedir.NewDirectory(controlplane.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	initDesc, _, err := dir.BootstrapInitialRange(ctx, rangedir.RangeDescriptor{
+		RangeID:           1,
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1},
+		LeaseholderNodeID: 1,
+		Tier:              virtuallog.TierHotSafekeeper,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+
+	var splitHook func()
+	r1Loglet := &splitDuringBarrierLoglet{
+		gwMemLoglet: newGWMemLoglet(initDesc.PartitionID(), 1),
+		onBarrier: func() {
+			if splitHook != nil {
+				splitHook()
+			}
+		},
+	}
+	boundsR1 := replication.RangeBounds{StartKey: initDesc.StartKey, EndKey: initDesc.EndKey}
+	hostR1, err := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+		PartitionID: initDesc.PartitionID(),
+		OwnerID:     "gw-node-1",
+		SharedDB:    provider.db,
+		RangeBounds: &boundsR1,
+		RangeEpoch:  initDesc.RangeEpoch,
+		Loglet:      r1Loglet,
+		ApplyFunc:   provider.applyFunc(),
+	})
+	if err != nil {
+		t.Fatalf("OpenPartitionHost(R1): %v", err)
+	}
+	provider.mu.Lock()
+	provider.hosts[initDesc.PartitionID()] = hostR1
+	provider.byID[initDesc.RangeID] = hostR1
+	provider.mu.Unlock()
+
+	cache := rangedir.NewRangeCache(dir)
+	if err := cache.Refresh(ctx); err != nil {
+		t.Fatalf("cache.Refresh: %v", err)
+	}
+
+	// Prepare R2 host ahead of time so the barrier hook can atomically publish
+	// the split [R1("", "m")@2, R2("m", +inf)@2] mid-read-barrier.
+	var hookErr error
+	splitHook = func() {
+		_, splitRight, _, serr := dir.CommitSplitDescriptors(ctx, initDesc.RangeID, initDesc.RangeEpoch, []byte("m"), 2)
+		if serr != nil {
+			hookErr = serr
+			return
+		}
+		if _, perr := hostR1.ProposeSplitBarrier(ctx, virtuallog.SplitBarrierPayload{
+			ParentPartitionID: initDesc.PartitionID(),
+			NewPartitionID:    splitRight.PartitionID(),
+			NewRangeID:        uint64(splitRight.RangeID),
+			SplitKey:          []byte("m"),
+			NextRangeEpoch:    splitRight.RangeEpoch,
+		}); perr != nil {
+			hookErr = perr
+			return
+		}
+		boundsR2 := replication.RangeBounds{StartKey: splitRight.StartKey, EndKey: splitRight.EndKey}
+		hostR2, oerr := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID: splitRight.PartitionID(),
+			OwnerID:     "gw-node-1",
+			SharedDB:    provider.db,
+			RangeBounds: &boundsR2,
+			RangeEpoch:  splitRight.RangeEpoch,
+			Loglet:      newGWMemLoglet(splitRight.PartitionID(), 1),
+			ApplyFunc:   provider.applyFunc(),
+		})
+		if oerr != nil {
+			hookErr = oerr
+			return
+		}
+		provider.mu.Lock()
+		provider.hosts[splitRight.PartitionID()] = hostR2
+		provider.byID[splitRight.RangeID] = hostR2
+		provider.mu.Unlock()
+	}
+
+	rr, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
+		Cache:    cache,
+		Provider: provider,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeRouter: %v", err)
+	}
+
+	var calls int
+	gotDesc, err := rr.ReadKeyWithWatermark(ctx, []byte("z"), virtuallog.ReadOptions{Consistency: virtuallog.ReadLinearizable}, func(_ *treedb.DB, _ replication.Watermark) error {
+		calls++
+		return nil
+	})
+	if hookErr != nil {
+		t.Fatalf("split hook failed: %v", hookErr)
+	}
+	if err != nil {
+		t.Fatalf("ReadKeyWithWatermark: %v", err)
+	}
+	if gotDesc.RangeID != 2 || gotDesc.RangeEpoch != 2 {
+		t.Fatalf("ReadKeyWithWatermark returned range=%d epoch=%d, want range=2 epoch=2", gotDesc.RangeID, gotDesc.RangeEpoch)
+	}
+	if calls != 1 {
+		t.Fatalf("callback invoked %d times, want 1 (stale pre-split callback must be skipped)", calls)
+	}
+}
+
+func TestExtractPayloadRoutingKey_SQLTableLevelOrdering(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	dir, err := rangedir.NewDirectory(controlplane.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	initDesc, _, err := dir.BootstrapInitialRange(ctx, rangedir.RangeDescriptor{
+		RangeID:           1,
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1},
+		LeaseholderNodeID: 1,
+		Tier:              virtuallog.TierHotSafekeeper,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+	// Split at "m": literal 'a' would land on range 1 while table "orders" lands on range 2.
+	if _, _, _, err := dir.CommitSplitDescriptors(ctx, initDesc.RangeID, initDesc.RangeEpoch, []byte("m"), 2); err != nil {
+		t.Fatalf("CommitSplitDescriptors: %v", err)
+	}
+	cache := rangedir.NewRangeCache(dir)
+	if err := cache.Refresh(ctx); err != nil {
+		t.Fatalf("cache.Refresh: %v", err)
+	}
+
+	queries := []string{
+		`CREATE TABLE orders (id TEXT PRIMARY KEY, v TEXT)`,
+		`CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, v TEXT)`,
+		`INSERT INTO orders (id, v) VALUES ('a', 'val')`,
+		`INSERT INTO orders (id, v) VALUES ('a', 'val') ON CONFLICT (id) DO UPDATE SET v = 'b'`,
+		`UPDATE orders SET v = 'b' WHERE id = 'a'`,
+		`DELETE FROM orders WHERE id = 'a'`,
+		`SELECT id, v FROM orders WHERE id = 'a'`,
+		`CREATE INDEX idx_orders_v ON orders(v)`,
+		`CREATE INDEX IF NOT EXISTS idx_orders_v ON orders (v)`,
+		`CREATE UNIQUE INDEX uq_orders_v ON orders (v)`,
+		`DROP TABLE IF EXISTS orders`,
+	}
+	for _, q := range queries {
+		body, err := json.Marshal(struct {
+			Query string `json:"query"`
+		}{Query: q})
+		if err != nil {
+			t.Fatalf("marshal %q: %v", q, err)
+		}
+		payload := append([]byte{'G', 2}, body...)
+		rk, ok := gateway.ExtractPayloadRoutingKey(payload)
+		if !ok || string(rk) != "orders" {
+			t.Fatalf("ExtractPayloadRoutingKey(%q) = (%q, %v), want (\"orders\", true)", q, string(rk), ok)
+		}
+		desc, err := cache.Resolve(ctx, rk)
+		if err != nil {
+			t.Fatalf("cache.Resolve(%q): %v", string(rk), err)
+		}
+		if desc.RangeID != 2 {
+			t.Fatalf("query %q resolved to range %d, want range 2 (common orders WAL)", q, desc.RangeID)
+		}
+	}
+
+	// Non-table statement still falls back to literal routing key.
+	litPayload := append([]byte{'G', 2}, []byte(`{"query":"SELECT 'a'"}`)...)
+	if rk, ok := gateway.ExtractPayloadRoutingKey(litPayload); !ok || string(rk) != "a" {
+		t.Fatalf("literal fallback = (%q, %v), want (\"a\", true)", string(rk), ok)
+	}
+
+	// Fake table clauses inside SQL comments or single-quoted string literals MUST be ignored.
+	commentAndLitQueries := []string{
+		`SELECT /* FROM alpha */ * FROM zeta`,
+		"SELECT -- FROM alpha\n* FROM zeta",
+		`SELECT 'FROM alpha' FROM zeta`,
+		`SELECT 'it''s FROM alpha' FROM zeta`,
+		`SELECT * FROM "zeta" WHERE note = 'FROM alpha'`,
+	}
+	for _, q := range commentAndLitQueries {
+		body, err := json.Marshal(struct {
+			Query string `json:"query"`
+		}{Query: q})
+		if err != nil {
+			t.Fatalf("marshal %q: %v", q, err)
+		}
+		payload := append([]byte{'G', 2}, body...)
+		rk, ok := gateway.ExtractPayloadRoutingKey(payload)
+		if !ok || string(rk) != "zeta" {
+			t.Fatalf("ExtractPayloadRoutingKey(%q) = (%q, %v), want (\"zeta\", true)", q, string(rk), ok)
+		}
+	}
+}
+
+type capturingNativeSubmitter struct {
+	mu      sync.Mutex
+	mgr     *collections.CollectionManager
+	entries [][]byte
+}
+
+func (s *capturingNativeSubmitter) ClusterAdmissionStatus(context.Context) (nativewire.ClusterAdmissionStatus, error) {
+	return nativewire.ClusterLeaderAdmission(), nil
+}
+
+func (s *capturingNativeSubmitter) SubmitCommandEntryV1(ctx context.Context, entry []byte, meta nativewire.ClusterRequestMetadata) (nativewire.ClusterSubmitResult, error) {
+	cp := append([]byte(nil), entry...)
+	s.mu.Lock()
+	s.entries = append(s.entries, cp)
+	s.mu.Unlock()
+	return nativewire.ApplyClusterCommandEntryV1(ctx, s.mgr, entry, meta)
+}
+
+func wrapNativeGatewayPayloadForTest(entry []byte) []byte {
+	buf := make([]byte, 8+len(entry))
+	buf[0] = 'G'
+	buf[1] = 1
+	binary.BigEndian.PutUint32(buf[4:8], uint32(len(entry)))
+	copy(buf[8:], entry)
+	return buf
+}
+
+func TestExtractPayloadRoutingKey_NativeCollectionStability(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	provider := newRangeGatewayHostProvider(t)
+	defer provider.CloseAll()
+
+	capSub := &capturingNativeSubmitter{mgr: provider.CollectionManager()}
+	srv := nativewire.NewServer(nativewire.ServerOptions{
+		Collections:      provider.CollectionManager(),
+		Backend:          provider.CollectionBackend(),
+		ClusterSubmitter: capSub,
+	})
+	defer func() { _ = srv.Close() }()
+
+	client, cleanup, err := nativewire.NewInProcessClient(ctx, srv)
+	if err != nil {
+		t.Fatalf("NewInProcessClient: %v", err)
+	}
+	defer cleanup()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+
+	createCtx := nativewire.WithIdempotencyKey(ctx, []byte("a"))
+	if _, err := client.CreateCollection(createCtx, collections.CollectionMeta{
+		Name:    "events",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection(events): %v", err)
+	}
+
+	doc, err := bson.Marshal(bson.D{{Key: "_id", Value: "e1"}, {Key: "n", Value: int64(1)}})
+	if err != nil {
+		t.Fatalf("marshal doc: %v", err)
+	}
+	insCtx := nativewire.WithIdempotencyKey(ctx, []byte("z"))
+	if _, err := client.InsertBatch(insCtx, "events", collections.DocumentFormatBSON, [][]byte{[]byte("e1")}, [][]byte{doc}, nativewire.AckRaftCommitted); err != nil {
+		t.Fatalf("InsertBatch(events): %v", err)
+	}
+
+	capSub.mu.Lock()
+	entries := append([][]byte(nil), capSub.entries...)
+	capSub.mu.Unlock()
+	if len(entries) != 2 {
+		t.Fatalf("captured %d native entries, want 2", len(entries))
+	}
+
+	dir, err := rangedir.NewDirectory(controlplane.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	initDesc, _, err := dir.BootstrapInitialRange(ctx, rangedir.RangeDescriptor{
+		RangeID:           1,
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1},
+		LeaseholderNodeID: 1,
+		Tier:              virtuallog.TierHotSafekeeper,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+	// Split at "events/m": if idemKey were appended, idemKey="a" would land on
+	// range 1 while idemKey="z" would land on range 2!
+	if _, _, _, err := dir.CommitSplitDescriptors(ctx, initDesc.RangeID, initDesc.RangeEpoch, []byte("events/m"), 2); err != nil {
+		t.Fatalf("CommitSplitDescriptors: %v", err)
+	}
+	cache := rangedir.NewRangeCache(dir)
+	if err := cache.Refresh(ctx); err != nil {
+		t.Fatalf("cache.Refresh: %v", err)
+	}
+
+	var firstRange rangedir.RangeID
+	for i, entry := range entries {
+		rk, ok := gateway.ExtractPayloadRoutingKey(wrapNativeGatewayPayloadForTest(entry))
+		if !ok || string(rk) != "events" {
+			t.Fatalf("entry[%d] routing key = (%q, %v), want (\"events\", true)", i, string(rk), ok)
+		}
+		desc, err := cache.Resolve(ctx, rk)
+		if err != nil {
+			t.Fatalf("cache.Resolve(%q): %v", string(rk), err)
+		}
+		if i == 0 {
+			firstRange = desc.RangeID
+		} else if desc.RangeID != firstRange {
+			t.Fatalf("entry[%d] routed to range %d, want same range %d as entry[0]", i, desc.RangeID, firstRange)
+		}
+	}
+}
+
+type countingBarrierLoglet struct {
+	*gwMemLoglet
+	calls atomic.Int32
+	errMu sync.Mutex
+	err   error
+}
+
+func (l *countingBarrierLoglet) setErr(err error) {
+	l.errMu.Lock()
+	l.err = err
+	l.errMu.Unlock()
+}
+
+func (l *countingBarrierLoglet) LinearizableWatermark(ctx context.Context) (replication.Watermark, error) {
+	l.calls.Add(1)
+	l.errMu.Lock()
+	injected := l.err
+	l.errMu.Unlock()
+	if injected != nil {
+		return replication.Watermark{}, injected
+	}
+	return l.gwMemLoglet.LinearizableWatermark(ctx)
+}
+
+func TestRangeRouter_CoordinateRead_FencesAllActiveRanges(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	provider := newRangeGatewayHostProvider(t)
+	defer provider.CloseAll()
+
+	dir, err := rangedir.NewDirectory(controlplane.NewMemoryStore())
+	if err != nil {
+		t.Fatalf("NewDirectory: %v", err)
+	}
+	initDesc, _, err := dir.BootstrapInitialRange(ctx, rangedir.RangeDescriptor{
+		RangeID:           1,
+		RangeEpoch:        1,
+		ConsensusEpoch:    1,
+		Voters:            []uint64{1},
+		LeaseholderNodeID: 1,
+		Tier:              virtuallog.TierHotSafekeeper,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapInitialRange: %v", err)
+	}
+	leftDesc, rightDesc, _, err := dir.CommitSplitDescriptors(ctx, initDesc.RangeID, initDesc.RangeEpoch, []byte("m"), 2)
+	if err != nil {
+		t.Fatalf("CommitSplitDescriptors: %v", err)
+	}
+
+	r1Loglet := &countingBarrierLoglet{gwMemLoglet: newGWMemLoglet(leftDesc.PartitionID(), 1)}
+	r2Loglet := &countingBarrierLoglet{gwMemLoglet: newGWMemLoglet(rightDesc.PartitionID(), 1)}
+
+	mount := func(d rangedir.RangeDescriptor, ll virtuallog.Loglet) {
+		t.Helper()
+		bounds := replication.RangeBounds{StartKey: d.StartKey, EndKey: d.EndKey}
+		h, oerr := virtuallog.OpenPartitionHost(ctx, virtuallog.PartitionHostConfig{
+			PartitionID: d.PartitionID(),
+			OwnerID:     "gw-node-1",
+			SharedDB:    provider.db,
+			RangeBounds: &bounds,
+			RangeEpoch:  d.RangeEpoch,
+			Loglet:      ll,
+			ApplyFunc:   provider.applyFunc(),
+		})
+		if oerr != nil {
+			t.Fatalf("OpenPartitionHost(%s): %v", d.PartitionID(), oerr)
+		}
+		provider.mu.Lock()
+		provider.hosts[d.PartitionID()] = h
+		provider.byID[d.RangeID] = h
+		provider.mu.Unlock()
+	}
+	mount(leftDesc, r1Loglet)
+	mount(rightDesc, r2Loglet)
+
+	cache := rangedir.NewRangeCache(dir)
+	if err := cache.Refresh(ctx); err != nil {
+		t.Fatalf("cache.Refresh: %v", err)
+	}
+	rr, err := gateway.NewRangeRouter(gateway.RangeRouterConfig{
+		Cache:    cache,
+		Provider: provider,
+	})
+	if err != nil {
+		t.Fatalf("NewRangeRouter: %v", err)
+	}
+
+	// 1. Failing R2's barrier MUST fail CoordinateRead even when CommandName="a" maps to R1.
+	sentinelErr := errors.New("r2 barrier unavailable")
+	r2Loglet.setErr(sentinelErr)
+	if _, err := rr.CoordinateRead(ctx, nativewire.ClusterReadRequest{
+		Policy:      nativewire.ConsistencyLinearizable,
+		CommandName: "a",
+	}); !errors.Is(err, sentinelErr) {
+		t.Fatalf("CoordinateRead with failing R2 = %v, want %v", err, sentinelErr)
+	}
+	if r1Loglet.calls.Load() == 0 || r2Loglet.calls.Load() == 0 {
+		t.Fatalf("expected both range barriers called, got r1=%d r2=%d", r1Loglet.calls.Load(), r2Loglet.calls.Load())
+	}
+
+	// 2. When both ranges are healthy, CoordinateRead fences both and reports HasAppliedIndex=false across multiple WALs.
+	r1Loglet.calls.Store(0)
+	r2Loglet.calls.Store(0)
+	r2Loglet.setErr(nil)
+	res, err := rr.CoordinateRead(ctx, nativewire.ClusterReadRequest{
+		Policy:      nativewire.ConsistencyLinearizable,
+		CommandName: "a",
+	})
+	if err != nil {
+		t.Fatalf("CoordinateRead healthy: %v", err)
+	}
+	if r1Loglet.calls.Load() != 1 || r2Loglet.calls.Load() != 1 {
+		t.Fatalf("expected both range barriers called once, got r1=%d r2=%d", r1Loglet.calls.Load(), r2Loglet.calls.Load())
+	}
+	if res.HasAppliedIndex {
+		t.Fatalf("expected HasAppliedIndex=false across multiple ranges, got %+v", res)
+	}
+
+	// 3. Incomplete (left-only ["", "m")) cache snapshot MUST NOT succeed;
+	//    CoordinateRead refreshes to restore full coverage (or fails closed).
+	if err := cache.ReplaceAll([]rangedir.RangeDescriptor{initDesc}); err != nil {
+		t.Fatalf("cache.ReplaceAll(initDesc): %v", err)
+	}
+	if !cache.EvictAndApplyHint(initDesc, leftDesc) || len(cache.Snapshot()) != 1 {
+		t.Fatalf("expected left-only cache snapshot, got %+v", cache.Snapshot())
+	}
+	r1Loglet.calls.Store(0)
+	r2Loglet.calls.Store(0)
+	if _, err := rr.CoordinateRead(ctx, nativewire.ClusterReadRequest{
+		Policy:      nativewire.ConsistencyLinearizable,
+		CommandName: "a",
+	}); err != nil {
+		t.Fatalf("CoordinateRead after left-only snapshot refresh: %v", err)
+	}
+	if r1Loglet.calls.Load() != 1 || r2Loglet.calls.Load() != 1 {
+		t.Fatalf("expected refresh to restore full coverage before fencing, got r1=%d r2=%d", r1Loglet.calls.Load(), r2Loglet.calls.Load())
+	}
 }

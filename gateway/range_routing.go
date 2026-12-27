@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	stdsql "database/sql"
 	"database/sql/driver"
@@ -251,8 +252,11 @@ func (rr *RangeRouter) SubmitKey(
 			}
 			if isRetryableRangeErr(err) {
 				if errors.Is(err, virtuallog.ErrNotLeader) || errors.Is(err, virtuallog.ErrReadOnlyReplica) {
-					if fwdResp, fwdErr := rr.base.submitReplicated(ctx, partID, idemKey, payload, nil); fwdErr == nil {
-						return virtuallog.AppendResult{Response: fwdResp}, desc, nil
+					if fwdResp, fwdErr := rr.base.forwardSubmitToPrimaryWithRange(ctx, partID, desc.RangeEpoch, key, idemKey, payload, attempt > 0); fwdErr == nil {
+						if fwdResp.Watermark.Index > 0 {
+							_ = rr.base.catchUpLocalFollower(ctx, partID, fwdResp.Watermark)
+						}
+						return virtuallog.AppendResult{Watermark: fwdResp.Watermark, Response: fwdResp.Response}, desc, nil
 					} else {
 						lastErr = fwdErr
 					}
@@ -265,10 +269,14 @@ func (rr *RangeRouter) SubmitKey(
 		}
 
 		// Non-replica gateway (host == nil) or local follower: forward to the
-		// active primary for partID over pooled HTTP client!
-		resp, err := rr.base.submitReplicated(ctx, partID, idemKey, payload, nil)
+		// active primary for partID over pooled HTTP client while preserving
+		// expected RangeEpoch and routing key for range fencing!
+		fwdResp, err := rr.base.forwardSubmitToPrimaryWithRange(ctx, partID, desc.RangeEpoch, key, idemKey, payload, attempt > 0)
 		if err == nil {
-			return virtuallog.AppendResult{Response: resp}, desc, nil
+			if host != nil && fwdResp.Watermark.Index > 0 {
+				_ = rr.base.catchUpLocalFollower(ctx, partID, fwdResp.Watermark)
+			}
+			return virtuallog.AppendResult{Watermark: fwdResp.Watermark, Response: fwdResp.Response}, desc, nil
 		}
 		lastErr = err
 		if rr.ApplyMismatchError(desc, err) {
@@ -282,6 +290,13 @@ func (rr *RangeRouter) SubmitKey(
 		if isRetryableRangeErr(err) || isRetryableForwardError(err) {
 			sawSplitRefresh = true
 			_ = rr.cache.Refresh(ctx)
+			nextDesc, ok := rr.cache.Lookup(key)
+			sameTarget := ok && nextDesc.RangeID == desc.RangeID && nextDesc.RangeEpoch == desc.RangeEpoch
+			if sameTarget || errors.Is(err, errNoPrimaryCandidates) {
+				if serr := sleepWithWorld(ctx, rr.world, retryBackoff(attempt)); serr != nil {
+					return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, serr
+				}
+			}
 			continue
 		}
 		return virtuallog.AppendResult{}, rangedir.RangeDescriptor{}, err
@@ -300,6 +315,23 @@ func (rr *RangeRouter) ReadKey(
 	key []byte,
 	opts virtuallog.ReadOptions,
 	fn func(*treedb.DB) error,
+) (rangedir.RangeDescriptor, error) {
+	if fn == nil {
+		return rr.ReadKeyWithWatermark(ctx, key, opts, nil)
+	}
+	return rr.ReadKeyWithWatermark(ctx, key, opts, func(db *treedb.DB, _ replication.Watermark) error {
+		return fn(db)
+	})
+}
+
+// ReadKeyWithWatermark resolves key, verifies epoch fencing, and invokes fn
+// inside host.Read with the range's applied watermark captured under the same
+// protected read lock.
+func (rr *RangeRouter) ReadKeyWithWatermark(
+	ctx context.Context,
+	key []byte,
+	opts virtuallog.ReadOptions,
+	fn func(*treedb.DB, replication.Watermark) error,
 ) (rangedir.RangeDescriptor, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -326,8 +358,25 @@ func (rr *RangeRouter) ReadKey(
 		}
 		var cbErr error
 		err = host.Read(ctx, opts, func(db *treedb.DB) error {
+			// Revalidate structural ownership inside host.Read (after any
+			// session/linearizable barrier wait and while the DB read lock is held).
+			if host.IsRetired() {
+				return virtuallog.ErrRangeRetired
+			}
+			if host.RangeEpoch() != desc.RangeEpoch {
+				return virtuallog.ErrRangeEpochMismatch
+			}
+			if bounds, hasBounds := host.RangeBounds(); hasBounds && !bounds.ContainsKey(key) {
+				return virtuallog.ErrRangeEpochMismatch
+			}
 			if fn != nil {
-				cbErr = fn(db)
+				var wm replication.Watermark
+				if ap := host.Applier(); ap != nil {
+					if gotWM, werr := ap.AppliedWatermark(desc.PartitionID()); werr == nil {
+						wm = gotWM
+					}
+				}
+				cbErr = fn(db, wm)
 				return cbErr
 			}
 			return nil
@@ -367,22 +416,26 @@ func isRetryableRangeErr(err error) bool {
 		errors.Is(err, rangedir.ErrRangeEpochMismatch)
 }
 
+func extractNativeRoutingKeyFromEntry(entry []byte) ([]byte, bool) {
+	if inspected, err := nativewire.InspectClusterCommandEntryV1(entry); err == nil {
+		if inspected.Collection != "" {
+			return []byte(inspected.Collection), true
+		}
+		if inspected.IdempotencyKey != "" {
+			return []byte(inspected.IdempotencyKey), true
+		}
+	}
+	return nil, false
+}
+
 func (rr *RangeRouter) extractNativeRoutingKey(entry []byte, meta nativewire.ClusterRequestMetadata) []byte {
 	if rr.keyExtractor != nil {
 		if k := rr.keyExtractor(entry, meta); len(k) > 0 {
 			return k
 		}
 	}
-	if inspected, err := nativewire.InspectClusterCommandEntryV1(entry); err == nil {
-		if inspected.Collection != "" {
-			if inspected.IdempotencyKey != "" {
-				return []byte(inspected.Collection + "/" + inspected.IdempotencyKey)
-			}
-			return []byte(inspected.Collection)
-		}
-		if inspected.IdempotencyKey != "" {
-			return []byte(inspected.IdempotencyKey)
-		}
+	if k, ok := extractNativeRoutingKeyFromEntry(entry); ok {
+		return k
 	}
 	if meta.ClusterRoutePartitionID != "" {
 		return []byte(meta.ClusterRoutePartitionID)
@@ -492,6 +545,18 @@ func (rr *RangeRouter) ClusterRoute(ctx context.Context, req nativewire.ClusterR
 	}, nil
 }
 
+func hasCompleteKeyspaceCoverage(ranges []rangedir.RangeDescriptor) bool {
+	if len(ranges) == 0 || len(ranges[0].StartKey) != 0 {
+		return false
+	}
+	for i := 0; i < len(ranges)-1; i++ {
+		if len(ranges[i].EndKey) == 0 || !bytes.Equal(ranges[i].EndKey, ranges[i+1].StartKey) {
+			return false
+		}
+	}
+	return len(ranges[len(ranges)-1].EndKey) == 0
+}
+
 // CoordinateRead implements nativewire.ClusterReadCoordinator using RangeCache.
 func (rr *RangeRouter) CoordinateRead(ctx context.Context, req nativewire.ClusterReadRequest) (nativewire.ClusterReadResult, error) {
 	if ctx == nil {
@@ -520,31 +585,98 @@ func (rr *RangeRouter) CoordinateRead(ctx context.Context, req nativewire.Cluste
 	default:
 		return nativewire.ClusterReadResult{}, fmt.Errorf("%w: unsupported consistency policy %d", virtuallog.ErrInvalidConfig, req.Policy)
 	}
-	key := []byte(req.CommandName)
-	if len(key) == 0 {
-		key = []byte("default")
-	}
-	desc, err := rr.ReadKey(ctx, key, readOpts, nil)
-	if err != nil {
-		return nativewire.ClusterReadResult{}, err
-	}
-	var appliedIdx uint64
-	leaderNode := rr.provider.NodeID()
-	if host := rr.provider.LocalHost(desc.PartitionID()); host != nil {
-		appliedIdx = host.AppliedIndex()
-		if host.Role() != virtuallog.RolePrimary {
-			if hint, _ := host.LeaderHint(); hint != "" {
-				leaderNode = hint
+	// nativewire.ClusterReadRequest carries no collection/routing key, so fence
+	// ALL active ranges to ensure no acknowledged write in any range WAL is missed.
+	var lastErr error
+	for attempt := 0; attempt <= rr.maxEpochRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nativewire.ClusterReadResult{}, err
+		}
+		ranges := rr.cache.Snapshot()
+		if len(ranges) == 0 {
+			if err := rr.cache.Refresh(ctx); err != nil {
+				return nativewire.ClusterReadResult{}, err
+			}
+			ranges = rr.cache.Snapshot()
+			if len(ranges) == 0 {
+				return nativewire.ClusterReadResult{}, fmt.Errorf("%w: no active ranges in catalog", virtuallog.ErrNoActiveLoglet)
 			}
 		}
+		if !hasCompleteKeyspaceCoverage(ranges) {
+			lastErr = virtuallog.ErrRangeEpochMismatch
+			if err := rr.cache.Refresh(ctx); err != nil {
+				return nativewire.ClusterReadResult{}, err
+			}
+			continue
+		}
+
+		var (
+			retry      bool
+			minApplied uint64
+			hasApplied bool
+			leaderNode = rr.provider.NodeID()
+		)
+		for _, desc := range ranges {
+			host := rr.provider.LocalHost(desc.PartitionID())
+			if host == nil {
+				lastErr = fmt.Errorf("%w: range %s not mounted locally", virtuallog.ErrNoActiveLoglet, desc.PartitionID())
+				retry = true
+				break
+			}
+			if host.IsRetired() || host.RangeEpoch() != desc.RangeEpoch {
+				lastErr = virtuallog.ErrRangeEpochMismatch
+				retry = true
+				break
+			}
+			var rangeApplied uint64
+			err := host.Read(ctx, readOpts, func(_ *treedb.DB) error {
+				if host.IsRetired() {
+					return virtuallog.ErrRangeRetired
+				}
+				if host.RangeEpoch() != desc.RangeEpoch {
+					return virtuallog.ErrRangeEpochMismatch
+				}
+				if ap := host.Applier(); ap != nil {
+					if wm, werr := ap.AppliedWatermark(desc.PartitionID()); werr == nil {
+						rangeApplied = wm.Index
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				lastErr = err
+				if rr.ApplyMismatchError(desc, err) || isRetryableRangeErr(err) {
+					retry = true
+					break
+				}
+				return nativewire.ClusterReadResult{}, err
+			}
+			if !hasApplied || rangeApplied < minApplied {
+				minApplied = rangeApplied
+				hasApplied = true
+			}
+			if len(ranges) == 1 && host.Role() != virtuallog.RolePrimary {
+				if hint, _ := host.LeaderHint(); hint != "" {
+					leaderNode = hint
+				}
+			}
+		}
+		if retry {
+			_ = rr.cache.Refresh(ctx)
+			continue
+		}
+		return nativewire.ClusterReadResult{
+			ActualConsistency: actual,
+			ServingNode:       rr.provider.NodeID(),
+			LeaderNode:        leaderNode,
+			AppliedIndex:      minApplied,
+			HasAppliedIndex:   hasApplied && len(ranges) == 1,
+		}, nil
 	}
-	return nativewire.ClusterReadResult{
-		ActualConsistency: actual,
-		ServingNode:       rr.provider.NodeID(),
-		LeaderNode:        leaderNode,
-		AppliedIndex:      appliedIdx,
-		HasAppliedIndex:   true,
-	}, nil
+	if lastErr == nil {
+		lastErr = virtuallog.ErrRangeEpochMismatch
+	}
+	return nativewire.ClusterReadResult{}, lastErr
 }
 
 // CatalogVersion returns the router's monotonic catalog version for mongo_gateway.
@@ -552,8 +684,90 @@ func (rr *RangeRouter) CatalogVersion(ctx context.Context) (uint64, error) {
 	return rr.base.CatalogVersion(ctx)
 }
 
-var sqlTableNameRe = regexp.MustCompile(`(?i)\b(?:into|from|update|table)\s+(?:if\s+not\s+exists\s+)?["` + "`" + `]?([a-zA-Z0-9_.-]+)["` + "`" + `]?`)
+var sqlCreateIndexRe = regexp.MustCompile(`(?i)^\s*create\s+(?:unique\s+)?index\s+(?:if\s+not\s+exists\s+)?(?:["` + "`" + `]?[a-zA-Z0-9_.-]+["` + "`" + `]?\s+)?on\s+["` + "`" + `]?([a-zA-Z0-9_.-]+)["` + "`" + `]?`)
+var sqlTableNameRe = regexp.MustCompile(`(?i)\b(?:into|from|update|table)\s+(?:if\s+(?:not\s+)?exists\s+)?["` + "`" + `]?([a-zA-Z0-9_.-]+)["` + "`" + `]?`)
 var sqlFirstLitRe = regexp.MustCompile(`'([^']{1,128})'`)
+
+// stripSQLCommentsAndStringLiterals replaces SQL line/block comments and the
+// interior of single-quoted string literals with spaces so table-name regexes
+// never match fake clauses embedded in comments or string literals.
+func stripSQLCommentsAndStringLiterals(query string) string {
+	b := []byte(query)
+	n := len(b)
+	for i := 0; i < n; {
+		switch {
+		case b[i] == '-' && i+1 < n && b[i+1] == '-':
+			b[i], b[i+1] = ' ', ' '
+			i += 2
+			for i < n && b[i] != '\n' {
+				b[i] = ' '
+				i++
+			}
+		case b[i] == '/' && i+1 < n && b[i+1] == '*':
+			b[i], b[i+1] = ' ', ' '
+			i += 2
+			for i < n {
+				if b[i] == '*' && i+1 < n && b[i+1] == '/' {
+					b[i], b[i+1] = ' ', ' '
+					i += 2
+					break
+				}
+				if b[i] != '\n' {
+					b[i] = ' '
+				}
+				i++
+			}
+		case b[i] == '\'':
+			i++
+			for i < n {
+				if b[i] == '\'' {
+					if i+1 < n && b[i+1] == '\'' {
+						b[i], b[i+1] = ' ', ' '
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				b[i] = ' '
+				i++
+			}
+		case b[i] == '"':
+			i++
+			for i < n {
+				if b[i] == '"' {
+					if i+1 < n && b[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return string(b)
+}
+
+func extractSQLRoutingKeyFromQuery(query string) ([]byte, bool) {
+	stripped := stripSQLCommentsAndStringLiterals(query)
+	if tbl, _, ok := ExtractUniqueIndexFromCreateIndexSQL(stripped); ok && tbl != "" {
+		return []byte(canonicalPolicyTarget(tbl)), true
+	}
+	if m := sqlCreateIndexRe.FindStringSubmatch(stripped); len(m) == 2 && m[1] != "" {
+		return []byte(canonicalPolicyTarget(m[1])), true
+	}
+	if m := sqlTableNameRe.FindStringSubmatch(stripped); len(m) == 2 && m[1] != "" {
+		return []byte(canonicalPolicyTarget(m[1])), true
+	}
+	if m := sqlFirstLitRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
+		return []byte(m[1]), true
+	}
+	return nil, false
+}
 
 func (rr *RangeRouter) extractSQLRoutingKey(query string, args []driver.NamedValue) []byte {
 	if rr.sqlKeyExtractor != nil {
@@ -561,14 +775,8 @@ func (rr *RangeRouter) extractSQLRoutingKey(query string, args []driver.NamedVal
 			return k
 		}
 	}
-	if tbl, _, ok := ExtractUniqueIndexFromCreateIndexSQL(query); ok && tbl != "" {
-		return []byte(canonicalPolicyTarget(tbl))
-	}
-	if m := sqlFirstLitRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
-		return []byte(m[1])
-	}
-	if m := sqlTableNameRe.FindStringSubmatch(query); len(m) == 2 && m[1] != "" {
-		return []byte(canonicalPolicyTarget(m[1]))
+	if k, ok := extractSQLRoutingKeyFromQuery(query); ok {
+		return k
 	}
 	return []byte("sql")
 }
@@ -600,9 +808,10 @@ func (rr *RangeRouter) SubmitSQL(
 		return nil, err
 	}
 	payload, err := encodeSQLGatewayPayload(sqlCommandPayload{
-		Query:    query,
-		Args:     encArgs,
-		WantRows: wantRows,
+		Query:      query,
+		Args:       encArgs,
+		WantRows:   wantRows,
+		RoutingKey: append([]byte(nil), routingKey...),
 	})
 	if err != nil {
 		return nil, err

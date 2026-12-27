@@ -104,6 +104,9 @@ type NodeStatus struct {
 	P2PSnapshotURL string                 `json:"p2p_snapshot_url,omitempty"`
 	P2PRestoredWM  *replication.Watermark `json:"p2p_restored_watermark,omitempty"`
 	WANLanes       bool                   `json:"wan_lanes,omitempty"`
+	MultiRange     bool                   `json:"multi_range,omitempty"`
+	RangeCount     int                    `json:"range_count,omitempty"`
+	P2PStreamAddr  string                 `json:"p2p_stream_addr,omitempty"`
 }
 
 // CheckpointResponse is returned by POST /admin/checkpoint.
@@ -143,6 +146,18 @@ type Node struct {
 	p2pSrv           *tcp.P2PSnapshotServer
 	objBackend       objstore.Backend
 	host             *virtuallog.PartitionHost
+	rangeMgr         *RangeManager
+	metaStore        *controlplane.MetaRaftStore
+	rangeDir         *rangedir.Directory
+	rangeCache       *rangedir.RangeCache
+	splitCoord       *rangedir.SplitCoordinator
+	rangeRouter      *gateway.RangeRouter
+	reconcileMu      sync.Mutex
+	reconcileCtx     context.Context
+	reconcileCancel  context.CancelFunc
+	reconcileWakeCh  chan struct{}
+	reconcileWG      sync.WaitGroup
+	activeExecMerge  atomic.Int32
 	queryOnly        *QueryOnlyHostManager
 	queryRangeCache  *rangedir.RangeCache
 	branchMgr        *controlplane.PITRBranchManager
@@ -272,6 +287,7 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	cleanup := true
 	defer func() {
 		if cleanup {
+			n.stopRangeReconciler()
 			baseCancel()
 			if n.protocols != nil {
 				_ = n.protocols.Close(context.Background())
@@ -282,12 +298,18 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 			if n.p2pSrv != nil {
 				_ = n.p2pSrv.Close(context.Background())
 			}
+			if n.metaStore != nil {
+				_ = n.metaStore.Close()
+			}
 			_ = n.closeAllCollectionStates()
 			if n.asyncCRDT != nil {
 				_ = n.asyncCRDT.Close()
 			}
 			if n.queryOnly != nil {
 				_ = n.queryOnly.Close()
+			}
+			if n.rangeMgr != nil {
+				_ = n.rangeMgr.Close()
 			}
 			if n.host != nil {
 				_ = n.host.Close()
@@ -355,6 +377,11 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 			}
 			n.objBackend = backend
 		}
+	} else if normCfg.MultiRange {
+		if err := n.initMultiRangeMode(ctx, normCfg); err != nil {
+			return nil, err
+		}
+		protoCfg.MetadataStore = n.metaStore
 	} else {
 		dbDir := filepath.Join(normCfg.DataDir, "db")
 		n.dbDir = dbDir
@@ -553,7 +580,12 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	httpLn = n.tls.wrapListener(httpLn)
 	n.httpLn = httpLn
 
-	protocols, err := gateway.StartProtocolServers(ctx, (*nodeGatewayProvider)(n), protoCfg)
+	var protocols *gateway.ProtocolServers
+	if normCfg.MultiRange {
+		protocols, err = gateway.StartRangeProtocolServers(ctx, n.rangeRouter, protoCfg)
+	} else {
+		protocols, err = gateway.StartProtocolServers(ctx, (*nodeGatewayProvider)(n), protoCfg)
+	}
 	if err != nil {
 		n.closeManagedPartitions()
 		return nil, fmt.Errorf("node: start protocol servers: %w", err)
@@ -576,11 +608,25 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 
 	// Phase 2 Jepsen-wire-compatible HTTP/JSON data API
 	mux.HandleFunc("/v1/health", n.handleV1Health)
-	mux.HandleFunc("/v1/kv/read", n.rejectClockFenced(n.handleJepsenRead))
-	mux.HandleFunc("/v1/kv/write", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleJepsenWrite)))
-	mux.HandleFunc("/v1/kv/delete", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleJepsenDelete)))
+	if normCfg.MultiRange {
+		mux.HandleFunc("/v1/kv/read", n.rejectClockFenced(n.handleMultiRangeV1Read))
+		mux.HandleFunc("/v1/kv/write", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleMultiRangeV1Write)))
+		mux.HandleFunc("/v1/kv/delete", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleMultiRangeV1Delete)))
+	} else {
+		mux.HandleFunc("/v1/kv/read", n.rejectClockFenced(n.handleJepsenRead))
+		mux.HandleFunc("/v1/kv/write", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleJepsenWrite)))
+		mux.HandleFunc("/v1/kv/delete", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleJepsenDelete)))
+	}
 	mux.HandleFunc("/v1/kv/cas", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleJepsenCAS)))
 	mux.HandleFunc("/v1/txn/append", n.rejectClockFenced(n.rejectQueryOnlyWrite(n.handleJepsenTxnAppend)))
+
+	// Multi-range online split/merge admin API (returns 501 when !MultiRange)
+	mux.HandleFunc("/v1/ranges", n.wrapRangeAdmin(n.handleV1Ranges))
+	mux.HandleFunc("/v1/ranges/split", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesSplit)))
+	mux.HandleFunc("/v1/ranges/merge", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesMerge)))
+	mux.HandleFunc("/v1/ranges/exec-split-barrier", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesExecSplitBarrier)))
+	mux.HandleFunc("/v1/ranges/exec-merge-barrier", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesExecMergeBarrier)))
+	mux.HandleFunc("/v1/ranges/kv-submit", n.wrapRangeAdmin(n.rejectClockFenced(n.handleV1RangesKVSubmit)))
 
 	// Stateless query-only analytical & hybrid search HTTP/JSON API
 	mux.HandleFunc("/v1/query/plan", n.handleV1QueryPlan)
@@ -619,6 +665,9 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	}
 	n.ensurePeerClockMonitorStarted()
 	n.startAsyncCRDTLoops()
+	if normCfg.MultiRange {
+		n.startRangeReconciler()
+	}
 
 	cleanup = false
 	return n, nil
@@ -1160,6 +1209,9 @@ func (n *Node) HTTPURL() string {
 
 // RaftAddr returns the bound TCP Raft listener address in ModeSelfHosted, or "".
 func (n *Node) RaftAddr() string {
+	if n.rangeMgr != nil {
+		return n.rangeMgr.RaftAddr()
+	}
 	if n.raftTransport == nil {
 		return ""
 	}
@@ -1169,7 +1221,10 @@ func (n *Node) RaftAddr() string {
 // WANLanesEnabled reports whether dual-lane WAN priority Raft transport is
 // active on this node.
 func (n *Node) WANLanesEnabled() bool {
-	if n == nil || n.raftTransport == nil {
+	if n == nil {
+		return false
+	}
+	if n.raftTransport == nil && (n.rangeMgr == nil || n.rangeMgr.RaftTransport() == nil) {
 		return false
 	}
 	return n.cfg.WANLanes
@@ -1178,7 +1233,13 @@ func (n *Node) WANLanesEnabled() bool {
 // TransportStats returns a snapshot of the embedded Raft TCP transport
 // counters, or a zero value when no TCP Raft transport is active.
 func (n *Node) TransportStats() tcp.TCPTransportStats {
-	if n == nil || n.raftTransport == nil {
+	if n == nil {
+		return tcp.TCPTransportStats{}
+	}
+	if n.rangeMgr != nil {
+		return n.rangeMgr.TransportStats()
+	}
+	if n.raftTransport == nil {
 		return tcp.TCPTransportStats{}
 	}
 	return n.raftTransport.Stats()
@@ -1219,6 +1280,10 @@ func (n *Node) QueryRangeCache() *rangedir.RangeCache {
 func (n *Node) Status() (NodeStatus, error) {
 	wanLanes := n.WANLanesEnabled()
 	if n.host == nil {
+		var rangeCount int
+		if n.rangeMgr != nil {
+			rangeCount = n.rangeMgr.RangeCount()
+		}
 		return NodeStatus{
 			NodeID:         n.cfg.NodeID,
 			OwnerID:        n.cfg.OwnerID,
@@ -1232,6 +1297,9 @@ func (n *Node) Status() (NodeStatus, error) {
 			RaftAddr:       n.RaftAddr(),
 			P2PSnapshotURL: n.P2PSnapshotURL(),
 			WANLanes:       wanLanes,
+			MultiRange:     n.cfg.MultiRange,
+			RangeCount:     rangeCount,
+			P2PStreamAddr:  n.P2PStreamAddr(),
 		}, nil
 	}
 	wm, err := n.host.Watermark()
@@ -1422,15 +1490,19 @@ func (n *Node) Close(ctx context.Context) error {
 		defer cancel()
 	}
 	n.closeOnce.Do(func() {
+		// Cancel HTTP request contexts (via baseCtx) before waiting for the
+		// reconciler so an in-flight split/merge HTTP call holding reconcileMu
+		// unwinds promptly instead of deadlocking Close.
+		n.peerClockMu.Lock()
+		n.peerClockStarted = true
+		n.peerClockMu.Unlock()
+		n.baseCancel()
+		n.stopRangeReconciler()
 		if n.protocols != nil {
 			if err := n.protocols.Close(ctx); err != nil && n.closeErr == nil {
 				n.closeErr = err
 			}
 		}
-		n.peerClockMu.Lock()
-		n.peerClockStarted = true
-		n.peerClockMu.Unlock()
-		n.baseCancel()
 		n.bgWG.Wait()
 		if n.httpSrv != nil {
 			if err := n.httpSrv.Shutdown(ctx); err != nil {
@@ -1513,8 +1585,18 @@ func (n *Node) Close(ctx context.Context) error {
 				n.closeErr = err
 			}
 		}
+		if n.metaStore != nil {
+			if err := n.metaStore.Close(); err != nil && n.closeErr == nil {
+				n.closeErr = err
+			}
+		}
 		if err := n.closeAllCollectionStates(); err != nil && n.closeErr == nil {
 			n.closeErr = err
+		}
+		if n.rangeMgr != nil {
+			if err := n.rangeMgr.Close(); err != nil && n.closeErr == nil {
+				n.closeErr = err
+			}
 		}
 		for _, l := range retired {
 			if l != nil {
@@ -1965,6 +2047,10 @@ func (n *Node) writeQueryOnlyReject(w http.ResponseWriter, r *http.Request, key 
 func (n *Node) handleKV(w http.ResponseWriter, r *http.Request) {
 	if n.cfg.Role == RoleQueryOnly && (r.Method == http.MethodPut || r.Method == http.MethodDelete) {
 		n.writeQueryOnlyReject(w, r, strings.TrimPrefix(r.URL.Path, "/kv/"))
+		return
+	}
+	if n.cfg.MultiRange && n.rangeRouter != nil {
+		n.handleMultiRangeKV(w, r)
 		return
 	}
 	if n.host == nil {

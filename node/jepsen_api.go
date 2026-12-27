@@ -499,6 +499,29 @@ func (n *Node) handleV1Health(w http.ResponseWriter, r *http.Request) {
 	}
 	n.partsMu.RUnlock()
 
+	if n.cfg.MultiRange {
+		if len(n.cfg.NodeIDs) > 0 {
+			nodesCount = len(n.cfg.NodeIDs)
+		} else if len(n.cfg.Peers) > 0 {
+			nodesCount = len(n.cfg.Peers)
+		}
+		if n.rangeDir != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			if snap, _, err := n.rangeDir.Snapshot(ctx); err == nil && len(snap) > 0 {
+				partsCount = len(snap)
+			}
+			cancel()
+		}
+		if partsCount == 0 && n.rangeCache != nil {
+			if snap := n.rangeCache.Snapshot(); len(snap) > 0 {
+				partsCount = len(snap)
+			}
+		}
+		if partsCount == 0 && n.rangeMgr != nil {
+			partsCount = n.rangeMgr.RangeCount()
+		}
+	}
+
 	if len(leaders) == 0 {
 		leaders = nil
 	}
@@ -518,8 +541,8 @@ func (n *Node) handleV1Health(w http.ResponseWriter, r *http.Request) {
 		Nodes:      nodesCount,
 		Partitions: partsCount,
 		Capabilities: JepsenCapabilities{
-			CAS:         true,
-			AppendTxn:   true,
+			CAS:         !n.cfg.MultiRange,
+			AppendTxn:   !n.cfg.MultiRange,
 			LeaderAware: true,
 		},
 		Leaders:     leaders,
@@ -706,6 +729,10 @@ func (n *Node) handleJepsenDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *Node) handleJepsenCAS(w http.ResponseWriter, r *http.Request) {
+	if n.cfg.MultiRange {
+		writeJepsenError(w, http.StatusNotImplemented, errCodeNotImplemented, "CAS is not supported in multi-range mode (-multi-range)", false)
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeJepsenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required", false)
@@ -773,6 +800,10 @@ func (n *Node) handleJepsenCAS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *Node) handleJepsenTxnAppend(w http.ResponseWriter, r *http.Request) {
+	if n.cfg.MultiRange {
+		writeJepsenError(w, http.StatusNotImplemented, errCodeNotImplemented, "txn append is not supported in multi-range mode (-multi-range)", false)
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeJepsenError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required", false)

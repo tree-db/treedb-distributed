@@ -394,6 +394,9 @@ type NodeConfig struct {
 	MongoAddr             string            `json:"mongo_addr,omitempty"`
 	RaftAddr              string            `json:"raft_addr,omitempty"`
 	P2PAddr               string            `json:"p2p_addr,omitempty"`
+	MultiRange            bool              `json:"multi_range,omitempty"`
+	P2PStreamAddr         string            `json:"p2p_stream_addr,omitempty"`
+	PeerStreamAddrs       map[uint64]string `json:"peer_stream_addrs,omitempty"`
 	Peers                 map[uint64]string `json:"peers,omitempty"`
 	PeerHTTPAddrs         map[uint64]string `json:"peer_http_addrs,omitempty"`
 	NodeIDs               []uint64          `json:"node_ids,omitempty"`
@@ -491,7 +494,7 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 	out.Mode = mode
 
 	dynamicCP := out.isDynamicControlPlane()
-	if !dynamicCP {
+	if !dynamicCP && !out.MultiRange {
 		if err := ValidatePartitionID(out.PartitionID); err != nil {
 			return NodeConfig{}, err
 		}
@@ -504,6 +507,38 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 		return NodeConfig{}, err
 	}
 	out.Role = role
+	if out.MultiRange {
+		if out.Mode != ModeSelfHosted || out.Role == RoleQueryOnly {
+			return NodeConfig{}, fmt.Errorf("%w: multi_range requires mode=%s and non-query-only role (got mode=%s role=%s)", virtuallog.ErrInvalidConfig, ModeSelfHosted, out.Mode, out.Role)
+		}
+		if strings.TrimSpace(out.ControlPlaneURL) != "" {
+			return NodeConfig{}, fmt.Errorf("%w: multi_range runs embedded MetaRaftStore and cannot be combined with controlplane_url", virtuallog.ErrInvalidConfig)
+		}
+		if strings.TrimSpace(out.P2PAddr) != "" {
+			return NodeConfig{}, fmt.Errorf("%w: multi_range uses p2p_stream_addr and cannot be combined with legacy p2p_addr", virtuallog.ErrInvalidConfig)
+		}
+		if strings.TrimSpace(out.P2PSnapshotURL) != "" {
+			return NodeConfig{}, fmt.Errorf("%w: multi_range uses p2p_stream_addr and cannot be combined with legacy p2p_snapshot_url", virtuallog.ErrInvalidConfig)
+		}
+		out.P2PStreamAddr = strings.TrimSpace(out.P2PStreamAddr)
+		if out.P2PStreamAddr == "" {
+			out.P2PStreamAddr = "127.0.0.1:0"
+		}
+	}
+	if len(out.PeerStreamAddrs) > 0 {
+		streamCopy := make(map[uint64]string, len(out.PeerStreamAddrs))
+		for id, addr := range out.PeerStreamAddrs {
+			if id == 0 {
+				return NodeConfig{}, fmt.Errorf("%w: peer_stream_addrs node ID must be >= 1", virtuallog.ErrInvalidConfig)
+			}
+			trimmed := strings.TrimSpace(addr)
+			if trimmed == "" {
+				return NodeConfig{}, fmt.Errorf("%w: peer_stream_addrs[%d] has empty address", virtuallog.ErrInvalidConfig, id)
+			}
+			streamCopy[id] = trimmed
+		}
+		out.PeerStreamAddrs = streamCopy
+	}
 	out.QueryDatabase = strings.TrimSpace(out.QueryDatabase)
 	if out.QueryMaxStaleness < 0 {
 		return NodeConfig{}, fmt.Errorf("%w: query_max_staleness (%s) must be >= 0", virtuallog.ErrInvalidConfig, out.QueryMaxStaleness)
@@ -580,7 +615,7 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 		out.NodeID = ParseRaftNodeID(out.ControlPlaneNodeID)
 	}
 
-	if !dynamicCP {
+	if !dynamicCP && !out.MultiRange {
 		out.S3.Prefix = normalizeObjstorePrefix(out.S3.Prefix, out.PartitionID)
 	} else {
 		out.S3.Prefix = strings.Trim(strings.ReplaceAll(strings.TrimSpace(out.S3.Prefix), "\\", "/"), "/")
@@ -633,7 +668,7 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 		if strings.TrimSpace(out.RaftAddr) == "" {
 			out.RaftAddr = "127.0.0.1:0"
 		}
-		if strings.TrimSpace(out.P2PAddr) == "" {
+		if !out.MultiRange && strings.TrimSpace(out.P2PAddr) == "" {
 			out.P2PAddr = "127.0.0.1:0"
 		}
 		peersCopy := make(map[uint64]string, len(out.Peers))
@@ -653,7 +688,7 @@ func (cfg NodeConfig) withDefaultsAndValidate() (NodeConfig, error) {
 			return NodeConfig{}, err
 		}
 		out.NodeIDs = nodeIDs
-		if !out.DisableP2PSnapshot && strings.TrimSpace(out.SnapshotDir) == "" {
+		if !out.MultiRange && !out.DisableP2PSnapshot && strings.TrimSpace(out.SnapshotDir) == "" {
 			out.SnapshotDir = filepath.Join(out.DataDir, "snapshots")
 		}
 		if strings.TrimSpace(out.SnapshotDir) != "" {

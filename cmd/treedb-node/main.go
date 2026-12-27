@@ -49,8 +49,8 @@ func run(args []string) error {
 	if effectiveAZ == "" {
 		effectiveAZ = n.Locality().Zone()
 	}
-	log.Printf("treedb-node listening mode=%s role=%s node_id=%s az=%s locality=%s clock_source=%s wan_lanes=%v partition=%s epoch=%d http=%s native=%s pg=%s mongo=%s raft=%s p2p=%s",
-		cfg.Mode, cfg.Role, n.ControlPlaneNodeID(), effectiveAZ, n.Locality().String(), n.ClockSourceName(), n.WANLanesEnabled(), cfg.PartitionID, cfg.Epoch, n.HTTPAddr(), n.NativeAddr(), n.PGAddr(), n.MongoAddr(), n.RaftAddr(), n.P2PSnapshotURL())
+	log.Printf("treedb-node listening mode=%s role=%s node_id=%s az=%s locality=%s clock_source=%s wan_lanes=%v multi_range=%v partition=%s epoch=%d http=%s native=%s pg=%s mongo=%s raft=%s p2p=%s p2p_stream=%s",
+		cfg.Mode, cfg.Role, n.ControlPlaneNodeID(), effectiveAZ, n.Locality().String(), n.ClockSourceName(), n.WANLanesEnabled(), cfg.MultiRange, cfg.PartitionID, cfg.Epoch, n.HTTPAddr(), n.NativeAddr(), n.PGAddr(), n.MongoAddr(), n.RaftAddr(), n.P2PSnapshotURL(), n.P2PStreamAddr())
 
 	<-sigCtx.Done()
 	log.Printf("treedb-node shutting down mode=%s node_id=%s partition=%s", cfg.Mode, n.ControlPlaneNodeID(), cfg.PartitionID)
@@ -124,6 +124,9 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 		asyncCRDTRepairInt  = fs.Duration("async-crdt-repair-interval", 30*time.Second, "periodic Range Merkle anti-entropy repair interval for async CRDT replication (0 disables periodic timer)")
 		wanLanesFlag        = fs.Bool("wan-lanes", false, "enable dual-lane WAN priority Raft TCP transport (selfhosted mode)")
 		wanMaxBulkBPSFlag   = fs.Int64("wan-max-bulk-bps", 0, "optional ClassBulk bytes/sec cap when -wan-lanes is enabled (0 = uncapped)")
+		multiRangeFlag      = fs.Bool("multi-range", false, "enable opt-in unified-keyspace multi-range SharedDB daemon hosting (selfhosted mode)")
+		p2pStreamAddrFlag   = fs.String("p2p-stream-addr", "", "P2P range snapshot stream TCP listen address (-multi-range mode; defaults to 127.0.0.1:0)")
+		peerStreamAddrsFlag = fs.String("peer-stream-addrs", "", "comma-separated peer P2P range snapshot stream addresses (id=host:port,...) for -multi-range mode")
 	)
 	if err := fs.Parse(args); err != nil {
 		return node.NodeConfig{}, err
@@ -273,10 +276,23 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 	if setFlags["capacity-partitions"] {
 		cfg.CapacityPartitions = *capacityPartitions
 	}
+	if setFlags["multi-range"] {
+		cfg.MultiRange = *multiRangeFlag
+	}
+	if setFlags["p2p-stream-addr"] {
+		cfg.P2PStreamAddr = *p2pStreamAddrFlag
+	}
+	if setFlags["peer-stream-addrs"] {
+		peerStream, err := node.ParsePeersFlag(*peerStreamAddrsFlag)
+		if err != nil {
+			return node.NodeConfig{}, err
+		}
+		cfg.PeerStreamAddrs = peerStream
+	}
 	if setFlags["raft-addr"] || cfg.RaftAddr == "" {
 		cfg.RaftAddr = *raftAddr
 	}
-	if setFlags["p2p-addr"] || cfg.P2PAddr == "" {
+	if setFlags["p2p-addr"] || (!cfg.MultiRange && cfg.P2PAddr == "") {
 		cfg.P2PAddr = *p2pAddr
 	}
 	if setFlags["peers"] {
@@ -412,6 +428,20 @@ func parseNodeConfig(args []string) (node.NodeConfig, error) {
 	dynamicCP := strings.TrimSpace(cfg.ControlPlaneURL) != "" && strings.TrimSpace(cfg.PartitionID) == ""
 	if cfg.WANLanes && (cfg.Mode != node.ModeSelfHosted || cfg.Role == node.RoleQueryOnly || dynamicCP) {
 		return node.NodeConfig{}, fmt.Errorf("%w: -wan-lanes requires static -mode=%s with an embedded Raft TCP transport (got mode=%s role=%s dynamic_controlplane=%v)", virtuallog.ErrInvalidConfig, node.ModeSelfHosted, cfg.Mode, cfg.Role, dynamicCP)
+	}
+	if cfg.MultiRange {
+		if cfg.Mode != node.ModeSelfHosted || cfg.Role == node.RoleQueryOnly {
+			return node.NodeConfig{}, fmt.Errorf("%w: -multi-range requires -mode=%s and non-query-only role (got mode=%s role=%s)", virtuallog.ErrInvalidConfig, node.ModeSelfHosted, cfg.Mode, cfg.Role)
+		}
+		if strings.TrimSpace(cfg.ControlPlaneURL) != "" {
+			return node.NodeConfig{}, fmt.Errorf("%w: -multi-range cannot be combined with -controlplane-url", virtuallog.ErrInvalidConfig)
+		}
+		if strings.TrimSpace(cfg.P2PAddr) != "" {
+			return node.NodeConfig{}, fmt.Errorf("%w: -multi-range cannot be combined with legacy -p2p-addr", virtuallog.ErrInvalidConfig)
+		}
+		if strings.TrimSpace(cfg.P2PSnapshotURL) != "" {
+			return node.NodeConfig{}, fmt.Errorf("%w: -multi-range cannot be combined with legacy -p2p-snapshot-url", virtuallog.ErrInvalidConfig)
+		}
 	}
 	if strings.TrimSpace(cfg.QueryDatabase) != "" && cfg.QueryPerRangePrefix {
 		return node.NodeConfig{}, fmt.Errorf("%w: -query-database cannot be combined with -query-per-range-prefix", virtuallog.ErrInvalidConfig)

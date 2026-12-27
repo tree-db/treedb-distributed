@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -50,6 +51,7 @@ type RangeManagerConfig struct {
 	PollInterval       time.Duration
 	ApplyFuncFactory   func(db *treedb.DB) replication.ApplyFunc
 	CanBatchApply      func(env replication.CommandEnvelope) bool
+	ExtractRoutingKey  func(payload []byte) ([]byte, bool)
 	TLS                TLSConfig
 	World              *dst.World
 	EnableWANLanes     bool
@@ -189,23 +191,27 @@ func (idx *rangeSpanIndex) clear() {
 // one SharedDB + one multiplexed Safekeeper Engine/GroupWALStore and serves
 // peer-to-peer framed TCP/mTLS range snapshots with zero S3 dependency.
 type RangeManager struct {
-	nodeID           uint64
-	ownerID          string
-	dataDir          string
-	ownsDB           bool
-	db               *treedb.DB
-	walStore         *safekeeper.GroupWALStore
-	raftTransport    *tcp.TCPTransport
-	engine           *safekeeper.Engine
-	p2pStreamSrv     *tcp.P2PRangeStreamServer
-	tlsState         *nodeTLSState
-	tickInterval     time.Duration
-	electionTick     int
-	heartbeatTick    int
-	pollInterval     time.Duration
-	applyFuncFactory func(db *treedb.DB) replication.ApplyFunc
-	canBatchApply    func(env replication.CommandEnvelope) bool
-	world            *dst.World
+	nodeID            uint64
+	ownerID           string
+	dataDir           string
+	ownsDB            bool
+	db                *treedb.DB
+	walStore          *safekeeper.GroupWALStore
+	raftTransport     *tcp.TCPTransport
+	engine            *safekeeper.Engine
+	p2pStreamSrv      *tcp.P2PRangeStreamServer
+	tlsState          *nodeTLSState
+	tickInterval      time.Duration
+	electionTick      int
+	heartbeatTick     int
+	pollInterval      time.Duration
+	applyFuncFactory  func(db *treedb.DB) replication.ApplyFunc
+	canBatchApply     func(env replication.CommandEnvelope) bool
+	extractRoutingKey func(payload []byte) ([]byte, bool)
+	world             *dst.World
+	bgCtx             context.Context
+	bgCancel          context.CancelFunc
+	bgWG              sync.WaitGroup
 
 	mu              sync.RWMutex
 	closed          bool
@@ -214,12 +220,16 @@ type RangeManager struct {
 	rangesByPartID  map[string]*managedRange
 	rangesByID      map[rangedir.RangeID]*managedRange
 	mountingSpans   map[rangedir.RangeID]rangedir.RangeDescriptor
+	mountingDone    map[rangedir.RangeID]chan struct{}
 	removingSpans   map[rangedir.RangeID]rangedir.RangeDescriptor
 	removingDone    map[rangedir.RangeID]chan struct{}
 	activeSpans     rangeSpanIndex
 }
 
-var _ tcp.RangeSnapshotProvider = (*RangeManager)(nil)
+var (
+	_ tcp.RangeSnapshotProvider  = (*RangeManager)(nil)
+	_ rangedir.RangeHostRegistry = (*RangeManager)(nil)
+)
 
 // NewRangeManager initializes the node-wide SharedDB (<DataDir>/db),
 // multiplexed GroupWALStore (<DataDir>/wal), shared Safekeeper Engine,
@@ -386,30 +396,35 @@ func NewRangeManager(ctx context.Context, cfg RangeManagerConfig) (*RangeManager
 		}
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	rm := &RangeManager{
-		nodeID:           cfg.NodeID,
-		ownerID:          ownerID,
-		dataDir:          cfg.DataDir,
-		ownsDB:           ownsDB,
-		db:               db,
-		walStore:         walStore,
-		raftTransport:    raftTransport,
-		engine:           engine,
-		tlsState:         tlsState,
-		tickInterval:     tickInterval,
-		electionTick:     electionTick,
-		heartbeatTick:    heartbeatTick,
-		pollInterval:     pollInterval,
-		applyFuncFactory: applyFactory,
-		canBatchApply:    canBatch,
-		world:            cfg.World,
-		peerRaftAddrs:    peerRaftCopy,
-		peerStreamAddrs:  peerStreamCopy,
-		rangesByPartID:   make(map[string]*managedRange),
-		rangesByID:       make(map[rangedir.RangeID]*managedRange),
-		mountingSpans:    make(map[rangedir.RangeID]rangedir.RangeDescriptor),
-		removingSpans:    make(map[rangedir.RangeID]rangedir.RangeDescriptor),
-		removingDone:     make(map[rangedir.RangeID]chan struct{}),
+		nodeID:            cfg.NodeID,
+		ownerID:           ownerID,
+		dataDir:           cfg.DataDir,
+		ownsDB:            ownsDB,
+		db:                db,
+		walStore:          walStore,
+		raftTransport:     raftTransport,
+		engine:            engine,
+		tlsState:          tlsState,
+		tickInterval:      tickInterval,
+		electionTick:      electionTick,
+		heartbeatTick:     heartbeatTick,
+		pollInterval:      pollInterval,
+		applyFuncFactory:  applyFactory,
+		canBatchApply:     canBatch,
+		extractRoutingKey: cfg.ExtractRoutingKey,
+		world:             cfg.World,
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
+		peerRaftAddrs:     peerRaftCopy,
+		peerStreamAddrs:   peerStreamCopy,
+		rangesByPartID:    make(map[string]*managedRange),
+		rangesByID:        make(map[rangedir.RangeID]*managedRange),
+		mountingSpans:     make(map[rangedir.RangeID]rangedir.RangeDescriptor),
+		mountingDone:      make(map[rangedir.RangeID]chan struct{}),
+		removingSpans:     make(map[rangedir.RangeID]rangedir.RangeDescriptor),
+		removingDone:      make(map[rangedir.RangeID]chan struct{}),
 	}
 
 	p2pAddr := cfg.P2PStreamAddr
@@ -425,6 +440,7 @@ func NewRangeManager(ctx context.Context, cfg RangeManagerConfig) (*RangeManager
 		BulkPacer:          raftTransport.BulkPacer(),
 	})
 	if err != nil {
+		bgCancel()
 		_ = engine.Close()
 		_ = raftTransport.Close()
 		_ = walStore.Close()
@@ -482,6 +498,71 @@ func (rm *RangeManager) Host(rangeID rangedir.RangeID) *virtuallog.PartitionHost
 		return nil
 	}
 	return mr.host
+}
+
+// HostByPartitionID returns the mounted PartitionHost for canonical partitionID
+// (e.g. "range-1"), or nil if not mounted.
+func (rm *RangeManager) HostByPartitionID(partitionID string) *virtuallog.PartitionHost {
+	if rm == nil || partitionID == "" {
+		return nil
+	}
+	rm.mu.RLock()
+	mr := rm.rangesByPartID[partitionID]
+	rm.mu.RUnlock()
+	if mr == nil {
+		return nil
+	}
+	return mr.host
+}
+
+// MountedDescriptors returns a defensive snapshot of all currently mounted
+// RangeDescriptors sorted ascending by RangeID.
+func (rm *RangeManager) MountedDescriptors() []rangedir.RangeDescriptor {
+	if rm == nil {
+		return nil
+	}
+	rm.mu.RLock()
+	out := make([]rangedir.RangeDescriptor, 0, len(rm.rangesByID))
+	for _, mr := range rm.rangesByID {
+		if mr != nil {
+			out = append(out, mr.desc.Clone())
+		}
+	}
+	rm.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].RangeID < out[j].RangeID
+	})
+	return out
+}
+
+// RangeLeaderID returns the currently known Raft leader node ID for rangeID,
+// or 0 if not mounted or no leader is known.
+func (rm *RangeManager) RangeLeaderID(rangeID rangedir.RangeID) uint64 {
+	if rm == nil {
+		return 0
+	}
+	rm.mu.RLock()
+	mr := rm.rangesByID[rangeID]
+	rm.mu.RUnlock()
+	if mr == nil || mr.skLoglet == nil {
+		return 0
+	}
+	return mr.skLoglet.LeaderID()
+}
+
+// RangeLeaderIDByPartitionID returns the currently known Raft leader node ID
+// for partitionID, or 0 if not mounted or no leader is known.
+func (rm *RangeManager) RangeLeaderIDByPartitionID(partitionID string) uint64 {
+	if rm == nil || partitionID == "" {
+		return 0
+	}
+	rm.mu.RLock()
+	mr := rm.rangesByPartID[partitionID]
+	rm.mu.RUnlock()
+	if mr == nil || mr.skLoglet == nil {
+		return 0
+	}
+	return mr.skLoglet.LeaderID()
 }
 
 // RangeCount returns the number of ranges currently mounted on this RangeManager.
@@ -620,7 +701,9 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 			conflict.state.label(), conflict.rangeID, conflict.startKey, conflict.endKey)
 	}
 	descClone := desc.Clone()
+	mountDone := make(chan struct{})
 	rm.mountingSpans[desc.RangeID] = descClone
+	rm.mountingDone[desc.RangeID] = mountDone
 	rm.activeSpans.insertAt(insertPos, rangeSpanEntry{
 		startKey: descClone.StartKey,
 		endKey:   descClone.EndKey,
@@ -643,8 +726,10 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 		if !committed {
 			rm.mu.Lock()
 			delete(rm.mountingSpans, desc.RangeID)
+			delete(rm.mountingDone, desc.RangeID)
 			rm.activeSpans.remove(descClone.StartKey, desc.RangeID)
 			rm.mu.Unlock()
+			close(mountDone)
 		}
 	}()
 
@@ -675,6 +760,7 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 	})
 
 	wrappedLoglet := &compactionBridgingLoglet{inner: skLoglet}
+	parentRangeID := desc.RangeID
 	hostCfg := virtuallog.PartitionHostConfig{
 		PartitionID:            partID,
 		OwnerID:                rm.ownerID,
@@ -685,8 +771,45 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 		Loglet:                 wrappedLoglet,
 		ApplyFuncFactory:       rm.applyFuncFactory,
 		CanBatchApply:          rm.canBatchApply,
+		ExtractRoutingKey:      rm.extractRoutingKey,
 		AllowNoSnapshotBackend: true,
-		World:                  rm.world,
+		OnSplitApplied: func(left, right virtuallog.RangeBoundsDescriptor) {
+			rm.handleSplitApplied(parentRangeID, left, right)
+		},
+		World: rm.world,
+	}
+
+	// Persist initial LocalRangeMeta BEFORE opening PartitionHost / starting
+	// background tailing so an in-flight SplitBarrier/MergeBarrier replay can
+	// never race with and be overwritten by this initial write.
+	var (
+		wroteInitMeta bool
+		initMetaKey   []byte
+		initMetaRaw   []byte
+	)
+	if rm.db != nil {
+		if _, found, rerr := virtuallog.ReadLocalRangeMeta(rm.db, partID); rerr == nil && !found {
+			initMeta := virtuallog.LocalRangeMeta{
+				PartitionID: partID,
+				Bounds:      bounds.Clone(),
+				RangeEpoch:  desc.RangeEpoch,
+			}
+			if rawMeta, jerr := json.Marshal(initMeta); jerr == nil {
+				initMetaKey = []byte(replication.SystemRangePrefix + partID + "/\x00meta")
+				initMetaRaw = rawMeta
+				if serr := rm.db.Set(initMetaKey, initMetaRaw); serr == nil {
+					wroteInitMeta = true
+				}
+			}
+		}
+	}
+	rollbackInitMeta := func() {
+		if !wroteInitMeta || rm.db == nil {
+			return
+		}
+		if curRaw, gerr := rm.db.Get(initMetaKey); gerr == nil && bytes.Equal(curRaw, initMetaRaw) {
+			_ = rm.db.Delete(initMetaKey)
+		}
 	}
 
 	var host *virtuallog.PartitionHost
@@ -701,6 +824,7 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 	}
 	if err != nil {
 		_ = skLoglet.Close()
+		rollbackInitMeta()
 		return nil, fmt.Errorf("range manager: open partition host %s: %w", partID, err)
 	}
 	hostPtr.Store(host)
@@ -717,36 +841,91 @@ func (rm *RangeManager) MountRange(ctx context.Context, mcfg MountRangeConfig) (
 	}
 
 	rm.mu.Lock()
-	delete(rm.mountingSpans, desc.RangeID)
 	if rm.closed {
-		rm.activeSpans.remove(descClone.StartKey, desc.RangeID)
 		rm.mu.Unlock()
 		_ = host.Close()
+		rollbackInitMeta()
 		return nil, virtuallog.ErrClosed
 	}
+	delete(rm.mountingSpans, desc.RangeID)
+	delete(rm.mountingDone, desc.RangeID)
 	rm.rangesByID[desc.RangeID] = mr
 	rm.rangesByPartID[partID] = mr
 	rm.activeSpans.setState(descClone.StartKey, desc.RangeID, rangeSpanMounted)
 	committed = true
 	rm.mu.Unlock()
+	close(mountDone)
 
 	return host, nil
 }
 
-// UpdateRangeEpoch updates the structural RangeEpoch on a mounted range host.
+func (rm *RangeManager) handleSplitApplied(parentID rangedir.RangeID, left, right virtuallog.RangeBoundsDescriptor) {
+	if right.RangeID == 0 {
+		return
+	}
+	rightID := rangedir.RangeID(right.RangeID)
+
+	rm.mu.RLock()
+	if rm.closed {
+		rm.mu.RUnlock()
+		return
+	}
+	if _, already := rm.rangesByID[rightID]; already {
+		rm.mu.RUnlock()
+		return
+	}
+	if _, mounting := rm.mountingSpans[rightID]; mounting {
+		rm.mu.RUnlock()
+		return
+	}
+	parent := rm.rangesByID[parentID]
+	if parent == nil {
+		rm.mu.RUnlock()
+		return
+	}
+	leftDesc := parent.desc.Clone()
+	leftDesc.StartKey = append([]byte(nil), left.Bounds.StartKey...)
+	leftDesc.EndKey = append([]byte(nil), left.Bounds.EndKey...)
+	if left.RangeEpoch > 0 {
+		leftDesc.RangeEpoch = left.RangeEpoch
+	}
+	rightDesc := parent.desc.Clone()
+	rightDesc.RangeID = rightID
+	rightDesc.StartKey = append([]byte(nil), right.Bounds.StartKey...)
+	rightDesc.EndKey = append([]byte(nil), right.Bounds.EndKey...)
+	if right.RangeEpoch > 0 {
+		rightDesc.RangeEpoch = right.RangeEpoch
+	}
+	rm.bgWG.Add(1)
+	rm.mu.RUnlock()
+
+	go func() {
+		defer rm.bgWG.Done()
+		_, _ = rm.BootSplitRight(rm.bgCtx, leftDesc, rightDesc)
+	}()
+}
+
+// UpdateRangeEpoch updates the structural RangeEpoch on a mounted range host,
+// rejecting updates that would roll back either the manager's or the host's
+// current epoch.
 func (rm *RangeManager) UpdateRangeEpoch(rangeID rangedir.RangeID, newEpoch uint64) error {
 	rm.mu.Lock()
+	defer rm.mu.Unlock()
 	mr, ok := rm.rangesByID[rangeID]
 	if !ok {
-		rm.mu.Unlock()
 		return tcp.ErrRangeNotFound
 	}
-	mr.desc.RangeEpoch = newEpoch
-	host := mr.host
-	rm.mu.Unlock()
-	if host != nil {
-		host.SetRangeEpoch(newEpoch)
+	if newEpoch < mr.desc.RangeEpoch {
+		return fmt.Errorf("%w: range %d cannot roll back epoch %d -> %d",
+			rangedir.ErrStaleRangeEpoch, rangeID, mr.desc.RangeEpoch, newEpoch)
 	}
+	if mr.host != nil {
+		if curEpoch, ok := mr.host.SetRangeEpochIfAtLeast(newEpoch); !ok {
+			return fmt.Errorf("%w: range %d cannot roll back epoch %d -> %d",
+				rangedir.ErrStaleRangeEpoch, rangeID, curEpoch, newEpoch)
+		}
+	}
+	mr.desc.RangeEpoch = newEpoch
 	return nil
 }
 
@@ -763,16 +942,19 @@ func (rm *RangeManager) UpdateRangeBounds(rangeID rangedir.RangeID, startKey, en
 	}
 
 	rm.mu.Lock()
+	defer rm.mu.Unlock()
 	mr, ok := rm.rangesByID[rangeID]
 	if !ok {
-		rm.mu.Unlock()
 		return tcp.ErrRangeNotFound
+	}
+	if newEpoch > 0 && newEpoch < mr.desc.RangeEpoch {
+		return fmt.Errorf("%w: range %d cannot roll back epoch %d -> %d",
+			rangedir.ErrStaleRangeEpoch, rangeID, mr.desc.RangeEpoch, newEpoch)
 	}
 	oldStart := mr.desc.StartKey
 	oldEnd := mr.desc.EndKey
 	rm.activeSpans.remove(oldStart, rangeID)
-	insertPos, conflict, overlaps := rm.activeSpans.findOverlap(nextBounds.StartKey, nextBounds.EndKey)
-	if overlaps {
+	restoreOld := func() {
 		restorePos := rm.activeSpans.searchStart(oldStart)
 		rm.activeSpans.insertAt(restorePos, rangeSpanEntry{
 			startKey: oldStart,
@@ -780,10 +962,20 @@ func (rm *RangeManager) UpdateRangeBounds(rangeID rangedir.RangeID, startKey, en
 			rangeID:  rangeID,
 			state:    rangeSpanMounted,
 		})
-		rm.mu.Unlock()
+	}
+	insertPos, conflict, overlaps := rm.activeSpans.findOverlap(nextBounds.StartKey, nextBounds.EndKey)
+	if overlaps {
+		restoreOld()
 		return fmt.Errorf("%w: updated range %d [%x,%x) overlaps %s range %d [%x,%x)",
 			virtuallog.ErrInvalidConfig, rangeID, nextBounds.StartKey, nextBounds.EndKey,
 			conflict.state.label(), conflict.rangeID, conflict.startKey, conflict.endKey)
+	}
+	if mr.host != nil && newEpoch > 0 {
+		if curEpoch, ok := mr.host.SetRangeEpochIfAtLeast(newEpoch); !ok {
+			restoreOld()
+			return fmt.Errorf("%w: range %d cannot roll back epoch %d -> %d",
+				rangedir.ErrStaleRangeEpoch, rangeID, curEpoch, newEpoch)
+		}
 	}
 	rm.activeSpans.insertAt(insertPos, rangeSpanEntry{
 		startKey: nextBounds.StartKey,
@@ -797,11 +989,6 @@ func (rm *RangeManager) UpdateRangeBounds(rangeID rangedir.RangeID, startKey, en
 		mr.desc.RangeEpoch = newEpoch
 	}
 	mr.bounds = nextBounds.Clone()
-	host := mr.host
-	rm.mu.Unlock()
-	if host != nil && newEpoch > 0 {
-		host.SetRangeEpoch(newEpoch)
-	}
 	return nil
 }
 
@@ -818,6 +1005,124 @@ func (rm *RangeManager) CompactRangeWAL(ctx context.Context, rangeID rangedir.Ra
 	return mr.skLoglet.CompactBefore(ctx, upToIndex)
 }
 
+// BootSplitRight implements rangedir.RangeHostRegistry by shrinking the mounted
+// left range's in-memory bounds to [left.StartKey, left.EndKey) (which equals
+// right.StartKey) and mounting right idempotently onto SharedDB and the shared
+// Safekeeper Engine.
+func (rm *RangeManager) BootSplitRight(ctx context.Context, left, right rangedir.RangeDescriptor) (*virtuallog.PartitionHost, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := left.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: invalid left split descriptor: %v", virtuallog.ErrInvalidConfig, err)
+	}
+	if err := right.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: invalid right split descriptor: %v", virtuallog.ErrInvalidConfig, err)
+	}
+
+	leftHost := rm.Host(left.RangeID)
+	if leftHost != nil {
+		endKey := left.EndKey
+		if len(endKey) == 0 {
+			endKey = right.StartKey
+		}
+		if err := rm.UpdateRangeBounds(left.RangeID, left.StartKey, endKey, left.RangeEpoch); err != nil && !errors.Is(err, tcp.ErrRangeNotFound) {
+			return nil, fmt.Errorf("range manager: update left range %d bounds for split: %w", left.RangeID, err)
+		}
+	}
+
+	for {
+		if existing := rm.Host(right.RangeID); existing != nil {
+			_ = rm.UpdateRangeBounds(right.RangeID, right.StartKey, right.EndKey, right.RangeEpoch)
+			return existing, nil
+		}
+		rm.mu.RLock()
+		waitCh := rm.mountingDone[right.RangeID]
+		closed := rm.closed
+		rm.mu.RUnlock()
+		if closed {
+			return nil, virtuallog.ErrClosed
+		}
+		if waitCh != nil {
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		isLearner := slices.Contains(right.Learners, rm.nodeID)
+		role := virtuallog.RoleFollower
+		switch {
+		case isLearner:
+			role = virtuallog.RoleFollower
+		case leftHost != nil:
+			role = leftHost.Role()
+		case len(right.Voters) == 0 || slices.Contains(right.Voters, rm.nodeID):
+			role = virtuallog.RolePrimary
+		}
+
+		host, err := rm.MountRange(ctx, MountRangeConfig{
+			Descriptor:       right,
+			Role:             role,
+			AutoStartTailing: role == virtuallog.RoleFollower,
+			Join:             isLearner,
+		})
+		if err != nil {
+			if existing := rm.Host(right.RangeID); existing != nil {
+				return existing, nil
+			}
+			rm.mu.RLock()
+			stillMounting := rm.mountingDone[right.RangeID]
+			rm.mu.RUnlock()
+			if stillMounting != nil {
+				select {
+				case <-stillMounting:
+					continue
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return nil, err
+		}
+		return host, nil
+	}
+}
+
+// RetireMergedRight implements rangedir.RangeHostRegistry by unmounting rightID's
+// PartitionHost and Safekeeper group WITHOUT purging user keys in SharedDB (since
+// those keys now belong to merged) and widening mounted merged.RangeID's bounds
+// to [merged.StartKey, merged.EndKey).
+func (rm *RangeManager) RetireMergedRight(ctx context.Context, rightID rangedir.RangeID, merged rangedir.RangeDescriptor) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := rm.UnmountRange(ctx, rightID); err != nil {
+		return err
+	}
+	if merged.RangeID.Valid() && rm.Host(merged.RangeID) != nil {
+		if err := rm.UpdateRangeBounds(merged.RangeID, merged.StartKey, merged.EndKey, merged.RangeEpoch); err != nil && !errors.Is(err, tcp.ErrRangeNotFound) {
+			return err
+		}
+	}
+	return nil
+}
+
+// UnmountRange closes ONLY rangeID's PartitionHost and Raft group (NEVER closing
+// SharedDB and NEVER purging user keys in SharedDB) and compacts its GroupWALStore
+// group cleanly. Used during merge retirement where user keys remain owned by
+// the surviving merged range. Idempotent if rangeID is not mounted.
+func (rm *RangeManager) UnmountRange(ctx context.Context, rangeID rangedir.RangeID) error {
+	return rm.removeRangeInternal(ctx, rangeID, false)
+}
+
 // RemoveRange closes ONLY rangeID's PartitionHost and Raft group (NEVER closing
 // SharedDB), purges [StartKey, EndKey) and its "\x00sys/range/<partID>/"
 // metadata via replication.PurgeRangeKeys, and compacts its GroupWALStore group
@@ -825,6 +1130,10 @@ func (rm *RangeManager) CompactRangeWAL(ctx context.Context, rangeID rangedir.Ra
 // [StartKey, EndKey) span remain fenced against concurrent MountRange calls.
 // Idempotent if rangeID is not mounted.
 func (rm *RangeManager) RemoveRange(ctx context.Context, rangeID rangedir.RangeID) error {
+	return rm.removeRangeInternal(ctx, rangeID, true)
+}
+
+func (rm *RangeManager) removeRangeInternal(ctx context.Context, rangeID rangedir.RangeID, purgeKeys bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -888,12 +1197,14 @@ func (rm *RangeManager) RemoveRange(ctx context.Context, rangeID rangedir.RangeI
 		}
 	}
 
-	// Purge ONLY [StartKey, EndKey) + \x00sys/range/<partID>/ metadata from SharedDB.
-	if _, err := replication.PurgeRangeKeys(ctx, rm.db, mr.bounds, mr.partID, replication.RangeSnapshotCutOptions{
-		Bounds:                  mr.bounds.Clone(),
-		UseSystemRangeNamespace: true,
-	}); err != nil && firstErr == nil {
-		firstErr = err
+	if purgeKeys {
+		// Purge ONLY [StartKey, EndKey) + \x00sys/range/<partID>/ metadata from SharedDB.
+		if _, err := replication.PurgeRangeKeys(ctx, rm.db, mr.bounds, mr.partID, replication.RangeSnapshotCutOptions{
+			Bounds:                  mr.bounds.Clone(),
+			UseSystemRangeNamespace: true,
+		}); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	return firstErr
 }
@@ -968,6 +1279,9 @@ func (rm *RangeManager) Close() error {
 		return nil
 	}
 	rm.closed = true
+	if rm.bgCancel != nil {
+		rm.bgCancel()
+	}
 	mounted := make([]*managedRange, 0, len(rm.rangesByID))
 	for id, mr := range rm.rangesByID {
 		mounted = append(mounted, mr)
@@ -975,15 +1289,15 @@ func (rm *RangeManager) Close() error {
 		delete(rm.rangesByPartID, mr.partID)
 		rm.activeSpans.remove(mr.desc.StartKey, id)
 	}
+	inFlightMounts := make([]chan struct{}, 0, len(rm.mountingDone))
+	for _, ch := range rm.mountingDone {
+		inFlightMounts = append(inFlightMounts, ch)
+	}
 	inFlightRemovals := make([]chan struct{}, 0, len(rm.removingDone))
 	for _, ch := range rm.removingDone {
 		inFlightRemovals = append(inFlightRemovals, ch)
 	}
 	rm.mu.Unlock()
-
-	for _, ch := range inFlightRemovals {
-		<-ch
-	}
 
 	var firstErr error
 	record := func(err error) {
@@ -1005,6 +1319,15 @@ func (rm *RangeManager) Close() error {
 	if rm.raftTransport != nil {
 		record(rm.raftTransport.Close())
 	}
+
+	rm.bgWG.Wait()
+	for _, ch := range inFlightMounts {
+		<-ch
+	}
+	for _, ch := range inFlightRemovals {
+		<-ch
+	}
+
 	if rm.walStore != nil {
 		record(rm.walStore.Close())
 	}
