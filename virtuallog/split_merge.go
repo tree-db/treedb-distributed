@@ -157,21 +157,93 @@ type MergeApplyResult struct {
 	Duplicate     bool
 }
 
+// SplitOriginInfo records the parent partition and exact parent WAL watermark
+// at which a split child inherited its baseline keys with zero user-key copies.
+type SplitOriginInfo struct {
+	ParentPartitionID  string                `json:"parent_partition_id"`
+	ParentRangeID      uint64                `json:"parent_range_id,omitempty"`
+	ParentCutWatermark replication.Watermark `json:"parent_cut_watermark"`
+	SplitRangeEpoch    uint64                `json:"split_range_epoch"`
+}
+
+const maxInheritedRangeCuts = 64
+
+// InheritedRangeCut records an ancestor or merged range's committed WAL
+// watermark cut that this range has already inherited transitively across
+// splits, merges, and split-baseline snapshot installs.
+type InheritedRangeCut struct {
+	RangeID     uint64                `json:"range_id"`
+	PartitionID string                `json:"partition_id,omitempty"`
+	Watermark   replication.Watermark `json:"watermark"`
+}
+
+func cloneInheritedRangeCuts(in []InheritedRangeCut) []InheritedRangeCut {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]InheritedRangeCut, len(in))
+	copy(out, in)
+	return out
+}
+
+func watermarkAfter(a, b replication.Watermark) bool {
+	if a.Epoch != b.Epoch {
+		return a.Epoch > b.Epoch
+	}
+	return a.Index > b.Index
+}
+
+func mergeInheritedRangeCuts(base []InheritedRangeCut, extras ...InheritedRangeCut) []InheritedRangeCut {
+	out := cloneInheritedRangeCuts(base)
+	for _, e := range extras {
+		if e.RangeID == 0 {
+			continue
+		}
+		foundIdx := -1
+		for i := range out {
+			if out[i].RangeID == e.RangeID {
+				foundIdx = i
+				break
+			}
+		}
+		if foundIdx >= 0 {
+			merged := out[foundIdx]
+			if watermarkAfter(e.Watermark, merged.Watermark) {
+				merged.Watermark = e.Watermark
+			}
+			if merged.PartitionID == "" {
+				merged.PartitionID = e.PartitionID
+			}
+			out = append(out[:foundIdx], out[foundIdx+1:]...)
+			out = append(out, merged)
+		} else {
+			out = append(out, e)
+		}
+	}
+	if len(out) > maxInheritedRangeCuts {
+		out = append([]InheritedRangeCut(nil), out[len(out)-maxInheritedRangeCuts:]...)
+	}
+	return out
+}
+
 // LocalRangeMeta is persisted atomically under "\x00sys/range/<partID>/\x00meta"
 // inside the same treedb.Batch as the range watermark(s) so crash-restart
 // immediately restores post-split/post-merge bounds and pending _meta
 // publications idempotently.
 type LocalRangeMeta struct {
-	PartitionID    string                  `json:"partition_id"`
-	Bounds         replication.RangeBounds `json:"bounds"`
-	RangeEpoch     uint64                  `json:"range_epoch"`
-	Retired        bool                    `json:"retired,omitempty"`
-	FrozenForMerge *FrozenMergeState       `json:"frozen_for_merge,omitempty"`
-	MergedInto     *RangeBoundsDescriptor  `json:"merged_into,omitempty"`
-	PendingSplit   *SplitBarrierPayload    `json:"pending_split,omitempty"`
-	PendingMerge   *MergeBarrierPayload    `json:"pending_merge,omitempty"`
-	LastSplit      *SplitBarrierPayload    `json:"last_split,omitempty"`
-	LastMerge      *MergeBarrierPayload    `json:"last_merge,omitempty"`
+	PartitionID       string                  `json:"partition_id"`
+	Bounds            replication.RangeBounds `json:"bounds"`
+	RangeEpoch        uint64                  `json:"range_epoch"`
+	Retired           bool                    `json:"retired,omitempty"`
+	BaselineInstalled bool                    `json:"baseline_installed,omitempty"`
+	FrozenForMerge    *FrozenMergeState       `json:"frozen_for_merge,omitempty"`
+	MergedInto        *RangeBoundsDescriptor  `json:"merged_into,omitempty"`
+	SplitOrigin       *SplitOriginInfo        `json:"split_origin,omitempty"`
+	InheritedCuts     []InheritedRangeCut     `json:"inherited_cuts,omitempty"`
+	PendingSplit      *SplitBarrierPayload    `json:"pending_split,omitempty"`
+	PendingMerge      *MergeBarrierPayload    `json:"pending_merge,omitempty"`
+	LastSplit         *SplitBarrierPayload    `json:"last_split,omitempty"`
+	LastMerge         *MergeBarrierPayload    `json:"last_merge,omitempty"`
 }
 
 type rangeTransitionHint struct {
@@ -997,6 +1069,25 @@ func (h *PartitionHost) FreezeForMergeWithExpectation(
 		curWM.Epoch = sealedEpoch
 	}
 
+	existingMeta, hasMeta, merr := ReadLocalRangeMeta(h.db, h.partitionID)
+	if merr != nil {
+		h.dbMu.Unlock()
+		return replication.Watermark{}, fmt.Errorf("virtuallog: read local range meta for freeze: %w", merr)
+	}
+	var (
+		preservedOrigin   *SplitOriginInfo
+		preservedCuts     []InheritedRangeCut
+		baselineInstalled bool
+	)
+	if hasMeta {
+		baselineInstalled = existingMeta.BaselineInstalled
+		preservedCuts = cloneInheritedRangeCuts(existingMeta.InheritedCuts)
+		if existingMeta.SplitOrigin != nil {
+			cp := *existingMeta.SplitOrigin
+			preservedOrigin = &cp
+		}
+	}
+
 	st := h.loadRangeState()
 	frozen := FrozenMergeState{
 		LeftPartitionID:  leftPartitionID,
@@ -1005,11 +1096,14 @@ func (h *PartitionHost) FreezeForMergeWithExpectation(
 		RightSealedIndex: curWM.Index,
 	}
 	meta := LocalRangeMeta{
-		PartitionID:    h.partitionID,
-		Bounds:         st.bounds.Clone(),
-		RangeEpoch:     st.epoch, // Keep current epoch; do NOT publish uncommitted N+1!
-		Retired:        true,
-		FrozenForMerge: &frozen,
+		PartitionID:       h.partitionID,
+		Bounds:            st.bounds.Clone(),
+		RangeEpoch:        st.epoch, // Keep current epoch; do NOT publish uncommitted N+1!
+		Retired:           true,
+		BaselineInstalled: baselineInstalled,
+		FrozenForMerge:    &frozen,
+		SplitOrigin:       preservedOrigin,
+		InheritedCuts:     preservedCuts,
 	}
 	metaRaw, err := json.Marshal(meta)
 	if err != nil {
@@ -1285,13 +1379,35 @@ func (h *PartitionHost) applySplitBarrierUnderApplyMu(
 	parentWM.term = env.Watermark.Term
 	parentWM.index = env.Watermark.Index
 
+	existingLeftMeta, hasLeftMeta, err := ReadLocalRangeMeta(h.db, h.partitionID)
+	if err != nil {
+		h.dbMu.Unlock()
+		return replication.ApplyResult{}, err
+	}
+	var (
+		preservedOrigin       *SplitOriginInfo
+		leftInheritedCuts     []InheritedRangeCut
+		leftBaselineInstalled bool
+	)
+	if hasLeftMeta {
+		leftBaselineInstalled = existingLeftMeta.BaselineInstalled
+		leftInheritedCuts = cloneInheritedRangeCuts(existingLeftMeta.InheritedCuts)
+		if existingLeftMeta.SplitOrigin != nil {
+			cp := *existingLeftMeta.SplitOrigin
+			preservedOrigin = &cp
+		}
+	}
+
 	splitCopy := cloneSplitPayload(&p)
 	leftMeta := LocalRangeMeta{
-		PartitionID:  h.partitionID,
-		Bounds:       leftBounds.Clone(),
-		RangeEpoch:   p.NextRangeEpoch,
-		PendingSplit: splitCopy,
-		LastSplit:    splitCopy,
+		PartitionID:       h.partitionID,
+		Bounds:            leftBounds.Clone(),
+		RangeEpoch:        p.NextRangeEpoch,
+		BaselineInstalled: leftBaselineInstalled,
+		SplitOrigin:       preservedOrigin,
+		InheritedCuts:     leftInheritedCuts,
+		PendingSplit:      splitCopy,
+		LastSplit:         splitCopy,
 	}
 	leftMetaRaw, err := json.Marshal(leftMeta)
 	if err != nil {
@@ -1314,10 +1430,23 @@ func (h *PartitionHost) applySplitBarrierUnderApplyMu(
 
 	var rightMetaRaw []byte
 	if !rightHasMeta || existingRightMeta.RangeEpoch < p.NextRangeEpoch {
+		parentRangeID := parseRangeIDFromPartitionID(h.partitionID)
+		rightCuts := mergeInheritedRangeCuts(leftInheritedCuts, InheritedRangeCut{
+			RangeID:     parentRangeID,
+			PartitionID: h.partitionID,
+			Watermark:   env.Watermark,
+		})
 		rightMeta := LocalRangeMeta{
 			PartitionID: p.NewPartitionID,
 			Bounds:      rightBounds.Clone(),
 			RangeEpoch:  p.NextRangeEpoch,
+			SplitOrigin: &SplitOriginInfo{
+				ParentPartitionID:  h.partitionID,
+				ParentRangeID:      parentRangeID,
+				ParentCutWatermark: env.Watermark,
+				SplitRangeEpoch:    p.NextRangeEpoch,
+			},
+			InheritedCuts: rightCuts,
 		}
 		rightMetaRaw, err = json.Marshal(rightMeta)
 		if err != nil {
@@ -1543,13 +1672,82 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 	leftWM.term = env.Watermark.Term
 	leftWM.index = env.Watermark.Index
 
+	existingLeftMeta, hasLeftMeta, err := ReadLocalRangeMeta(h.db, h.partitionID)
+	if err != nil {
+		h.dbMu.Unlock()
+		return replication.ApplyResult{}, err
+	}
+	var (
+		preservedOrigin       *SplitOriginInfo
+		leftInheritedCuts     []InheritedRangeCut
+		leftBaselineInstalled bool
+	)
+	if hasLeftMeta {
+		leftBaselineInstalled = existingLeftMeta.BaselineInstalled
+		leftInheritedCuts = cloneInheritedRangeCuts(existingLeftMeta.InheritedCuts)
+		if existingLeftMeta.SplitOrigin != nil {
+			cp := *existingLeftMeta.SplitOrigin
+			preservedOrigin = &cp
+		}
+	}
+
+	existingRightMeta, hasRightMeta, rerr := ReadLocalRangeMeta(h.db, p.RightPartitionID)
+	if rerr != nil {
+		h.dbMu.Unlock()
+		return replication.ApplyResult{}, fmt.Errorf("virtuallog: read retired right range meta for merge: %w", rerr)
+	}
+	var (
+		frozenState            *FrozenMergeState
+		preservedRightOrig     *SplitOriginInfo
+		rightInheritedCuts     []InheritedRangeCut
+		rightBaselineInstalled bool
+	)
+	if hasRightMeta {
+		rightBaselineInstalled = existingRightMeta.BaselineInstalled
+		rightInheritedCuts = cloneInheritedRangeCuts(existingRightMeta.InheritedCuts)
+		if existingRightMeta.FrozenForMerge != nil {
+			cp := *existingRightMeta.FrozenForMerge
+			frozenState = &cp
+		}
+		if existingRightMeta.SplitOrigin != nil {
+			cp := *existingRightMeta.SplitOrigin
+			preservedRightOrig = &cp
+		}
+	}
+	if frozenState == nil {
+		frozenState = &FrozenMergeState{
+			LeftPartitionID:  h.partitionID,
+			LeftRangeID:      parseRangeIDFromPartitionID(h.partitionID),
+			RightSealedEpoch: p.RightSealedEpoch,
+			RightSealedIndex: p.RightSealedIndex,
+		}
+	}
+
+	rightRangeID := p.RightRangeID
+	if rightRangeID == 0 {
+		rightRangeID = parseRangeIDFromPartitionID(p.RightPartitionID)
+	}
+	mergedExtras := append(cloneInheritedRangeCuts(rightInheritedCuts), InheritedRangeCut{
+		RangeID:     rightRangeID,
+		PartitionID: p.RightPartitionID,
+		Watermark: replication.Watermark{
+			PartitionID: p.RightPartitionID,
+			Epoch:       frozenState.RightSealedEpoch,
+			Index:       frozenState.RightSealedIndex,
+		},
+	})
+	mergedInheritedCuts := mergeInheritedRangeCuts(leftInheritedCuts, mergedExtras...)
+
 	mergeCopy := cloneMergePayload(&p)
 	leftMeta := LocalRangeMeta{
-		PartitionID:  h.partitionID,
-		Bounds:       mergedBounds.Clone(),
-		RangeEpoch:   p.NextRangeEpoch,
-		PendingMerge: mergeCopy,
-		LastMerge:    mergeCopy,
+		PartitionID:       h.partitionID,
+		Bounds:            mergedBounds.Clone(),
+		RangeEpoch:        p.NextRangeEpoch,
+		BaselineInstalled: leftBaselineInstalled,
+		SplitOrigin:       preservedOrigin,
+		InheritedCuts:     mergedInheritedCuts,
+		PendingMerge:      mergeCopy,
+		LastMerge:         mergeCopy,
 	}
 	leftMetaRaw, err := json.Marshal(leftMeta)
 	if err != nil {
@@ -1570,9 +1768,13 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 			StartKey: append([]byte(nil), p.RightStartKey...),
 			EndKey:   append([]byte(nil), p.RightEndKey...),
 		},
-		RangeEpoch: p.NextRangeEpoch,
-		Retired:    true,
-		MergedInto: &mergedPtr,
+		RangeEpoch:        p.NextRangeEpoch,
+		Retired:           true,
+		BaselineInstalled: rightBaselineInstalled,
+		FrozenForMerge:    frozenState,
+		MergedInto:        &mergedPtr,
+		SplitOrigin:       preservedRightOrig,
+		InheritedCuts:     rightInheritedCuts,
 	}
 	rightMetaRaw, err := json.Marshal(rightMeta)
 	if err != nil {

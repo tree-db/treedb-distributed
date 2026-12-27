@@ -844,7 +844,7 @@ func (c *P2PRangeStreamClient) FetchAndInstall(
 ) (replication.RangeSnapshotStats, error) {
 	var stats replication.RangeSnapshotStats
 	err := c.streamFromPeer(ctx, addr, req, replication.Watermark{}, checkLocalEpoch, func(r io.Reader) error {
-		st, ierr := replication.InstallRangeSnapshotCutStream(ctx, db, r, opts)
+		st, ierr := virtuallog.InstallRangeSnapshotStream(ctx, db, r, opts)
 		if ierr != nil {
 			return ierr
 		}

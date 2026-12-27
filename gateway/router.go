@@ -48,6 +48,7 @@ const (
 
 	nativeFlagOmitResultIDs    byte = 1 << 0
 	nativeFlagOmitResponseMeta byte = 1 << 1
+	nativeFlagHasRoutingKey    byte = 1 << 2
 
 	nativeApplyStatusOK  byte = 0
 	nativeApplyStatusErr byte = 1
@@ -1094,9 +1095,12 @@ func (r *Router) HandleGatewayForwardHTTP(w http.ResponseWriter, req *http.Reque
 			return
 		}
 	}
-	routingKey := fwd.RoutingKey
-	if len(routingKey) == 0 && hasExtractedKey {
-		routingKey = extractedKey
+	// Never trust caller-supplied HTTP fwd.RoutingKey over the replicated
+	// envelope's embedded routing key so forwarding and WAL apply share the
+	// exact same non-spoofable key.
+	routingKey := extractedKey
+	if !hasExtractedKey {
+		routingKey = fwd.RoutingKey
 	}
 
 	res, err := host.ProposeWithRangeCheck(req.Context(), fwd.ExpectedEpoch, routingKey, fwd.IdemKey, payload, nil)
@@ -1162,9 +1166,12 @@ func ExtractPayloadRoutingKey(raw []byte) ([]byte, bool) {
 	}
 	switch raw[1] {
 	case gatewayOpNativeEntryV1:
-		entry, _, err := decodeNativeGatewayPayload(raw)
+		entry, _, routingKey, err := decodeNativeGatewayPayloadWithRoutingKey(raw)
 		if err != nil {
 			return nil, false
+		}
+		if len(routingKey) > 0 {
+			return append([]byte(nil), routingKey...), true
 		}
 		return extractNativeRoutingKeyFromEntry(entry)
 	case gatewayOpSQLStmtV1:
@@ -1182,6 +1189,10 @@ func ExtractPayloadRoutingKey(raw []byte) ([]byte, bool) {
 }
 
 func encodeNativeGatewayPayload(entry []byte, meta nativewire.ClusterRequestMetadata) ([]byte, error) {
+	return encodeNativeGatewayPayloadWithRoutingKey(entry, meta, nil)
+}
+
+func encodeNativeGatewayPayloadWithRoutingKey(entry []byte, meta nativewire.ClusterRequestMetadata, routingKey []byte) ([]byte, error) {
 	if len(entry) == 0 {
 		return nil, fmt.Errorf("%w: empty nativewire command entry", virtuallog.ErrInvalidConfig)
 	}
@@ -1192,23 +1203,38 @@ func encodeNativeGatewayPayload(entry []byte, meta nativewire.ClusterRequestMeta
 	if meta.OmitResponseMeta {
 		flags |= nativeFlagOmitResponseMeta
 	}
-	buf := make([]byte, 8+len(entry))
+	total := 8 + len(entry)
+	if len(routingKey) > 0 {
+		flags |= nativeFlagHasRoutingKey
+		total += 4 + len(routingKey)
+	}
+	buf := make([]byte, total)
 	buf[0] = gatewayCmdMagic
 	buf[1] = gatewayOpNativeEntryV1
 	buf[2] = byte(meta.AckPolicy)
 	buf[3] = flags
 	binary.BigEndian.PutUint32(buf[4:8], uint32(len(entry)))
-	copy(buf[8:], entry)
+	copy(buf[8:8+len(entry)], entry)
+	if len(routingKey) > 0 {
+		off := 8 + len(entry)
+		binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(routingKey)))
+		copy(buf[off+4:], routingKey)
+	}
 	return buf, nil
 }
 
 func decodeNativeGatewayPayload(raw []byte) ([]byte, nativewire.ClusterRequestMetadata, error) {
+	entry, meta, _, err := decodeNativeGatewayPayloadWithRoutingKey(raw)
+	return entry, meta, err
+}
+
+func decodeNativeGatewayPayloadWithRoutingKey(raw []byte) ([]byte, nativewire.ClusterRequestMetadata, []byte, error) {
 	if len(raw) < 8 || raw[0] != gatewayCmdMagic || raw[1] != gatewayOpNativeEntryV1 {
-		return nil, nativewire.ClusterRequestMetadata{}, errors.New("gateway: malformed native command payload")
+		return nil, nativewire.ClusterRequestMetadata{}, nil, errors.New("gateway: malformed native command payload")
 	}
 	entryLen := int(binary.BigEndian.Uint32(raw[4:8]))
-	if entryLen <= 0 || 8+entryLen != len(raw) {
-		return nil, nativewire.ClusterRequestMetadata{}, fmt.Errorf("gateway: invalid native entry length %d (total=%d)", entryLen, len(raw))
+	if entryLen <= 0 || 8+entryLen > len(raw) {
+		return nil, nativewire.ClusterRequestMetadata{}, nil, fmt.Errorf("gateway: invalid native entry length %d (total=%d)", entryLen, len(raw))
 	}
 	flags := raw[3]
 	meta := nativewire.ClusterRequestMetadata{
@@ -1216,7 +1242,22 @@ func decodeNativeGatewayPayload(raw []byte) ([]byte, nativewire.ClusterRequestMe
 		OmitResultIDs:    flags&nativeFlagOmitResultIDs != 0,
 		OmitResponseMeta: flags&nativeFlagOmitResponseMeta != 0,
 	}
-	return raw[8:], meta, nil
+	entry := raw[8 : 8+entryLen]
+	if flags&nativeFlagHasRoutingKey == 0 {
+		if 8+entryLen != len(raw) {
+			return nil, nativewire.ClusterRequestMetadata{}, nil, fmt.Errorf("gateway: invalid native entry length %d (total=%d)", entryLen, len(raw))
+		}
+		return entry, meta, nil, nil
+	}
+	off := 8 + entryLen
+	if off+4 > len(raw) {
+		return nil, nativewire.ClusterRequestMetadata{}, nil, fmt.Errorf("gateway: truncated native routing key length (total=%d)", len(raw))
+	}
+	rkLen := int(binary.BigEndian.Uint32(raw[off : off+4]))
+	if rkLen <= 0 || off+4+rkLen != len(raw) {
+		return nil, nativewire.ClusterRequestMetadata{}, nil, fmt.Errorf("gateway: invalid native routing key length %d (total=%d)", rkLen, len(raw))
+	}
+	return entry, meta, raw[off+4:], nil
 }
 
 func encodeNativeApplyOK(encodedResult []byte) []byte {
