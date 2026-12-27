@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/engine/mvcc"
@@ -452,5 +453,78 @@ func TestNativeMVCCServer_AutoreviewHardeningRegression(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("Serve did not return after srv.Close() with live context")
+	}
+}
+
+// TestNativeMVCCServer_UpdateBSONSet_OversizedRejectedBeforeCommit verifies
+// that UpdateBSONSet rejects a merged BSON document exceeding maxSectionBytes
+// before committing, leaving the original document intact and readable.
+func TestNativeMVCCServer_UpdateBSONSet_OversizedRejectedBeforeCommit(t *testing.T) {
+	coord := buildInternalNativeMVCCCoord(t)
+	handler, err := NewNativeTxnHandler(coord, nil)
+	if err != nil {
+		t.Fatalf("NewNativeTxnHandler: %v", err)
+	}
+	handler.maxSectionBytes = 256
+	srv, err := NewNativeMVCCServer(handler)
+	if err != nil {
+		t.Fatalf("NewNativeMVCCServer: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer func() {
+		cancel()
+		_ = srv.Close()
+		_ = ln.Close()
+	}()
+	go func() { _ = srv.Serve(ctx, ln) }()
+
+	cli, err := nativewire.DialContext(ctx, "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+	if err := cli.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+
+	origDoc, err := bson.Marshal(bson.D{{Key: "_id", Value: "b1"}, {Key: "a", Value: "short"}})
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	if _, err := cli.InsertBatch(ctx, "bson_lim", collections.DocumentFormatBSON, [][]byte{[]byte("b1")}, [][]byte{origDoc}, nativewire.AckVisible); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	bigVal := make([]byte, 300)
+	for i := range bigVal {
+		bigVal[i] = 'z'
+	}
+	valType, valBytes, err := bson.MarshalValue(string(bigVal))
+	if err != nil {
+		t.Fatalf("bson.MarshalValue: %v", err)
+	}
+	if _, _, err := cli.UpdateBSONSet(ctx, "bson_lim", []byte("b1"), []collections.BSONSetField{
+		{Key: "big", Value: bson.RawValue{Type: valType, Value: valBytes}},
+	}, nativewire.AckVisible); err == nil {
+		t.Fatalf("expected UpdateBSONSet exceeding maxSectionBytes to fail with ErrResourceExhausted")
+	}
+
+	// Original document MUST remain intact and readable!
+	docs, pres, err := cli.GetMany(ctx, "bson_lim", [][]byte{[]byte("b1")})
+	if err != nil || len(pres) != 1 || !pres[0] {
+		t.Fatalf("GetMany after rejected UpdateBSONSet: pres=%v err=%v", pres, err)
+	}
+	var got struct {
+		ID  string `bson:"_id"`
+		A   string `bson:"a"`
+		Big string `bson:"big"`
+	}
+	if err := bson.Unmarshal(docs[0], &got); err != nil || got.A != "short" || got.Big != "" {
+		t.Fatalf("original document corrupted: %+v err=%v", got, err)
 	}
 }

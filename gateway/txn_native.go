@@ -45,13 +45,15 @@ type nativePreparedTxn struct {
 // with TrackReadSet OCC/SSI verification) and direct single-range 1-phase fast
 // path / multi-range 1-RTT Parallel Commit ExecuteBatch calls.
 type NativeTxnHandler struct {
-	coord          *txn.TxnCoordinator
-	routes         map[string]string
-	fallback       nativewire.ClusterSubmitter
-	lsnSeq         atomic.Uint64
-	catalogVersion atomic.Uint64
-	knownColls     sync.Map // collection name -> struct{}
-	isolation      txn.IsolationLevel
+	coord           *txn.TxnCoordinator
+	routes          map[string]string
+	fallback        nativewire.ClusterSubmitter
+	lsnSeq          atomic.Uint64
+	catalogVersion  atomic.Uint64
+	knownColls      sync.Map // collection name -> struct{}
+	maxSectionBytes int      // 0 -> nwMaxSectionBytes (16 MiB)
+	maxFrameBytes   int      // 0 -> nwMaxFrameBytes (64 MiB)
+	isolation       txn.IsolationLevel
 
 	mu             sync.Mutex
 	active         map[string]*nativePreparedTxn

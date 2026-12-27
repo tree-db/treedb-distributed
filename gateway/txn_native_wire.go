@@ -798,6 +798,30 @@ func nwApplyBSONSet(cur []byte, names [][]byte, rawValues [][]byte) ([]byte, boo
 	return out, !bytes.Equal(cur, out), nil
 }
 
+func (h *NativeTxnHandler) checkSingleDocumentWireLimit(id, doc []byte) error {
+	maxSec := nwMaxSectionBytes
+	if h != nil && h.maxSectionBytes > 0 {
+		maxSec = h.maxSectionBytes
+	}
+	maxFrame := nwMaxFrameBytes
+	if h != nil && h.maxFrameBytes > 0 {
+		maxFrame = h.maxFrameBytes
+	}
+	idsSecLen := 1 + nwUvarintLen(uint64(len(id))) + len(id)
+	docsSecLen := 1 + nwUvarintLen(uint64(len(doc))) + len(doc)
+	metaLen := len(nwReadMetaLinearizableSection())
+	frameLen := nwFrameHeaderLenV1 +
+		nwSectionEnvelopeLen(nwSecCursorMeta, 32) +
+		nwSectionEnvelopeLen(nwSecResponseMeta, metaLen) +
+		nwSectionEnvelopeLen(nwSecDocumentIDs, idsSecLen) +
+		nwSectionEnvelopeLen(nwSecDocuments, docsSecLen)
+	if idsSecLen > maxSec || docsSecLen > maxSec || frameLen > maxFrame {
+		return fmt.Errorf("%w: document exceeds nativewire max section/frame size (%d/%d)",
+			collections.ErrResponseTooLarge, maxSec, maxFrame)
+	}
+	return nil
+}
+
 func nwEffectiveAck(requested nativewire.AckPolicy) (nativewire.AckPolicy, error) {
 	if requested == 0 {
 		return nativewire.AckVisible, nil
@@ -1034,6 +1058,10 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 				}
 			}
 			for i := range ids {
+				if err := h.checkSingleDocumentWireLimit(ids[i], docs[i]); err != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, err
+				}
 				key, kerr := h.docKeyForCollection(collName, ids[i])
 				if kerr != nil {
 					_ = tx.Abort(ctx)
@@ -1141,6 +1169,10 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 		}
 		matched, modified := 0, 0
 		for i := range ids {
+			if err := h.checkSingleDocumentWireLimit(ids[i], docs[i]); err != nil {
+				_ = tx.Abort(ctx)
+				return nativewire.ClusterSubmitResult{}, err
+			}
 			key, kerr := h.docKeyForCollection(collName, ids[i])
 			if kerr != nil {
 				_ = tx.Abort(ctx)
@@ -1300,6 +1332,10 @@ func (h *NativeTxnHandler) SubmitCommandEntryV1(ctx context.Context, entry []byt
 				return nativewire.ClusterSubmitResult{}, uerr
 			}
 			if changed {
+				if err := h.checkSingleDocumentWireLimit(ids[0], updated); err != nil {
+					_ = tx.Abort(ctx)
+					return nativewire.ClusterSubmitResult{}, err
+				}
 				if err := tx.Put(key, updated); err != nil {
 					_ = tx.Abort(ctx)
 					return nativewire.ClusterSubmitResult{}, err
