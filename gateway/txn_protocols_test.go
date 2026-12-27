@@ -1634,5 +1634,52 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 		if res := c.SimpleQuery(`CREATE TABLE num_bad_spec (id TEXT PRIMARY KEY, amount NUMERIC(2, 5))`); res.err == nil || !strings.Contains(res.err.Error(), "22023") {
 			t.Fatalf("expected 22023 for invalid NUMERIC(2, 5), got: %+v", res)
 		}
+
+		// 23. Multiple inline REFERENCES constraints on a single column are all enforced.
+		if res := c.SimpleQuery(`CREATE TABLE ref_p1 (id INT PRIMARY KEY)`); res.err != nil {
+			t.Fatalf("CREATE TABLE ref_p1: %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE ref_p2 (id INT PRIMARY KEY)`); res.err != nil {
+			t.Fatalf("CREATE TABLE ref_p2: %v", res.err)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE ref_both (id INT PRIMARY KEY, pid INT REFERENCES ref_p1(id) REFERENCES ref_p2(id))`); res.err != nil {
+			t.Fatalf("CREATE TABLE ref_both: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO ref_p1 (id) VALUES (1)`); res.err != nil {
+			t.Fatalf("INSERT ref_p1: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO ref_both (id, pid) VALUES (2, 1)`); res.err == nil || !strings.Contains(res.err.Error(), "23503") {
+			t.Fatalf("expected 23503 when second inline REFERENCES parent is missing, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO ref_p2 (id) VALUES (1)`); res.err != nil {
+			t.Fatalf("INSERT ref_p2: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO ref_both (id, pid) VALUES (2, 1)`); res.err != nil {
+			t.Fatalf("expected INSERT ref_both to succeed when both parents exist: %v", res.err)
+		}
+
+		// 24. INT CHECK against decimal literal promotes via big.Rat.
+		if res := c.SimpleQuery(`CREATE TABLE int_dec_chk (id TEXT PRIMARY KEY, qty INT CHECK (qty > 0.5))`); res.err != nil {
+			t.Fatalf("CREATE TABLE int_dec_chk: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO int_dec_chk (id, qty) VALUES ('ok', 1)`); res.err != nil {
+			t.Fatalf("expected qty=1 to satisfy CHECK (qty > 0.5): %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO int_dec_chk (id, qty) VALUES ('bad', 0)`); res.err == nil || !strings.Contains(res.err.Error(), "23514") {
+			t.Fatalf("expected 23514 for qty=0 failing CHECK (qty > 0.5), got: %+v", res)
+		}
+
+		// 25. DEFAULT rejects trailing operator/expression tokens with 0A000 while allowing constraints.
+		if res := c.SimpleQuery(`CREATE TABLE dflt_expr_bad (id TEXT PRIMARY KEY, v INT DEFAULT 1 + 1)`); res.err == nil || !strings.Contains(res.err.Error(), "0A000") {
+			t.Fatalf("expected 0A000 for DEFAULT 1 + 1, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE dflt_expr_ok (id TEXT PRIMARY KEY, v INT DEFAULT 1 NOT NULL)`); res.err != nil {
+			t.Fatalf("expected DEFAULT 1 NOT NULL to succeed: %v", res.err)
+		}
+
+		// 26. NUMERIC precision > 1000 is rejected with 22023 before big.Int.Exp.
+		if res := c.SimpleQuery(`CREATE TABLE num_huge_spec (id TEXT PRIMARY KEY, v NUMERIC(1000000000, 0) DEFAULT 0)`); res.err == nil || !strings.Contains(res.err.Error(), "22023") {
+			t.Fatalf("expected 22023 for NUMERIC(1000000000, 0), got: %+v", res)
+		}
 	})
 }

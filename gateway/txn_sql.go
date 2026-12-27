@@ -2147,6 +2147,54 @@ func parseReferencesTarget(afterRefs string) (string, []string, error) {
 	return refTable, refCols, nil
 }
 
+func extractInlineForeignKeysFromClause(clause, inlineCol string) ([]sqlForeignKeyDef, error) {
+	var out []sqlForeignKeyDef
+	remaining := clause
+	for len(remaining) > 0 {
+		refIdx := indexFoldASCII(remaining, "REFERENCES")
+		if refIdx < 0 {
+			break
+		}
+		// Ensure word boundaries outside quotes (re-check cleanly).
+		beforeOK := refIdx == 0 || isSQLWordBoundary(remaining[refIdx-1])
+		afterStart := refIdx + len("REFERENCES")
+		afterOK := afterStart == len(remaining) || isSQLWordBoundary(remaining[afterStart])
+		if !beforeOK || !afterOK {
+			remaining = remaining[afterStart:]
+			continue
+		}
+		after := strings.TrimSpace(remaining[afterStart:])
+		refTable, refCols, err := parseReferencesTarget(after)
+		if err != nil {
+			return nil, err
+		}
+		if len(refCols) > 0 && len(refCols) != 1 {
+			return nil, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateSyntaxError,
+				Message: "FOREIGN KEY column count must match REFERENCES column count",
+			}
+		}
+		// Slice up to the next REFERENCES keyword to check ON DELETE/UPDATE actions for this FK.
+		nextIdx := indexFoldASCII(after, "REFERENCES")
+		seg := after
+		if nextIdx >= 0 {
+			seg = after[:nextIdx]
+			remaining = after[nextIdx:]
+		} else {
+			remaining = ""
+		}
+		if err := checkUnsupportedFKAction(sqlUpperWordTokens(seg)); err != nil {
+			return nil, err
+		}
+		out = append(out, sqlForeignKeyDef{
+			Columns:    []string{inlineCol},
+			RefTable:   refTable,
+			RefColumns: refCols,
+		})
+	}
+	return out, nil
+}
+
 func extractForeignKeyFromClause(clause string, inlineCol string) (sqlForeignKeyDef, bool, error) {
 	tokens := sqlUpperWordTokens(clause)
 	if !hasTokenSeq(tokens, "REFERENCES") {
@@ -2660,18 +2708,35 @@ func enforceTableChecks(def *sqlTableDef, row map[string]*string) error {
 		switch colType {
 		case "int":
 			ai, aerr := strconv.ParseInt(strings.TrimSpace(*ptr), 10, 64)
-			bi, berr := strconv.ParseInt(strings.TrimSpace(chk.Value), 10, 64)
-			if aerr != nil || berr != nil {
+			if aerr != nil {
 				return &tdbsql.SQLStateError{
 					Code:    pgwire.SQLStateInvalidTextRepr,
 					Message: fmt.Sprintf("invalid input syntax for integer column %q", colLower),
 				}
 			}
-			switch {
-			case ai < bi:
-				cmp = -1
-			case ai > bi:
-				cmp = 1
+			if bi, berr := strconv.ParseInt(strings.TrimSpace(chk.Value), 10, 64); berr == nil {
+				switch {
+				case ai < bi:
+					cmp = -1
+				case ai > bi:
+					cmp = 1
+				}
+			} else {
+				br, bRank := parseNumericRank(chk.Value)
+				if bRank >= 3 {
+					return &tdbsql.SQLStateError{
+						Code:    pgwire.SQLStateInvalidTextRepr,
+						Message: fmt.Sprintf("invalid input syntax for integer column %q", colLower),
+					}
+				}
+				switch {
+				case bRank < 0:
+					cmp = 1
+				case bRank > 0:
+					cmp = -1
+				default:
+					cmp = new(big.Rat).SetInt64(ai).Cmp(br)
+				}
 			}
 		case "real", "float":
 			bits := 64
@@ -2896,13 +2961,11 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 			checks = append(checks, parsedChecks...)
 		}
 		if hasTokenSeq(restTokens, "REFERENCES") {
-			fk, hasFK, fkErr := extractForeignKeyFromClause(rest, colName)
+			parsedFKs, fkErr := extractInlineForeignKeysFromClause(rest, colName)
 			if fkErr != nil {
 				return nil, false, fkErr
 			}
-			if hasFK {
-				fks = append(fks, fk)
-			}
+			fks = append(fks, parsedFKs...)
 		}
 	}
 	if len(cols) == 0 {
@@ -3012,6 +3075,7 @@ func extractDefaultFromColumnClause(rawRest, colName, colType string, numSpec *s
 		}
 	}
 	expr := ""
+	endIdx := 0
 	switch after[0] {
 	case '\'':
 		end := -1
@@ -3032,6 +3096,7 @@ func extractDefaultFromColumnClause(rawRest, colName, colType string, numSpec *s
 			}
 		}
 		expr = after[:end]
+		endIdx = end
 	case '(':
 		closePos, ok := extractBalancedParens(after, 0)
 		if !ok {
@@ -3041,6 +3106,7 @@ func extractDefaultFromColumnClause(rawRest, colName, colType string, numSpec *s
 			}
 		}
 		expr = after[:closePos+1]
+		endIdx = closePos + 1
 	default:
 		end := 0
 		for end < len(after) && !isSQLWordBoundary(after[end]) {
@@ -3052,6 +3118,19 @@ func extractDefaultFromColumnClause(rawRest, colName, colType string, numSpec *s
 			}
 		}
 		expr = strings.TrimSpace(after[:end])
+		endIdx = end
+	}
+	if trailing := strings.TrimSpace(after[endIdx:]); trailing != "" {
+		lead := strings.ToUpper(leadingIdentWord(trailing))
+		switch lead {
+		case "NOT", "NULL", "UNIQUE", "CHECK", "REFERENCES", "PRIMARY", "CONSTRAINT", "GENERATED", "COLLATE", "DEFAULT", "DEFERRABLE", "INITIALLY", "AS":
+			// Valid subsequent column constraint keyword.
+		default:
+			return sqlColumnDefault{}, false, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateFeatureNotSupported,
+				Message: fmt.Sprintf("unsupported DEFAULT expression %q on column %q: only scalar literals are supported", strings.TrimSpace(after), colName),
+			}
+		}
 	}
 	if !isSupportedSQLScalarLiteral(expr) {
 		return sqlColumnDefault{}, false, &tdbsql.SQLStateError{
@@ -3123,11 +3202,12 @@ func parseNumericTypeSpec(mod string) (sqlNumericSpec, error) {
 			Message: fmt.Sprintf("invalid NUMERIC type modifier (%s)", mod),
 		}
 	}
+	const maxNumericPrecision = 1000
 	p, perr := strconv.Atoi(strings.TrimSpace(parts[0]))
-	if perr != nil || p < 1 {
+	if perr != nil || p < 1 || p > maxNumericPrecision {
 		return sqlNumericSpec{}, &tdbsql.SQLStateError{
 			Code:    pgwire.SQLStateInvalidParameter,
-			Message: fmt.Sprintf("NUMERIC precision %q must be >= 1", strings.TrimSpace(parts[0])),
+			Message: fmt.Sprintf("NUMERIC precision %q must be between 1 and %d", strings.TrimSpace(parts[0]), maxNumericPrecision),
 		}
 	}
 	s := 0

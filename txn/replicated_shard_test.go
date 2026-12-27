@@ -1976,6 +1976,7 @@ func TestReplicatedTxnStore_SplitReadTSCacheMergesExistingChildCache(t *testing.
 
 	child.RecordPoint([]byte("k-child"), t3, txB)
 	child.RecordPoint([]byte("k-shared"), t2, txB)
+	child.RecordSpan([]byte("a"), []byte("d"), t2, txB)
 	child.RecordSpan([]byte("m"), []byte("z"), t2, txB)
 
 	rs.SplitReadTSCache("range-1", "range-2")
@@ -1995,6 +1996,14 @@ func TestReplicatedTxnStore_SplitReadTSCacheMergesExistingChildCache(t *testing.
 	}
 	if got := child.MaxReadExcluding([]byte("b"), TxnID{}); got != t3 {
 		t.Fatalf("child lost parent span fence: got %s, want %s", got, t3)
+	}
+	// Overlapping [a, d) span with distinct owners (child@t2(B) merged with parent@t3(A))
+	// must clear soleTxn so neither A nor B is excluded from reading beneath t2/t3.
+	if got := child.MaxReadExcluding([]byte("b"), txA); got.Less(t2) {
+		t.Fatalf("child [a,d) excl txA = %s, want >= %s", got, t2)
+	}
+	if got := child.MaxReadExcluding([]byte("b"), txB); got.Less(t2) {
+		t.Fatalf("child [a,d) excl txB = %s, want >= %s", got, t2)
 	}
 	if got := child.MaxReadExcluding([]byte("n"), TxnID{}); got != t2 {
 		t.Fatalf("child lost own span fence: got %s, want %s", got, t2)

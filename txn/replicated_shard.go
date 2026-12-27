@@ -447,9 +447,13 @@ func (c *ReadTSCache) mergeFromSnapshot(src *ReadTSCache) {
 			if bytes.Equal(cur.start, sp.start) && bytes.Equal(cur.end, sp.end) {
 				switch cmp := cur.ts.Compare(sp.ts); {
 				case cmp < 0:
+					if cur.soleTxn != sp.soleTxn {
+						cur.soleTxn = TxnID{}
+					}
 					cur.ts = sp.ts
-					cur.soleTxn = sp.soleTxn
 				case cmp == 0 && cur.soleTxn != sp.soleTxn:
+					cur.soleTxn = TxnID{}
+				case cmp > 0 && cur.soleTxn != sp.soleTxn:
 					cur.soleTxn = TxnID{}
 				}
 				merged = true
