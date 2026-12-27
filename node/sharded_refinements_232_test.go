@@ -171,6 +171,37 @@ func TestMultiRange_RangeScopedSessionTokensAcrossSplit(t *testing.T) {
 	if err := json.Unmarshal(body, &apiErr); err != nil || apiErr.Code != errCodeStaleSessionToken {
 		t.Fatalf("post-second-split stale-ahead error=%q, want code %q", string(body), errCodeStaleSessionToken)
 	}
+
+	// 6. Preserve split ancestry across subsequent merge: merge range 2 and
+	// range 3 back into surviving range 2 ["kv/m", ""). The pre-first-split
+	// range 1 session token must STILL satisfy on surviving range 2!
+	mergeResp, err := c.httpClient.Post(leader.HTTPURL()+"/v1/ranges/merge", "application/json", strings.NewReader(`{"left_range_id":2,"right_range_id":3}`))
+	if err != nil {
+		t.Fatalf("POST /v1/ranges/merge(2,3): %v", err)
+	}
+	mergeBody, _ := io.ReadAll(mergeResp.Body)
+	_ = mergeResp.Body.Close()
+	if mergeResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/ranges/merge(2,3) status=%d body=%s", mergeResp.StatusCode, string(mergeBody))
+	}
+	c.waitRangeCount(2)
+	c.waitRangeLeader(2)
+
+	resp, body = getSession(
+		fmt.Sprintf("%s/kv/z1?consistency=session&range_id=1&min_epoch=%s&min_index=%s", leader.HTTPURL(), epZ, idxZ),
+		nil,
+	)
+	if resp.StatusCode != http.StatusOK || string(body) != "vz1" || resp.Header.Get("X-TreeDB-Range-ID") != "2" {
+		t.Fatalf("post-merge range-2 lineage read status=%d body=%q rid=%q, want 200 \"vz1\" rid=2",
+			resp.StatusCode, string(body), resp.Header.Get("X-TreeDB-Range-ID"))
+	}
+	resp, body = getSession(
+		fmt.Sprintf("%s/kv/z1?consistency=session&range_id=1&min_epoch=%s&min_index=999999", leader.HTTPURL(), epZ),
+		nil,
+	)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("post-merge stale-ahead range-1 token status=%d body=%s, want 409", resp.StatusCode, string(body))
+	}
 }
 
 func TestMultiRange_PlacementDDLForwardedFromMetaFollowerPGWire(t *testing.T) {

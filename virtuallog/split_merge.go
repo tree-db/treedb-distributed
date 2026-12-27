@@ -1571,11 +1571,23 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 	leftWM.term = env.Watermark.Term
 	leftWM.index = env.Watermark.Index
 
+	existingLeftMeta, hasLeftMeta, err := ReadLocalRangeMeta(h.db, h.partitionID)
+	if err != nil {
+		h.dbMu.Unlock()
+		return replication.ApplyResult{}, err
+	}
+	var preservedOrigin *SplitOriginInfo
+	if hasLeftMeta && existingLeftMeta.SplitOrigin != nil {
+		cp := *existingLeftMeta.SplitOrigin
+		preservedOrigin = &cp
+	}
+
 	mergeCopy := cloneMergePayload(&p)
 	leftMeta := LocalRangeMeta{
 		PartitionID:  h.partitionID,
 		Bounds:       mergedBounds.Clone(),
 		RangeEpoch:   p.NextRangeEpoch,
+		SplitOrigin:  preservedOrigin,
 		PendingMerge: mergeCopy,
 		LastMerge:    mergeCopy,
 	}
