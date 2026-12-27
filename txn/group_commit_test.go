@@ -429,6 +429,19 @@ func TestIntentStore_DurableResolveSingleFsyncSurvivesReopen(t *testing.T) {
 		_ = db.Close()
 		t.Fatalf("expected exactly 1 durable wave for ResolveIntentBatch, got raw=%d mvcc=%d", rawDelta, mvccDelta)
 	}
+	// Verify TreeDB actually executed a physical Command WAL sync barrier for the
+	// durable resolution (not merely an in-memory coalescer counter bump).
+	beforeSyncs := db.Stats()["treedb.command_wal.sync.count_total"]
+	if beforeSyncs == "" || beforeSyncs == "0" {
+		_ = db.Close()
+		t.Fatalf("expected non-zero treedb.command_wal.sync.count_total after durable ResolveIntentBatch, got %q", beforeSyncs)
+	}
+
+	// Verify intent was deleted before close and remains absent after reopen.
+	if _, found, gerr := store.getIntentRaw(key); gerr != nil || found {
+		_ = db.Close()
+		t.Fatalf("expected intent absent before reopen, got found=%v err=%v", found, gerr)
+	}
 
 	// Reopen DB from disk and verify committed MVCC value survived and intent is gone.
 	if err := db.Close(); err != nil {
@@ -448,8 +461,35 @@ func TestIntentStore_DurableResolveSingleFsyncSurvivesReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewIntentStore reopen: %v", err)
 	}
+	if _, found, gerr := store2.getIntentRaw(key); gerr != nil || found {
+		t.Fatalf("expected intent absent after reopen, got found=%v err=%v", found, gerr)
+	}
 	got, ok, rerr := store2.ReadKey(ctx, &TxnRecord{Isolation: IsolationSerializable, ReadTS: clk.Now()}, key)
 	if rerr != nil || !ok || string(got) != string(val) {
 		t.Fatalf("after reopen ReadKey = (%q, %v, %v), want (%q, true, nil)", got, ok, rerr, val)
+	}
+
+	// Verify failure-path durability preservation: if preOps succeeds relaxed
+	// and MVCC fails (e.g., timestamp below discard floor), commitResolveAtomically
+	// must durably sync preOps before returning the error.
+	tid2 := makeTestTxnID(902)
+	recKey2 := EncodeTxnRecordKey([]byte("anchor-err"), tid2)
+	rec2 := TxnRecord{ID: tid2, AnchorKey: []byte("anchor-err"), State: TxnCommitted, CommitTS: clk.Now()}
+	rawRec2, merr := rec2.MarshalBinary()
+	if merr != nil {
+		t.Fatalf("MarshalBinary rec2: %v", merr)
+	}
+	statsBeforeErr := store2.GroupCommitStats()
+	if err := store2.commitResolveAtomically(
+		[]intentKVOp{{key: recKey2, val: rawRec2}},
+		10,
+		[]mvcc.Mutation{{Key: []byte("k"), Value: []byte("v")}, {Key: []byte("k"), Value: []byte("v")}}, // duplicate key triggers mvcc.ErrDuplicateKey
+		[]intentKVOp{{key: EncodeIntentKey([]byte("k")), del: true}},
+	); err == nil {
+		t.Fatalf("expected duplicate-key MVCC error, got nil")
+	}
+	statsAfterErr := store2.GroupCommitStats()
+	if statsAfterErr.RawWaves <= statsBeforeErr.RawWaves {
+		t.Fatalf("expected fallback durable sync of preOps on MVCC error, waves before=%d after=%d", statsBeforeErr.RawWaves, statsAfterErr.RawWaves)
 	}
 }

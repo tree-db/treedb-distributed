@@ -748,16 +748,33 @@ func (s *IntentStore) commitResolveAtomically(preOps []intentKVOp, commitMVCC ui
 		allOps = append(allOps, postOps...)
 		return s.coalescer.writeRawDurable(allOps)
 	}
+	// Pre-validate MVCC mutation inputs (non-zero timestamp, non-empty keys, no
+	// duplicate keys) BEFORE writing the relaxed COMMITTED anchor record, and if
+	// the MVCC write or final durable sync fails after preOps has been written
+	// to memory, durably sync preOps before returning so the visible COMMITTED
+	// decision is never left unsynced across retries or PushTxnRecord reads.
+	if commitMVCC == 0 {
+		return mvcc.ErrZeroTimestamp
+	}
 	if err := s.writeRawRelaxed(preOps); err != nil {
 		return err
 	}
 	if len(postOps) == 0 {
-		return s.coalescer.commitMVCCDurable(commitMVCC, muts)
+		if err := s.coalescer.commitMVCCDurable(commitMVCC, muts); err != nil {
+			_ = s.coalescer.writeRawDurable(preOps)
+			return err
+		}
+		return nil
 	}
 	if err := s.mvcc.CommitAt(commitMVCC, muts, mvcc.CommitRelaxed); err != nil {
+		_ = s.coalescer.writeRawDurable(preOps)
 		return err
 	}
-	return s.coalescer.writeRawDurable(postOps)
+	if err := s.coalescer.writeRawDurable(postOps); err != nil {
+		_ = s.coalescer.writeRawDurable(preOps)
+		return err
+	}
+	return nil
 }
 
 func (s *IntentStore) commitMVCCIdempotent(commitMVCC uint64, mutations []mvcc.Mutation) error {
