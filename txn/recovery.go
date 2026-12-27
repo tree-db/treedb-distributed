@@ -205,6 +205,13 @@ type ShardRPC interface {
 	PushTxnRecord(ctx context.Context, shardID string, pusher *TxnRecord, anchorKey []byte, txnID TxnID, now hlc.Timestamp, ttl time.Duration) (TxnRecord, error)
 }
 
+// ScanSpanLimiter is an optional ShardRPC extension for bounded range scans
+// that stop early once limit live entries have been collected without
+// materializing the remainder of the shard.
+type ScanSpanLimiter interface {
+	ScanSpanLimit(ctx context.Context, shardID string, txn *TxnRecord, start, end []byte, limit int) (entries []KVEntry, hasMore bool, err error)
+}
+
 // --- Per-Shard Bounded Read Timestamp Cache (SSI Write-Skew Prevention) ---
 
 type readTSEntry struct {
@@ -1189,6 +1196,11 @@ func (s *IntentStore) readKeyWithRecoveryAndCache(ctx context.Context, rpc Shard
 // scanSpanWithRecoveryAndCache scans committed keys in [start, end) at txn.ReadTS,
 // resolving blocking intents (including STAGING) and recording the span in ReadTSCache.
 func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc ShardRPC, gate *localRangeEntry, cache *ReadTSCache, txn *TxnRecord, start, end []byte, maxUncTS hlc.Timestamp) ([]KVEntry, error) {
+	entries, _, err := s.scanSpanLimitWithRecoveryAndCache(ctx, rpc, gate, cache, txn, start, end, maxUncTS, 0)
+	return entries, err
+}
+
+func (s *IntentStore) scanSpanLimitWithRecoveryAndCache(ctx context.Context, rpc ShardRPC, gate *localRangeEntry, cache *ReadTSCache, txn *TxnRecord, start, end []byte, maxUncTS hlc.Timestamp, limit int) ([]KVEntry, bool, error) {
 	eff := TxnRecord{Isolation: IsolationSerializable}
 	if txn != nil {
 		eff = *txn
@@ -1198,7 +1210,7 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 	}
 	readMVCC, err := eff.ReadTS.ToMVCCUint64()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var maxUncMVCC uint64
 	if eff.Isolation == IsolationSerializable && !maxUncTS.IsZero() && eff.ReadTS.Less(maxUncTS) {
@@ -1215,10 +1227,10 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 
 	for {
 		if ctx != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 		if err := gate.enterOp(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		// Acquire shared span latch BEFORE listing intents and scanning MVCC so
 		// concurrent writers cannot slip an intent between ListIntentsInRange and
@@ -1226,7 +1238,7 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 		guard, err := s.latches.AcquireSpan(ctx, spanStart, spanEnd, false)
 		if err != nil {
 			gate.leaveOp()
-			return nil, err
+			return nil, false, err
 		}
 		release := func() {
 			guard.Release()
@@ -1236,7 +1248,7 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 		intents, err := s.ListIntentsInRange(start, end)
 		if err != nil {
 			release()
-			return nil, err
+			return nil, false, err
 		}
 		var blocker *WriteIntent
 		ownIntents := make(map[string]WriteIntent)
@@ -1250,11 +1262,11 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 				continue
 			}
 			if eff.Isolation == IsolationSerializable {
-				limit := eff.ReadTS
-				if !maxUncTS.IsZero() && limit.Less(maxUncTS) {
-					limit = maxUncTS
+				limitTS := eff.ReadTS
+				if !maxUncTS.IsZero() && limitTS.Less(maxUncTS) {
+					limitTS = maxUncTS
 				}
-				if limit.Less(in.ProvisionalTS) {
+				if limitTS.Less(in.ProvisionalTS) {
 					continue
 				}
 			}
@@ -1271,11 +1283,11 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 			release()
 			holderRec, herr := s.resolveConflictWithRecoveryUnlocked(ctx, rpc, &eff, *blocker, wound, wh)
 			if herr != nil {
-				return nil, herr
+				return nil, false, herr
 			}
 			if eff.Isolation == IsolationSerializable && holderRec.State == TxnCommitted && eff.ReadTS.Less(holderRec.CommitTS) {
 				if maxUncTS.IsZero() || holderRec.CommitTS.LessEq(maxUncTS) {
-					return nil, &UncertaintyBumpError{ObservedTS: holderRec.CommitTS}
+					return nil, false, &UncertaintyBumpError{ObservedTS: holderRec.CommitTS}
 				}
 			}
 			continue
@@ -1290,7 +1302,7 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 			})
 			if uerr != nil {
 				release()
-				return nil, uerr
+				return nil, false, uerr
 			}
 			var maxObs uint64
 			for ; uit.Valid(); uit.NextKey() {
@@ -1303,11 +1315,11 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 			_ = uit.Close()
 			if uiterErr != nil {
 				release()
-				return nil, uiterErr
+				return nil, false, uiterErr
 			}
 			if maxObs > 0 {
 				release()
-				return nil, &UncertaintyBumpError{ObservedTS: mvccUint64ToHLC(maxObs)}
+				return nil, false, &UncertaintyBumpError{ObservedTS: mvccUint64ToHLC(maxObs)}
 			}
 		}
 
@@ -1318,9 +1330,12 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 		})
 		if ierr != nil {
 			release()
-			return nil, ierr
+			return nil, false, ierr
 		}
-		var out []KVEntry
+		var (
+			out     []KVEntry
+			hasMore bool
+		)
 		seen := make(map[string]struct{})
 		for ; it.Valid(); it.NextKey() {
 			ev := it.Entry()
@@ -1332,6 +1347,10 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 				continue
 			}
 			if ev.State == mvcc.Present {
+				if limit > 0 && len(ownIntents) == 0 && len(out) >= limit {
+					hasMore = true
+					break
+				}
 				out = append(out, KVEntry{Key: ev.Key, Value: ev.Value, CommitTS: mvccUint64ToHLC(ev.Timestamp)})
 			}
 		}
@@ -1342,7 +1361,7 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 		}
 		release()
 		if iterErr != nil {
-			return nil, iterErr
+			return nil, false, iterErr
 		}
 		// Include own newly-inserted intents not yet in MVCC.
 		for k, in := range ownIntents {
@@ -1351,7 +1370,11 @@ func (s *IntentStore) scanSpanWithRecoveryAndCache(ctx context.Context, rpc Shar
 			}
 		}
 		sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i].Key, out[j].Key) < 0 })
-		return out, nil
+		if limit > 0 && len(out) > limit {
+			out = out[:limit]
+			hasMore = true
+		}
+		return out, hasMore, nil
 	}
 }
 
@@ -1976,15 +1999,20 @@ func (r *LocalShardRouter) ReadKey(ctx context.Context, shardID string, txn *Txn
 }
 
 func (r *LocalShardRouter) ScanSpan(ctx context.Context, shardID string, txn *TxnRecord, start, end []byte) ([]KVEntry, error) {
+	entries, _, err := r.ScanSpanLimit(ctx, shardID, txn, start, end, 0)
+	return entries, err
+}
+
+func (r *LocalShardRouter) ScanSpanLimit(ctx context.Context, shardID string, txn *TxnRecord, start, end []byte, limit int) ([]KVEntry, bool, error) {
 	e, err := r.lookup(shardID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var maxUnc hlc.Timestamp
 	if txn != nil && txn.Isolation == IsolationSerializable && !txn.ReadTS.IsZero() && !txn.LastHeartbeat.IsZero() {
 		maxUnc = txn.LastHeartbeat
 	}
-	return e.store.scanSpanWithRecoveryAndCache(ctx, r, e, e.cache, txn, start, end, maxUnc)
+	return e.store.scanSpanLimitWithRecoveryAndCache(ctx, r, e, e.cache, txn, start, end, maxUnc, limit)
 }
 
 func (r *LocalShardRouter) RefreshReadSpans(ctx context.Context, shardID string, txnID TxnID, readTS, commitTS hlc.Timestamp, keys [][]byte, spans []KeySpan) error {

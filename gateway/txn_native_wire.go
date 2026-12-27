@@ -1403,16 +1403,11 @@ func (h *NativeTxnHandler) ScanDocumentsFrom(
 	}
 	defer func() { _ = tx.Abort(ctx) }()
 
-	entries, err := tx.Scan(ctx, start, upper)
+	entries, hasMore, err := tx.ScanLimit(ctx, start, upper, maxDocs)
 	if err != nil {
 		return nil, false, hlc.Timestamp{}, mapMongoTxnErr(err)
 	}
 	readTS := tx.ReadTS()
-	hasMore := false
-	if maxDocs > 0 && len(entries) > maxDocs {
-		entries = entries[:maxDocs]
-		hasMore = true
-	}
 	records := make([]collections.DocumentRecord, 0, len(entries))
 	for _, e := range entries {
 		if !bytes.HasPrefix(e.Key, prefix) {

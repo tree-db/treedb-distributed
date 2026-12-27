@@ -2178,6 +2178,21 @@ func (rs *ReplicatedTxnStore) ExecuteScanSpanPage(
 	start, end []byte,
 	maxBytes int,
 ) ([]KVEntry, []byte, bool, error) {
+	return rs.ExecuteScanSpanPageLimit(ctx, host, rpc, txnRec, start, end, maxBytes, 0)
+}
+
+// ExecuteScanSpanPageLimit serves one bounded page of a linearizable
+// transactional range scan [start, end), stopping early once either maxBytes
+// (after emitting at least one row) or maxEntries live rows have been collected.
+func (rs *ReplicatedTxnStore) ExecuteScanSpanPageLimit(
+	ctx context.Context,
+	host *virtuallog.PartitionHost,
+	rpc ShardRPC,
+	txnRec *TxnRecord,
+	start, end []byte,
+	maxBytes int,
+	maxEntries int,
+) ([]KVEntry, []byte, bool, error) {
 	eff := TxnRecord{Isolation: IsolationSerializable}
 	if txnRec != nil {
 		eff = *txnRec
@@ -2365,6 +2380,11 @@ func (rs *ReplicatedTxnStore) ExecuteScanSpanPage(
 
 				if hasOwn {
 					if ownIn.Op != IntentDelete {
+						if maxEntries > 0 && len(out) >= maxEntries {
+							nextStart = bytes.Clone(curKey)
+							more = true
+							break
+						}
 						// Account conservatively for JSON + base64 expansion (~1.34x -> 2x).
 						entryEst := len(ownIn.Key)*2 + len(ownIn.Value)*2 + 96
 						if maxBytes > 0 && len(out) > 0 && acc+entryEst > maxBytes {
@@ -2376,6 +2396,11 @@ func (rs *ReplicatedTxnStore) ExecuteScanSpanPage(
 						acc += entryEst
 					}
 				} else if useMVCC && mv.State == mvcc.Present {
+					if maxEntries > 0 && len(out) >= maxEntries {
+						nextStart = bytes.Clone(curKey)
+						more = true
+						break
+					}
 					// Account conservatively for JSON + base64 expansion (~1.34x -> 2x).
 					entryEst := len(mv.Key)*2 + len(mv.Value)*2 + 96
 					if maxBytes > 0 && len(out) > 0 && acc+entryEst > maxBytes {

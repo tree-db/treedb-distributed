@@ -674,6 +674,115 @@ func (tx *CoordinatorTx) Scan(ctx context.Context, start, end []byte) ([]KVEntry
 	return nil, newSerializationError("exceeded HLC uncertainty scan refresh attempts", ErrReadRestart)
 }
 
+// ScanLimit reads up to limit committed entries in [start, end) in key order,
+// stopping early on each shard via ScanSpanLimiter when supported so paginated
+// scans do not materialize the remaining tail of the collection.
+func (tx *CoordinatorTx) ScanLimit(ctx context.Context, start, end []byte, limit int) ([]KVEntry, bool, error) {
+	if limit <= 0 {
+		entries, err := tx.Scan(ctx, start, end)
+		return entries, false, err
+	}
+	if tx.closed {
+		return nil, false, ErrTxnAborted
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	limiter, hasLimiter := tx.coord.rpc.(ScanSpanLimiter)
+	if !hasLimiter || len(tx.writes) > 0 {
+		entries, err := tx.Scan(ctx, start, end)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(entries) > limit {
+			return entries[:limit], true, nil
+		}
+		return entries, false, nil
+	}
+
+	for bump := 0; bump < tx.coord.maxCommitBumps; bump++ {
+		routes, err := tx.coord.rpc.RouteSpan(start, end)
+		if err != nil {
+			return nil, false, err
+		}
+		rec := tx.readRecord()
+		var (
+			merged    []KVEntry
+			hasMore   bool
+			uncTarget hlc.Timestamp
+			splitHit  bool
+		)
+		for _, rt := range routes {
+			remaining := limit - len(merged)
+			if remaining <= 0 {
+				// Probe next shard for at least 1 live entry to determine hasMore.
+				probe, _, serr := limiter.ScanSpanLimit(ctx, rt.ShardID, &rec, rt.Start, rt.End, 1)
+				if serr != nil {
+					if errors.Is(serr, ErrRangeSplit) {
+						splitHit = true
+						break
+					}
+					var uncErr *UncertaintyBumpError
+					if errors.As(serr, &uncErr) {
+						if uncTarget.Less(uncErr.ObservedTS) {
+							uncTarget = uncErr.ObservedTS
+						}
+						break
+					}
+					if IsRetryableConflict(serr) {
+						tx.coord.serializationAborts.Add(1)
+					}
+					return nil, false, serr
+				}
+				if len(probe) > 0 {
+					hasMore = true
+					break
+				}
+				continue
+			}
+			entries, shardMore, serr := limiter.ScanSpanLimit(ctx, rt.ShardID, &rec, rt.Start, rt.End, remaining)
+			if serr != nil {
+				if errors.Is(serr, ErrRangeSplit) {
+					splitHit = true
+					break
+				}
+				var uncErr *UncertaintyBumpError
+				if errors.As(serr, &uncErr) {
+					if uncTarget.Less(uncErr.ObservedTS) {
+						uncTarget = uncErr.ObservedTS
+					}
+					break
+				}
+				if IsRetryableConflict(serr) {
+					tx.coord.serializationAborts.Add(1)
+				}
+				return nil, false, serr
+			}
+			merged = append(merged, entries...)
+			if shardMore {
+				hasMore = true
+				break
+			}
+		}
+		if splitHit {
+			continue
+		}
+		if !uncTarget.IsZero() {
+			if berr := tx.handleUncertaintyBump(ctx, uncTarget); berr != nil {
+				tx.coord.serializationAborts.Add(1)
+				return nil, false, berr
+			}
+			continue
+		}
+
+		tx.recordSpanRead(start, end)
+		return merged, hasMore, nil
+	}
+	tx.coord.serializationAborts.Add(1)
+	return nil, false, newSerializationError("exceeded HLC uncertainty scan refresh attempts", ErrReadRestart)
+}
+
 // ScanFenced reads all committed entries in [start, end) merged with local
 // Read-Your-Own-Writes using SSI-grade ReadTSCache span recording, HLC
 // uncertainty checks, and commit-time span refresh validation even inside an
