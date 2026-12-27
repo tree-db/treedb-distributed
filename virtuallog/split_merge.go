@@ -1604,15 +1604,28 @@ func (h *PartitionHost) applyMergeBarrierUnderApplyMu(
 		RangeEpoch:  p.NextRangeEpoch,
 	}
 	mergedPtr := mergedDesc.clone()
+	var frozenState *FrozenMergeState
+	if existingRightMeta, hasRightMeta, rerr := ReadLocalRangeMeta(h.db, p.RightPartitionID); rerr == nil && hasRightMeta && existingRightMeta.FrozenForMerge != nil {
+		cp := *existingRightMeta.FrozenForMerge
+		frozenState = &cp
+	} else {
+		frozenState = &FrozenMergeState{
+			LeftPartitionID:  h.partitionID,
+			LeftRangeID:      parseRangeIDFromPartitionID(h.partitionID),
+			RightSealedEpoch: p.RightSealedEpoch,
+			RightSealedIndex: p.RightSealedIndex,
+		}
+	}
 	rightMeta := LocalRangeMeta{
 		PartitionID: p.RightPartitionID,
 		Bounds: replication.RangeBounds{
 			StartKey: append([]byte(nil), p.RightStartKey...),
 			EndKey:   append([]byte(nil), p.RightEndKey...),
 		},
-		RangeEpoch: p.NextRangeEpoch,
-		Retired:    true,
-		MergedInto: &mergedPtr,
+		RangeEpoch:     p.NextRangeEpoch,
+		Retired:        true,
+		FrozenForMerge: frozenState,
+		MergedInto:     &mergedPtr,
 	}
 	rightMetaRaw, err := json.Marshal(rightMeta)
 	if err != nil {

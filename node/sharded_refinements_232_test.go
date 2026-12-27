@@ -202,6 +202,61 @@ func TestMultiRange_RangeScopedSessionTokensAcrossSplit(t *testing.T) {
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("post-merge stale-ahead range-1 token status=%d body=%s, want 409", resp.StatusCode, string(body))
 	}
+
+	// 7. Sequential merges into range 1: split range 2 -> (2, 4), write on
+	// range 2 to get a range-2 token, merge 2 -> 1, then merge 4 -> 1 (which
+	// overwrites range 1's LastMerge). The earlier range-2 session token MUST
+	// still validate via retired range-2's preserved FrozenForMerge watermark!
+	c.splitRange(2, "kv/t")
+	c.waitRangeCount(3)
+	c.waitRangeLeader(2)
+	c.waitRangeLeader(4)
+
+	rID2, ep2, idx2 := putKV("p2", "vp2")
+	if rID2 != "2" || ep2 == "" || idx2 == "" {
+		t.Fatalf("unexpected range-2 PUT headers: (%s,%s,%s)", rID2, ep2, idx2)
+	}
+
+	doMerge := func(leftID, rightID uint64) {
+		t.Helper()
+		mr, merr := c.httpClient.Post(
+			leader.HTTPURL()+"/v1/ranges/merge",
+			"application/json",
+			strings.NewReader(fmt.Sprintf(`{"left_range_id":%d,"right_range_id":%d}`, leftID, rightID)),
+		)
+		if merr != nil {
+			t.Fatalf("POST /v1/ranges/merge(%d,%d): %v", leftID, rightID, merr)
+		}
+		mb, _ := io.ReadAll(mr.Body)
+		_ = mr.Body.Close()
+		if mr.StatusCode != http.StatusOK {
+			t.Fatalf("POST /v1/ranges/merge(%d,%d) status=%d body=%s", leftID, rightID, mr.StatusCode, string(mb))
+		}
+	}
+
+	doMerge(1, 2)
+	c.waitRangeCount(2)
+	c.waitRangeLeader(1)
+
+	doMerge(1, 4)
+	c.waitRangeCount(1)
+	c.waitRangeLeader(1)
+
+	resp, body = getSession(
+		fmt.Sprintf("%s/kv/p2?consistency=session&range_id=2&min_epoch=%s&min_index=%s", leader.HTTPURL(), ep2, idx2),
+		nil,
+	)
+	if resp.StatusCode != http.StatusOK || string(body) != "vp2" || resp.Header.Get("X-TreeDB-Range-ID") != "1" {
+		t.Fatalf("post-multi-merge earlier range-2 token status=%d body=%q rid=%q, want 200 \"vp2\" rid=1",
+			resp.StatusCode, string(body), resp.Header.Get("X-TreeDB-Range-ID"))
+	}
+	resp, body = getSession(
+		fmt.Sprintf("%s/kv/p2?consistency=session&range_id=2&min_epoch=%s&min_index=999999", leader.HTTPURL(), ep2),
+		nil,
+	)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("post-multi-merge stale-ahead range-2 token status=%d body=%s, want 409", resp.StatusCode, string(body))
+	}
 }
 
 func TestMultiRange_PlacementDDLForwardedFromMetaFollowerPGWire(t *testing.T) {

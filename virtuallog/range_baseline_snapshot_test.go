@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"path/filepath"
 	"testing"
 	"time"
@@ -152,6 +153,32 @@ func TestPartitionHost_ExportAndInstallIndex0SplitChildBaseline(t *testing.T) {
 		t.Fatalf("truncated install leaked key m0: val=%q err=%v", got, err)
 	}
 
+	// Trailing transport error or stray bytes after the inner v2 trailer MUST
+	// abort before committing any keys to SharedDB (preserving P2PRangeStreamClient
+	// RangeFrameEOF / RangeEpoch fencing).
+	errTransportAfterTrailer := errors.New("simulated transport RangeFrameError after trailer")
+	errReader := io.MultiReader(bytes.NewReader(snapBuf.Bytes()), &failingEOFReader{err: errTransportAfterTrailer})
+	if _, err := virtuallog.InstallRangeSnapshotStream(ctx, dstDB, errReader, replication.RangeSnapshotCutOptions{
+		Bounds:                  childBounds,
+		UseSystemRangeNamespace: true,
+	}); !errors.Is(err, errTransportAfterTrailer) {
+		t.Fatalf("trailing transport error install err = %v, want %v", err, errTransportAfterTrailer)
+	}
+	if got, err := dstDB.Get([]byte("m0")); err != nil || len(got) != 0 {
+		t.Fatalf("trailing transport error leaked key m0: val=%q err=%v", got, err)
+	}
+
+	withTrailingByte := append(append([]byte(nil), snapBuf.Bytes()...), 0x42)
+	if _, err := virtuallog.InstallRangeSnapshotStream(ctx, dstDB, bytes.NewReader(withTrailingByte), replication.RangeSnapshotCutOptions{
+		Bounds:                  childBounds,
+		UseSystemRangeNamespace: true,
+	}); !errors.Is(err, replication.ErrCorruptEnvelope) {
+		t.Fatalf("trailing byte install err = %v, want ErrCorruptEnvelope", err)
+	}
+	if got, err := dstDB.Get([]byte("m0")); err != nil || len(got) != 0 {
+		t.Fatalf("trailing byte leaked key m0: val=%q err=%v", got, err)
+	}
+
 	// Full stream succeeds and restores all inherited keys + LocalRangeMeta.
 	installStats, err := dstChildHost.InstallRangeFromReader(ctx, bytes.NewReader(snapBuf.Bytes()))
 	if err != nil {
@@ -183,4 +210,12 @@ func TestPartitionHost_ExportAndInstallIndex0SplitChildBaseline(t *testing.T) {
 	if meta.RangeEpoch != 2 || meta.SplitOrigin == nil || meta.SplitOrigin.ParentRangeID != 1 {
 		t.Fatalf("unexpected restored LocalRangeMeta: %+v", meta)
 	}
+}
+
+type failingEOFReader struct {
+	err error
+}
+
+func (f *failingEOFReader) Read([]byte) (int, error) {
+	return 0, f.err
 }

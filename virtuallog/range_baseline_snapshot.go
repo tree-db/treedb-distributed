@@ -462,6 +462,22 @@ func installIndex0SplitBaselineStream(
 			if wantCRC != gotCRC {
 				return replication.RangeSnapshotStats{}, fmt.Errorf("%w: split-baseline stream crc32c mismatch", replication.ErrCorruptEnvelope)
 			}
+			// Drain to transport EOF before touching SharedDB so outer framing
+			// readers (e.g. P2PRangeStreamClient) finish RangeFrameEOF /
+			// RangeEpoch validation and surface any trailing error or stray bytes.
+			var extra [1]byte
+			for {
+				n, eofErr := br.Read(extra[:])
+				if n > 0 {
+					return replication.RangeSnapshotStats{}, fmt.Errorf("%w: unexpected trailing bytes after split-baseline EOF trailer", replication.ErrCorruptEnvelope)
+				}
+				if errors.Is(eofErr, io.EOF) {
+					break
+				}
+				if eofErr != nil {
+					return replication.RangeSnapshotStats{}, eofErr
+				}
+			}
 			stats.StreamCRC32C = gotCRC
 			break
 		}
