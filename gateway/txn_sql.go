@@ -46,6 +46,11 @@ type sqlForeignKeyDef struct {
 	RefColumns []string `json:"ref_columns,omitempty"`
 }
 
+type sqlNumericSpec struct {
+	Precision int `json:"precision"`
+	Scale     int `json:"scale"`
+}
+
 type sqlColumnDefault struct {
 	Value  string `json:"value"`
 	IsNull bool   `json:"is_null,omitempty"`
@@ -55,6 +60,7 @@ type sqlTableDef struct {
 	Name          string                      `json:"name"`
 	Columns       []string                    `json:"columns"`
 	ColumnTypes   map[string]string           `json:"column_types,omitempty"`
+	NumericSpecs  map[string]sqlNumericSpec   `json:"numeric_specs,omitempty"`
 	NotNullCols   map[string]bool             `json:"not_null_cols,omitempty"`
 	Defaults      map[string]sqlColumnDefault `json:"defaults,omitempty"`
 	Checks        []sqlCheckConstraint        `json:"checks,omitempty"`
@@ -73,6 +79,13 @@ func (d *sqlTableDef) clone() *sqlTableDef {
 		colTypes = make(map[string]string, len(d.ColumnTypes))
 		for k, v := range d.ColumnTypes {
 			colTypes[k] = v
+		}
+	}
+	var numericSpecs map[string]sqlNumericSpec
+	if len(d.NumericSpecs) > 0 {
+		numericSpecs = make(map[string]sqlNumericSpec, len(d.NumericSpecs))
+		for k, v := range d.NumericSpecs {
+			numericSpecs[k] = v
 		}
 	}
 	var notNullCols map[string]bool
@@ -104,14 +117,15 @@ func (d *sqlTableDef) clone() *sqlTableDef {
 		}
 	}
 	cp := &sqlTableDef{
-		Name:        d.Name,
-		Columns:     append([]string(nil), d.Columns...),
-		ColumnTypes: colTypes,
-		NotNullCols: notNullCols,
-		Defaults:    defaults,
-		Checks:      append([]sqlCheckConstraint(nil), d.Checks...),
-		ForeignKeys: fks,
-		PKCol:       d.PKCol,
+		Name:         d.Name,
+		Columns:      append([]string(nil), d.Columns...),
+		ColumnTypes:  colTypes,
+		NumericSpecs: numericSpecs,
+		NotNullCols:  notNullCols,
+		Defaults:     defaults,
+		Checks:       append([]sqlCheckConstraint(nil), d.Checks...),
+		ForeignKeys:  fks,
+		PKCol:        d.PKCol,
 		Constraints: TableSchemaConstraints{
 			TableName:              d.Constraints.TableName,
 			ForeignKeys:            append([]string(nil), d.Constraints.ForeignKeys...),
@@ -1058,7 +1072,7 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 			v := vals[i].val
 			if colLower != pkLower {
 				var verr error
-				v, verr = validateColumnValue(colLower, sqlColType(def, colLower), v)
+				v, verr = validateColumnValueWithDef(def, colLower, v)
 				if verr != nil {
 					return 0, verr
 				}
@@ -1077,7 +1091,7 @@ func (c *distributedSQLConn) execInsert(ctx context.Context, tx *txn.Coordinator
 		v := dflt.Value
 		if colLower != pkLower {
 			var verr error
-			v, verr = validateColumnValue(colLower, sqlColType(def, colLower), v)
+			v, verr = validateColumnValueWithDef(def, colLower, v)
 			if verr != nil {
 				return 0, verr
 			}
@@ -1214,7 +1228,7 @@ func (c *distributedSQLConn) execUpdate(ctx context.Context, tx *txn.Coordinator
 			val := v.val
 			if colLower != pkLower {
 				var verr error
-				val, verr = validateColumnValue(colLower, sqlColType(def, colLower), val)
+				val, verr = validateColumnValueWithDef(def, colLower, val)
 				if verr != nil {
 					return 0, verr
 				}
@@ -1737,6 +1751,58 @@ func sqlColType(def *sqlTableDef, colLower string) string {
 		return ""
 	}
 	return def.ColumnTypes[colLower]
+}
+
+func validateNumericWithSpec(colName string, spec sqlNumericSpec, raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	r, rank := parseNumericRank(s)
+	if rank >= 3 {
+		return "", &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateInvalidTextRepr,
+			Message: fmt.Sprintf("invalid input syntax for numeric column %q: %q", colName, raw),
+		}
+	}
+	if rank == 2 {
+		return "NaN", nil
+	}
+	if rank != 0 {
+		return "", &tdbsql.SQLStateError{
+			Code:    "22003",
+			Message: fmt.Sprintf("numeric field overflow for column %q NUMERIC(%d, %d)", colName, spec.Precision, spec.Scale),
+		}
+	}
+	scaleFactor := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(spec.Scale)), nil)
+	scaled := new(big.Rat).Mul(r, new(big.Rat).SetInt(scaleFactor))
+	neg := scaled.Sign() < 0
+	num := new(big.Int).Abs(scaled.Num())
+	den := new(big.Int).Set(scaled.Denom())
+	q, rem := new(big.Int).QuoRem(num, den, new(big.Int))
+	// Round half away from zero.
+	if new(big.Int).Lsh(rem, 1).Cmp(den) >= 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	limit := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(spec.Precision)), nil)
+	if q.Cmp(limit) >= 0 {
+		return "", &tdbsql.SQLStateError{
+			Code:    "22003",
+			Message: fmt.Sprintf("numeric field overflow for column %q NUMERIC(%d, %d)", colName, spec.Precision, spec.Scale),
+		}
+	}
+	if neg && q.Sign() != 0 {
+		q.Neg(q)
+	}
+	rounded := new(big.Rat).SetFrac(q, scaleFactor)
+	return rounded.FloatString(spec.Scale), nil
+}
+
+func validateColumnValueWithDef(def *sqlTableDef, colLower, raw string) (string, error) {
+	colType := sqlColType(def, colLower)
+	if colType == "numeric_scaled" && def != nil && def.NumericSpecs != nil {
+		if spec, ok := def.NumericSpecs[colLower]; ok {
+			return validateNumericWithSpec(colLower, spec, raw)
+		}
+	}
+	return validateColumnValue(colLower, colType, raw)
 }
 
 func validateColumnValue(colName, colType, raw string) (string, error) {
@@ -2718,6 +2784,7 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 	}
 	var cols []string
 	colTypes := make(map[string]string)
+	var numericSpecs map[string]sqlNumericSpec
 	var notNullCols map[string]bool
 	var defaults map[string]sqlColumnDefault
 	var rawUniques []sqlUniqueIndexDef
@@ -2774,7 +2841,17 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 			continue
 		}
 		cols = append(cols, colName)
-		colTypes[colName] = parseDeclaredColumnTypeFamily(rest)
+		colType, numSpec, typeErr := parseDeclaredColumnTypeFamilyAndSpec(rest)
+		if typeErr != nil {
+			return nil, false, typeErr
+		}
+		colTypes[colName] = colType
+		if numSpec != nil {
+			if numericSpecs == nil {
+				numericSpecs = make(map[string]sqlNumericSpec)
+			}
+			numericSpecs[colName] = *numSpec
+		}
 		restTokens := sqlUpperWordTokens(rest)
 		for i := 0; i+1 < len(restTokens); i++ {
 			if restTokens[i] == "NOT" && restTokens[i+1] == "NULL" && (i == 0 || restTokens[i-1] != "IS") {
@@ -2799,7 +2876,7 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 		}
 		if hasTokenSeq(restTokens, "DEFAULT") {
 			_, rawRest := extractLeadingColumnIdentAndRest(rawClean)
-			dflt, hasDflt, dErr := extractDefaultFromColumnClause(rawRest, colName, colTypes[colName])
+			dflt, hasDflt, dErr := extractDefaultFromColumnClause(rawRest, colName, colTypes[colName], numSpec)
 			if dErr != nil {
 				return nil, false, dErr
 			}
@@ -2892,10 +2969,10 @@ func parseCreateTable(q string) (*sqlTableDef, bool, error) {
 			})
 		}
 	}
-	return &sqlTableDef{Name: name, Columns: cols, ColumnTypes: colTypes, NotNullCols: notNullCols, Defaults: defaults, Checks: checks, ForeignKeys: fks, PKCol: pk, UniqueIndexes: uniqueIndexes}, ifNotExists, nil
+	return &sqlTableDef{Name: name, Columns: cols, ColumnTypes: colTypes, NumericSpecs: numericSpecs, NotNullCols: notNullCols, Defaults: defaults, Checks: checks, ForeignKeys: fks, PKCol: pk, UniqueIndexes: uniqueIndexes}, ifNotExists, nil
 }
 
-func extractDefaultFromColumnClause(rawRest, colName, colType string) (sqlColumnDefault, bool, error) {
+func extractDefaultFromColumnClause(rawRest, colName, colType string, numSpec *sqlNumericSpec) (sqlColumnDefault, bool, error) {
 	var quote byte
 	pos := -1
 	for i := 0; i < len(rawRest); i++ {
@@ -2987,11 +3064,19 @@ func extractDefaultFromColumnClause(rawRest, colName, colType string) (sqlColumn
 		return sqlColumnDefault{}, false, err
 	}
 	if !sv.isNull {
-		if v, verr := validateColumnValue(colName, colType, sv.val); verr != nil {
-			return sqlColumnDefault{}, false, verr
+		var (
+			v    string
+			verr error
+		)
+		if colType == "numeric_scaled" && numSpec != nil {
+			v, verr = validateNumericWithSpec(colName, *numSpec, sv.val)
 		} else {
-			sv.val = v
+			v, verr = validateColumnValue(colName, colType, sv.val)
 		}
+		if verr != nil {
+			return sqlColumnDefault{}, false, verr
+		}
+		sv.val = v
 	}
 	return sqlColumnDefault{Value: sv.val, IsNull: sv.isNull}, true, nil
 }
@@ -3030,10 +3115,44 @@ func extractLeadingColumnIdentAndRest(s string) (string, string) {
 	return strings.ToLower(unquoteDDLIdent(s[:i])), strings.TrimSpace(s[i:])
 }
 
+func parseNumericTypeSpec(mod string) (sqlNumericSpec, error) {
+	parts := strings.Split(mod, ",")
+	if len(parts) < 1 || len(parts) > 2 {
+		return sqlNumericSpec{}, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateInvalidParameter,
+			Message: fmt.Sprintf("invalid NUMERIC type modifier (%s)", mod),
+		}
+	}
+	p, perr := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if perr != nil || p < 1 {
+		return sqlNumericSpec{}, &tdbsql.SQLStateError{
+			Code:    pgwire.SQLStateInvalidParameter,
+			Message: fmt.Sprintf("NUMERIC precision %q must be >= 1", strings.TrimSpace(parts[0])),
+		}
+	}
+	s := 0
+	if len(parts) == 2 {
+		var serr error
+		s, serr = strconv.Atoi(strings.TrimSpace(parts[1]))
+		if serr != nil || s < 0 || s > p {
+			return sqlNumericSpec{}, &tdbsql.SQLStateError{
+				Code:    pgwire.SQLStateInvalidParameter,
+				Message: fmt.Sprintf("NUMERIC scale %q must be between 0 and precision %d", strings.TrimSpace(parts[1]), p),
+			}
+		}
+	}
+	return sqlNumericSpec{Precision: p, Scale: s}, nil
+}
+
 func parseDeclaredColumnTypeFamily(rest string) string {
+	t, _, _ := parseDeclaredColumnTypeFamilyAndSpec(rest)
+	return t
+}
+
+func parseDeclaredColumnTypeFamilyAndSpec(rest string) (string, *sqlNumericSpec, error) {
 	rest = strings.TrimSpace(rest)
 	if rest == "" {
-		return "text"
+		return "text", nil, nil
 	}
 	// Scan declared type words and optional parenthesized type modifiers (e.g.
 	// FLOAT(24), NUMERIC(10, 2), VARCHAR(64)), stopping before column constraint
@@ -3121,45 +3240,49 @@ func parseDeclaredColumnTypeFamily(rest string) string {
 		}
 	}
 	if len(typeWords) == 0 {
-		return "text"
+		return "text", nil, nil
 	}
 	joined := strings.Join(typeWords, " ")
 	if strings.Contains(joined, "[") || strings.HasSuffix(joined, " ARRAY") || joined == "ARRAY" {
-		return joined
+		return joined, nil, nil
 	}
 	switch joined {
 	case "INT", "INT2", "INT4", "INT8", "INTEGER", "SMALLINT", "BIGINT", "SERIAL", "BIGSERIAL", "SMALLSERIAL":
-		return "int"
+		return "int", nil, nil
 	case "BOOL", "BOOLEAN":
-		return "bool"
+		return "bool", nil, nil
 	case "REAL", "FLOAT4":
-		return "real"
+		return "real", nil, nil
 	case "FLOAT":
 		if hasModifier {
 			p, err := strconv.Atoi(lastModifier)
 			if err != nil || p < 1 || p > 53 {
-				return "float_invalid"
+				return "float_invalid", nil, nil
 			}
 			if p <= 24 {
-				return "real"
+				return "real", nil, nil
 			}
 		}
-		return "float"
+		return "float", nil, nil
 	case "FLOAT8", "DOUBLE", "DOUBLE PRECISION":
-		return "float"
+		return "float", nil, nil
 	case "NUMERIC", "DECIMAL", "DEC":
 		if hasModifier {
-			return "numeric_scaled"
+			spec, err := parseNumericTypeSpec(lastModifier)
+			if err != nil {
+				return "", nil, err
+			}
+			return "numeric_scaled", &spec, nil
 		}
-		return "numeric"
+		return "numeric", nil, nil
 	case "CHAR", "CHARACTER", "BPCHAR":
-		return "char"
+		return "char", nil, nil
 	case "TEXT", "VARCHAR", "CHARACTER VARYING", "STRING", "NAME":
-		return "text"
+		return "text", nil, nil
 	case "UUID":
-		return "uuid"
+		return "uuid", nil, nil
 	default:
-		return joined
+		return joined, nil, nil
 	}
 }
 

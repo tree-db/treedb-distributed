@@ -1605,5 +1605,34 @@ func TestSQL_DMLGuardsParamsAndReadOnlyIsolation(t *testing.T) {
 				t.Fatalf("expected 42703 for %q, got: %+v", badQ, res)
 			}
 		}
+
+		// 22. NUMERIC(p, s) precision and scale enforcement (half-away-from-zero rounding, 22003 overflow).
+		if res := c.SimpleQuery(`CREATE TABLE num_spec (id TEXT PRIMARY KEY, amount NUMERIC(4, 2))`); res.err != nil {
+			t.Fatalf("CREATE TABLE num_spec: %v", res.err)
+		}
+		if res := c.SimpleQuery(`INSERT INTO num_spec (id, amount) VALUES ('a', 1.239)`); res.err != nil {
+			t.Fatalf("INSERT num_spec 1.239: %v", res.err)
+		}
+		if res := c.SimpleQuery(`SELECT amount FROM num_spec WHERE id = 'a'`); res.err != nil || len(res.rows) != 1 || res.rows[0][0] != "1.24" {
+			t.Fatalf("SELECT amount for 'a' = %+v, want [('1.24')]", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO num_spec (id, amount) VALUES ('b', 1000)`); res.err == nil || !strings.Contains(res.err.Error(), "22003") {
+			t.Fatalf("expected 22003 for INSERT 1000 into NUMERIC(4, 2), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO num_spec (id, amount) VALUES ('c', 99.994)`); res.err != nil {
+			t.Fatalf("INSERT num_spec 99.994: %v", res.err)
+		}
+		if res := c.SimpleQuery(`SELECT amount FROM num_spec WHERE id = 'c'`); res.err != nil || len(res.rows) != 1 || res.rows[0][0] != "99.99" {
+			t.Fatalf("SELECT amount for 'c' = %+v, want [('99.99')]", res)
+		}
+		if res := c.SimpleQuery(`INSERT INTO num_spec (id, amount) VALUES ('d', 99.995)`); res.err == nil || !strings.Contains(res.err.Error(), "22003") {
+			t.Fatalf("expected 22003 for INSERT 99.995 rounding to 100.00, got: %+v", res)
+		}
+		if res := c.SimpleQuery(`UPDATE num_spec SET amount = 100 WHERE id = 'a'`); res.err == nil || !strings.Contains(res.err.Error(), "22003") {
+			t.Fatalf("expected 22003 for UPDATE 100 into NUMERIC(4, 2), got: %+v", res)
+		}
+		if res := c.SimpleQuery(`CREATE TABLE num_bad_spec (id TEXT PRIMARY KEY, amount NUMERIC(2, 5))`); res.err == nil || !strings.Contains(res.err.Error(), "22023") {
+			t.Fatalf("expected 22023 for invalid NUMERIC(2, 5), got: %+v", res)
+		}
 	})
 }
