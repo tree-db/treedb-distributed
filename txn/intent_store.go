@@ -1132,9 +1132,32 @@ func nextMVCCSafeTimestamp(ts hlc.Timestamp) hlc.Timestamp {
 	return hlc.Timestamp{WallTime: wall + tick, Logical: 0}
 }
 
+const smallDedupThreshold = 8
+
 func normalizeIntents(txn *TxnRecord, intents []WriteIntent) ([]WriteIntent, error) {
+	if len(intents) == 0 {
+		return nil, nil
+	}
+	if len(intents) == 1 {
+		in := intents[0]
+		if len(in.Key) == 0 {
+			return nil, fmt.Errorf("%w: empty intent key", ErrInvalidRecord)
+		}
+		cp := in.Clone()
+		cp.TxnID, cp.Epoch, cp.Priority = txn.ID, txn.Epoch, txn.Priority
+		if len(cp.AnchorKey) == 0 {
+			cp.AnchorKey = bytes.Clone(txn.AnchorKey)
+		}
+		// Clamp ProvisionalTS to txn.ReadTS so SI readers cannot skip an intent
+		// that later commits <= reader.ReadTS.
+		cp.ProvisionalTS = txn.ReadTS
+		return []WriteIntent{cp}, nil
+	}
 	norm := make([]WriteIntent, 0, len(intents))
-	seen := make(map[string]int, len(intents))
+	var seen map[string]int
+	if len(intents) > smallDedupThreshold {
+		seen = make(map[string]int, len(intents))
+	}
 	for _, in := range intents {
 		if len(in.Key) == 0 {
 			return nil, fmt.Errorf("%w: empty intent key", ErrInvalidRecord)
@@ -1147,7 +1170,19 @@ func normalizeIntents(txn *TxnRecord, intents []WriteIntent) ([]WriteIntent, err
 		// Clamp ProvisionalTS to txn.ReadTS so SI readers cannot skip an intent
 		// that later commits <= reader.ReadTS.
 		cp.ProvisionalTS = txn.ReadTS
-		if idx, dup := seen[string(cp.Key)]; dup {
+		if seen == nil {
+			dup := false
+			for i := range norm {
+				if bytes.Equal(norm[i].Key, cp.Key) {
+					norm[i] = cp
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				norm = append(norm, cp)
+			}
+		} else if idx, dup := seen[string(cp.Key)]; dup {
 			norm[idx] = cp
 		} else {
 			seen[string(cp.Key)] = len(norm)
@@ -1176,14 +1211,32 @@ func orNotFound(err error) error {
 }
 
 func mergeParticipants(base, add [][]byte) [][]byte {
-	out := make([][]byte, 0, len(base)+len(add))
-	seen := make(map[string]struct{}, len(base)+len(add))
+	total := len(base) + len(add)
+	if total == 0 {
+		return nil
+	}
+	out := make([][]byte, 0, total)
+	var seen map[string]struct{}
+	if total > smallDedupThreshold {
+		seen = make(map[string]struct{}, total)
+	}
 	for _, list := range [][][]byte{base, add} {
 		for _, p := range list {
 			if len(p) == 0 {
 				continue
 			}
-			if _, ok := seen[string(p)]; !ok {
+			if seen == nil {
+				dup := false
+				for _, ex := range out {
+					if bytes.Equal(ex, p) {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					out = append(out, bytes.Clone(p))
+				}
+			} else if _, ok := seen[string(p)]; !ok {
 				seen[string(p)] = struct{}{}
 				out = append(out, bytes.Clone(p))
 			}

@@ -731,6 +731,10 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 		return hlc.Timestamp{}, err
 	}
 	latchKeys := buildLatchKeys(stageAnchor, txn.AnchorKey, txn.ID, norm)
+	intentKeyOffset := 0
+	if stageAnchor {
+		intentKeyOffset = 1
+	}
 
 	for {
 		if ctx != nil && ctx.Err() != nil {
@@ -791,7 +795,7 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 		// 3. Check conflicting intents on all keys.
 		var conflict *WriteIntent
 		for i := range norm {
-			ex, found, rerr := s.getIntentRaw(norm[i].Key)
+			ex, found, rerr := s.getIntentRawEncoded(latchKeys[intentKeyOffset+i])
 			if rerr != nil {
 				release()
 				return hlc.Timestamp{}, rerr
@@ -852,7 +856,7 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 		}
 
 		// 5. Atomically persist intents (+ STAGING TxnRecord on anchor shard).
-		ops := make([]intentKVOp, 0, len(norm)+1)
+		ops := make([]intentKVOp, 0, len(norm)+intentKeyOffset)
 		if stageAnchor {
 			rec := txn.Clone()
 			rec.State = TxnStaging
@@ -871,7 +875,7 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 				release()
 				return hlc.Timestamp{}, merr
 			}
-			ops = append(ops, intentKVOp{key: EncodeTxnRecordKey(rec.AnchorKey, rec.ID), val: raw})
+			ops = append(ops, intentKVOp{key: latchKeys[0], val: raw})
 		}
 		for i := range norm {
 			raw, merr := norm[i].MarshalBinary()
@@ -879,7 +883,7 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 				release()
 				return hlc.Timestamp{}, merr
 			}
-			ops = append(ops, intentKVOp{key: EncodeIntentKey(norm[i].Key), val: raw})
+			ops = append(ops, intentKVOp{key: latchKeys[intentKeyOffset+i], val: raw})
 		}
 		err = s.writeRawOps(ops)
 		if err == nil && stageAnchor {
@@ -1754,8 +1758,27 @@ func (s *IntentStore) recoverStagingSingleflight(ctx context.Context, rpc ShardR
 }
 
 func normalizeStagingIntents(txn *TxnRecord, intents []WriteIntent, provTS hlc.Timestamp) ([]WriteIntent, error) {
+	if len(intents) == 0 {
+		return nil, nil
+	}
+	if len(intents) == 1 {
+		in := intents[0]
+		if len(in.Key) == 0 {
+			return nil, fmt.Errorf("%w: empty intent key", ErrInvalidRecord)
+		}
+		cp := in.Clone()
+		cp.TxnID, cp.Epoch, cp.Priority = txn.ID, txn.Epoch, txn.Priority
+		if len(cp.AnchorKey) == 0 {
+			cp.AnchorKey = bytes.Clone(txn.AnchorKey)
+		}
+		cp.ProvisionalTS = provTS
+		return []WriteIntent{cp}, nil
+	}
 	norm := make([]WriteIntent, 0, len(intents))
-	seen := make(map[string]int, len(intents))
+	var seen map[string]int
+	if len(intents) > smallDedupThreshold {
+		seen = make(map[string]int, len(intents))
+	}
 	for _, in := range intents {
 		if len(in.Key) == 0 {
 			return nil, fmt.Errorf("%w: empty intent key", ErrInvalidRecord)
@@ -1766,7 +1789,19 @@ func normalizeStagingIntents(txn *TxnRecord, intents []WriteIntent, provTS hlc.T
 			cp.AnchorKey = bytes.Clone(txn.AnchorKey)
 		}
 		cp.ProvisionalTS = provTS
-		if idx, dup := seen[string(cp.Key)]; dup {
+		if seen == nil {
+			dup := false
+			for i := range norm {
+				if bytes.Equal(norm[i].Key, cp.Key) {
+					norm[i] = cp
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				norm = append(norm, cp)
+			}
+		} else if idx, dup := seen[string(cp.Key)]; dup {
 			norm[idx] = cp
 		} else {
 			seen[string(cp.Key)] = len(norm)
@@ -2209,7 +2244,7 @@ func (s *IntentStore) resolveIntentBatchExact(ctx context.Context, txnID TxnID, 
 				guard.Release()
 				return merr
 			}
-			preOps = append(preOps, intentKVOp{key: EncodeTxnRecordKey(rec.AnchorKey, rec.ID), val: rawRec})
+			preOps = append(preOps, intentKVOp{key: latchKeys[0], val: rawRec})
 		}
 		pendingMuts, perr := s.filterUncommittedMVCC(commitMVCC, mutations)
 		if perr != nil {
