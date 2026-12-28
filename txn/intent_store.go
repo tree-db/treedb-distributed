@@ -262,16 +262,16 @@ func (s *IntentStore) ReadKey(ctx context.Context, txn *TxnRecord, key []byte) (
 	if err != nil {
 		return nil, false, err
 	}
-	latchKey := EncodeIntentKey(key)
+	intentKey := EncodeIntentKey(key)
 	for {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, false, ctx.Err()
 		}
-		guard, err := s.latches.AcquirePoint(ctx, latchKey, false)
+		guard, err := s.latches.AcquirePoint(ctx, intentKey, false)
 		if err != nil {
 			return nil, false, err
 		}
-		intent, found, rerr := s.getIntentRaw(key)
+		intent, found, rerr := s.getIntentRawEncoded(intentKey)
 		if rerr != nil {
 			guard.Release()
 			return nil, false, rerr
@@ -288,7 +288,8 @@ func (s *IntentStore) ReadKey(ctx context.Context, txn *TxnRecord, key []byte) (
 					wh = s.waitQueue.RegisterWait(intent.TxnID)
 				}
 				guard.Release()
-				holderRec, herr := s.resolveConflictUnlocked(ctx, &eff, intent, wound, wh)
+				effCopy := eff
+				holderRec, herr := s.resolveConflictUnlocked(ctx, &effCopy, intent, wound, wh)
 				if herr != nil {
 					return nil, false, herr
 				}
@@ -718,12 +719,12 @@ func (s *IntentStore) filterUncommittedMVCC(commitMVCC uint64, mutations []mvcc.
 //     subsequent MVCC mutations and intent deletions append sequentially to the
 //     same WAL without redundant fdatasync calls:
 //     - Crash before MVCC hits disk: durable intent + COMMITTED anchor remain
-//       and roll forward idempotently on restart.
+//     and roll forward idempotently on restart.
 //     - Crash after MVCC hits disk, before intent delete: idempotent retry
-//       skips MVCC and deletes the intent.
+//     skips MVCC and deletes the intent.
 //     - Because both writes append sequentially to the same Command WAL
-//       (L_mvcc < L_del), intent deletion can never survive a crash without
-//       the preceding MVCC write.
+//     (L_mvcc < L_del), intent deletion can never survive a crash without
+//     the preceding MVCC write.
 //  3. On other profiles (e.g., ProfileNoWALFast without an ordered Command WAL,
 //     or ProfileCommandWALDurable), explicit durable writes are preserved.
 func (s *IntentStore) commitResolveAtomically(preOps []intentKVOp, commitMVCC uint64, muts []mvcc.Mutation, postOps []intentKVOp) error {
@@ -1022,7 +1023,11 @@ func (s *IntentStore) forgetAnchor(id TxnID) {
 }
 
 func (s *IntentStore) getIntentRaw(userKey []byte) (WriteIntent, bool, error) {
-	raw, err := s.db.Get(EncodeIntentKey(userKey))
+	return s.getIntentRawEncoded(EncodeIntentKey(userKey))
+}
+
+func (s *IntentStore) getIntentRawEncoded(intentKey []byte) (WriteIntent, bool, error) {
+	raw, err := s.db.Get(intentKey)
 	if err != nil || raw == nil {
 		return WriteIntent{}, false, err
 	}
