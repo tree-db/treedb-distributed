@@ -1249,6 +1249,14 @@ func (tx *CoordinatorTx) commitSingleRange(ctx context.Context, shardID string, 
 	return newSerializationError("exceeded single-range commit bump retries", ErrReadRestart)
 }
 
+// stageRemoteState coalesces a per-goroutine TxnRecord copy and its staging
+// result error into a single heap allocation while keeping strict per-goroutine
+// TxnRecord isolation across concurrent StageIntentBatch RPCs.
+type stageRemoteState struct {
+	rec TxnRecord
+	err error
+}
+
 func (tx *CoordinatorTx) commitMultiRangeParallel(
 	ctx context.Context,
 	anchorKey []byte,
@@ -1317,22 +1325,22 @@ func (tx *CoordinatorTx) commitMultiRangeParallel(
 		}
 
 		if dst.Simulated(tx.coord.world) {
-			errs := make([]error, n)
+			states := make([]stageRemoteState, n)
 			var wg dst.WaitGroup
 			for i := range shardGroups {
 				i := i
 				grp := shardGroups[i]
 				isAnchor := grp.shardID == anchorShard
-				recCopy := stageRec
+				states[i].rec = stageRec
 				wg.Add(1)
 				tx.coord.world.Go(func() {
 					defer wg.Done()
-					_, errs[i] = tx.coord.rpc.StageIntentBatch(ctx, grp.shardID, &recCopy, grp.intents, isAnchor)
+					_, states[i].err = tx.coord.rpc.StageIntentBatch(ctx, grp.shardID, &states[i].rec, grp.intents, isAnchor)
 				})
 			}
 			wg.Wait()
 			for i := range shardGroups {
-				recordStageErr(shardGroups[i].shardID, errs[i])
+				recordStageErr(shardGroups[i].shardID, states[i].err)
 			}
 		} else if n == 1 {
 			grp0 := shardGroups[0]
@@ -1340,27 +1348,26 @@ func (tx *CoordinatorTx) commitMultiRangeParallel(
 			_, err0 := tx.coord.rpc.StageIntentBatch(ctx, grp0.shardID, &rec0, grp0.intents, grp0.shardID == anchorShard)
 			recordStageErr(grp0.shardID, err0)
 		} else {
-			errs := make([]error, n-1)
+			states := make([]stageRemoteState, n)
 			var wg dst.WaitGroup
 			for i := 1; i < n; i++ {
-				idx := i - 1
+				i := i
 				grp := shardGroups[i]
 				isAnchor := grp.shardID == anchorShard
-				recCopy := stageRec
+				states[i].rec = stageRec
 				wg.Add(1)
 				tx.coord.world.Go(func() {
 					defer wg.Done()
-					_, errs[idx] = tx.coord.rpc.StageIntentBatch(ctx, grp.shardID, &recCopy, grp.intents, isAnchor)
+					_, states[i].err = tx.coord.rpc.StageIntentBatch(ctx, grp.shardID, &states[i].rec, grp.intents, isAnchor)
 				})
 			}
 			// Execute shardGroups[0] inline on the caller goroutine BEFORE wg.Wait().
 			grp0 := shardGroups[0]
-			rec0 := stageRec
-			_, err0 := tx.coord.rpc.StageIntentBatch(ctx, grp0.shardID, &rec0, grp0.intents, grp0.shardID == anchorShard)
+			states[0].rec = stageRec
+			_, states[0].err = tx.coord.rpc.StageIntentBatch(ctx, grp0.shardID, &states[0].rec, grp0.intents, grp0.shardID == anchorShard)
 			wg.Wait()
-			recordStageErr(grp0.shardID, err0)
-			for i := 1; i < n; i++ {
-				recordStageErr(shardGroups[i].shardID, errs[i-1])
+			for i := range shardGroups {
+				recordStageErr(shardGroups[i].shardID, states[i].err)
 			}
 		}
 
