@@ -1036,7 +1036,11 @@ func (s *IntentStore) getIntentRawEncoded(intentKey []byte) (WriteIntent, bool, 
 }
 
 func (s *IntentStore) getTxnRecordRaw(anchorKey []byte, id TxnID) (TxnRecord, bool, error) {
-	raw, err := s.db.Get(EncodeTxnRecordKey(anchorKey, id))
+	return s.getTxnRecordRawEncoded(EncodeTxnRecordKey(anchorKey, id))
+}
+
+func (s *IntentStore) getTxnRecordRawEncoded(recKey []byte) (TxnRecord, bool, error) {
+	raw, err := s.db.Get(recKey)
 	if err != nil || raw == nil {
 		return TxnRecord{}, false, err
 	}
@@ -1240,6 +1244,62 @@ func mergeParticipants(base, add [][]byte) [][]byte {
 				seen[string(p)] = struct{}{}
 				out = append(out, bytes.Clone(p))
 			}
+		}
+	}
+	return out
+}
+
+func mergeParticipantsWithIntents(existing, txnParticipants [][]byte, norm []WriteIntent) [][]byte {
+	total := len(existing) + len(txnParticipants) + len(norm)
+	if total == 0 {
+		return nil
+	}
+	out := make([][]byte, 0, total)
+	var seen map[string]struct{}
+	if total > smallDedupThreshold {
+		seen = make(map[string]struct{}, total)
+	}
+	for _, list := range [2][][]byte{existing, txnParticipants} {
+		for _, p := range list {
+			if len(p) == 0 {
+				continue
+			}
+			if seen == nil {
+				dup := false
+				for _, ex := range out {
+					if bytes.Equal(ex, p) {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					out = append(out, bytes.Clone(p))
+				}
+			} else if _, ok := seen[string(p)]; !ok {
+				seen[string(p)] = struct{}{}
+				out = append(out, bytes.Clone(p))
+			}
+		}
+	}
+	for i := range norm {
+		p := norm[i].Key
+		if len(p) == 0 {
+			continue
+		}
+		if seen == nil {
+			dup := false
+			for _, ex := range out {
+				if bytes.Equal(ex, p) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out = append(out, bytes.Clone(p))
+			}
+		} else if _, ok := seen[string(p)]; !ok {
+			seen[string(p)] = struct{}{}
+			out = append(out, bytes.Clone(p))
 		}
 	}
 	return out
