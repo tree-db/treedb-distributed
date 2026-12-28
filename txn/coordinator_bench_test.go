@@ -323,6 +323,9 @@ func TestCoordinatorTx_Commit_MultiRangeInlineAndParallel(t *testing.T) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("Commit: %v", err)
 	}
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("barrier timed out: %v", err)
+	}
 	if len(entered) != 3 {
 		t.Fatalf("expected 3 concurrent shard entries, got %d", len(entered))
 	}
@@ -423,6 +426,64 @@ func TestCoordinatorTx_Commit_RangeSplitReroute(t *testing.T) {
 	rpc.mu.Unlock()
 	if !sawS3Epoch2 {
 		t.Fatalf("expected rerouted StageIntentBatch on s3 at epoch 2")
+	}
+}
+
+func TestCoordinatorTx_Commit_LargeFanOutMapPromotion(t *testing.T) {
+	ctx := context.Background()
+	rpc := &stubCoordinatorRPC{
+		recordCalls: true,
+		routeKeyFn: func(key []byte) (string, error) {
+			// 12 shards with non-monotonic key-to-shard mapping (>8 triggers lazy map promotion).
+			return string(key[:3]), nil
+		},
+	}
+	clk, err := hlc.NewClock(hlc.Config{})
+	if err != nil {
+		t.Fatalf("hlc.NewClock: %v", err)
+	}
+	coord, err := NewTxnCoordinator(CoordinatorConfig{RPC: rpc, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewTxnCoordinator: %v", err)
+	}
+	t.Cleanup(coord.Close)
+
+	tx := coord.Begin(IsolationSnapshot)
+	shards := []string{"s00", "s01", "s02", "s03", "s04", "s05", "s06", "s07", "s08", "s09", "s10", "s11"}
+	// Insert two keys per shard in reverse/interleaved order.
+	for _, suffix := range []string{"/b", "/a"} {
+		for i := len(shards) - 1; i >= 0; i-- {
+			k := shards[i] + suffix
+			if err := tx.Put([]byte(k), []byte("val-"+k)); err != nil {
+				t.Fatalf("Put(%s): %v", k, err)
+			}
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	rpc.mu.Lock()
+	calls := append([]recordedStageCall(nil), rpc.stageCalls...)
+	rpc.mu.Unlock()
+	if len(calls) != len(shards) {
+		t.Fatalf("expected %d StageIntentBatch calls, got %d", len(shards), len(calls))
+	}
+	byShard := make(map[string]recordedStageCall, len(calls))
+	for _, c := range calls {
+		byShard[c.shardID] = c
+	}
+	for i, sid := range shards {
+		c, ok := byShard[sid]
+		if !ok {
+			t.Fatalf("missing StageIntentBatch call for %s", sid)
+		}
+		if wantAnchor := i == 0; c.stageAnchor != wantAnchor {
+			t.Fatalf("shard %s stageAnchor=%v, want %v", sid, c.stageAnchor, wantAnchor)
+		}
+		if len(c.intents) != 2 || string(c.intents[0].Key) != sid+"/a" || string(c.intents[1].Key) != sid+"/b" {
+			t.Fatalf("shard %s intents = %+v, want [%s/a, %s/b]", sid, c.intents, sid, sid)
+		}
 	}
 }
 

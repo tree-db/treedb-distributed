@@ -1035,6 +1035,9 @@ func (tx *CoordinatorTx) Commit(ctx context.Context) error {
 		var shardGroupsStack [4]shardWriteGroup
 		shardGroups := shardGroupsStack[:0]
 
+		const shardGroupLinearScanLimit = 8
+		var shardIdx map[string]int
+
 		anchorKey := bws[0].key
 		for i := range bws {
 			sid, err := tx.coord.rpc.RouteKey(bws[i].key)
@@ -1042,15 +1045,29 @@ func (tx *CoordinatorTx) Commit(ctx context.Context) error {
 				return err
 			}
 			idx := -1
-			for j := range shardGroups {
-				if shardGroups[j].shardID == sid {
-					idx = j
-					break
+			if shardIdx != nil {
+				if existing, ok := shardIdx[sid]; ok {
+					idx = existing
+				}
+			} else {
+				for j := range shardGroups {
+					if shardGroups[j].shardID == sid {
+						idx = j
+						break
+					}
 				}
 			}
 			if idx < 0 {
 				idx = len(shardGroups)
 				shardGroups = append(shardGroups, shardWriteGroup{shardID: sid})
+				if shardIdx != nil {
+					shardIdx[sid] = idx
+				} else if len(shardGroups) > shardGroupLinearScanLimit {
+					shardIdx = make(map[string]int, len(shardGroups)*2)
+					for j := range shardGroups {
+						shardIdx[shardGroups[j].shardID] = j
+					}
+				}
 			}
 			shardGroups[idx].count++
 			groupIdx[i] = idx
