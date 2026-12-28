@@ -28,8 +28,9 @@ const (
 	// overflow falls back deterministically to on-read RecoverStagingTxn.
 	DefaultAsyncResolveQueueSize = 1024
 
-	defaultMaxCommitBumps = 8
-	defaultMaxTxnRetries  = 16
+	defaultMaxCommitBumps  = 8
+	defaultMaxTxnRetries   = 16
+	readKeyLinearScanLimit = 8
 )
 
 // CoordinatorConfig configures a TxnCoordinator.
@@ -432,9 +433,15 @@ type CoordinatorTx struct {
 	writes map[string]bufferedWrite
 
 	// ReadSet tracking — strictly nil/empty under IsolationSnapshot (SI)!
-	readKeys     map[string][]byte
+	readKeysBuf  [4][]byte
+	readKeys     [][]byte
+	readKeySet   map[string]struct{}
 	readSpans    []KeySpan
 	hasReadValue bool
+
+	// Reusable scratch TxnRecord for ReadKey RPCs; always reset via full struct
+	// literal in populateReadRecord before each call.
+	readRec TxnRecord
 
 	// Tracks any intents staged during retry attempts so Abort cleans them up.
 	stagedAnchor []byte
@@ -453,24 +460,47 @@ func (tx *CoordinatorTx) hasTrackedReads() bool {
 	return tx.isolation == IsolationSerializable || len(tx.readKeys) > 0 || len(tx.readSpans) > 0
 }
 
-func (tx *CoordinatorTx) recordFencedPointRead(key []byte) {
+func (tx *CoordinatorTx) recordFencedPointRead(key []byte) []byte {
 	tx.hasReadValue = true
 	if tx.readKeys == nil {
-		tx.readKeys = make(map[string][]byte, 4)
+		tx.readKeys = tx.readKeysBuf[:0]
 	}
-	k := string(key)
-	if _, exists := tx.readKeys[k]; !exists {
-		tx.readKeys[k] = bytes.Clone(key)
+	if tx.readKeySet != nil {
+		if _, exists := tx.readKeySet[string(key)]; exists {
+			for _, existing := range tx.readKeys {
+				if bytes.Equal(existing, key) {
+					return existing
+				}
+			}
+		}
+		cloned := bytes.Clone(key)
+		tx.readKeys = append(tx.readKeys, cloned)
+		tx.readKeySet[string(cloned)] = struct{}{}
+		return cloned
 	}
+	for _, existing := range tx.readKeys {
+		if bytes.Equal(existing, key) {
+			return existing
+		}
+	}
+	cloned := bytes.Clone(key)
+	tx.readKeys = append(tx.readKeys, cloned)
+	if len(tx.readKeys) > readKeyLinearScanLimit {
+		tx.readKeySet = make(map[string]struct{}, len(tx.readKeys)*2)
+		for _, rk := range tx.readKeys {
+			tx.readKeySet[string(rk)] = struct{}{}
+		}
+	}
+	return cloned
 }
 
-func (tx *CoordinatorTx) recordPointRead(key []byte) {
+func (tx *CoordinatorTx) recordPointRead(key []byte) []byte {
 	tx.hasReadValue = true
 	if tx.isolation != IsolationSerializable {
 		// SI: zero ReadSet allocation!
-		return
+		return nil
 	}
-	tx.recordFencedPointRead(key)
+	return tx.recordFencedPointRead(key)
 }
 
 func (tx *CoordinatorTx) recordFencedSpanRead(start, end []byte) {
@@ -490,11 +520,16 @@ func (tx *CoordinatorTx) recordSpanRead(start, end []byte) {
 // Get reads key at tx's consistent snapshot with Read-Your-Own-Writes and SSI
 // HLC uncertainty refresh.
 func (tx *CoordinatorTx) Get(ctx context.Context, key []byte) ([]byte, bool, error) {
+	val, found, _, err := tx.get(ctx, key)
+	return val, found, err
+}
+
+func (tx *CoordinatorTx) get(ctx context.Context, key []byte) ([]byte, bool, []byte, error) {
 	if tx.closed {
-		return nil, false, ErrTxnAborted
+		return nil, false, nil, ErrTxnAborted
 	}
 	if len(key) == 0 {
-		return nil, false, fmt.Errorf("%w: empty key", ErrInvalidRecord)
+		return nil, false, nil, fmt.Errorf("%w: empty key", ErrInvalidRecord)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -502,37 +537,37 @@ func (tx *CoordinatorTx) Get(ctx context.Context, key []byte) ([]byte, bool, err
 	// Read-Your-Own-Writes from local write buffer.
 	if bw, ok := tx.writes[string(key)]; ok {
 		if bw.op == IntentDelete {
-			return nil, false, nil
+			return nil, false, nil, nil
 		}
-		return bytes.Clone(bw.value), true, nil
+		return bytes.Clone(bw.value), true, bw.key, nil
 	}
 
 	for bump := 0; bump < tx.coord.maxCommitBumps; bump++ {
 		sid, err := tx.coord.rpc.RouteKey(key)
 		if err != nil {
-			return nil, false, err
+			return nil, false, nil, err
 		}
-		rec := tx.readRecord()
-		val, found, _, err := tx.coord.rpc.ReadKey(ctx, sid, &rec, key)
+		rec := tx.populateReadRecord()
+		val, found, _, err := tx.coord.rpc.ReadKey(ctx, sid, rec, key)
 		if err == nil {
-			tx.recordPointRead(key)
-			return val, found, nil
+			trackedKey := tx.recordPointRead(key)
+			return val, found, trackedKey, nil
 		}
 		var uncErr *UncertaintyBumpError
 		if errors.As(err, &uncErr) {
 			if berr := tx.handleUncertaintyBump(ctx, uncErr.ObservedTS); berr != nil {
 				tx.coord.serializationAborts.Add(1)
-				return nil, false, berr
+				return nil, false, nil, berr
 			}
 			continue
 		}
 		if IsRetryableConflict(err) {
 			tx.coord.serializationAborts.Add(1)
 		}
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	tx.coord.serializationAborts.Add(1)
-	return nil, false, newSerializationError("exceeded HLC uncertainty refresh attempts", ErrReadRestart)
+	return nil, false, nil, newSerializationError("exceeded HLC uncertainty refresh attempts", ErrReadRestart)
 }
 
 // GetFenced reads key with SSI-grade ReadTSCache point recording, HLC
@@ -566,12 +601,12 @@ func (tx *CoordinatorTx) GetFenced(ctx context.Context, key []byte) ([]byte, boo
 		if err != nil {
 			return nil, false, err
 		}
-		rec := tx.readRecord()
+		rec := tx.populateReadRecord()
 		rec.Isolation = IsolationSerializable
 		if rec.LastHeartbeat.IsZero() {
 			rec.LastHeartbeat = tx.readTS.AddWall(tx.coord.maxClockOffset)
 		}
-		val, found, _, err := tx.coord.rpc.ReadKey(ctx, sid, &rec, key)
+		val, found, _, err := tx.coord.rpc.ReadKey(ctx, sid, rec, key)
 		if err == nil {
 			tx.recordFencedPointRead(key)
 			return val, found, nil
@@ -603,7 +638,7 @@ func (tx *CoordinatorTx) GetForUpdate(ctx context.Context, key []byte) ([]byte, 
 	if tx.readOnly {
 		return nil, false, fmt.Errorf("%w: FOR UPDATE in read-only transaction", ErrInvalidRecord)
 	}
-	val, found, err := tx.Get(ctx, key)
+	val, found, trackedKey, err := tx.get(ctx, key)
 	if err != nil {
 		return nil, false, err
 	}
@@ -615,7 +650,10 @@ func (tx *CoordinatorTx) GetForUpdate(ctx context.Context, key []byte) ([]byte, 
 			tx.writes = make(map[string]bufferedWrite, 4)
 		}
 		if _, exists := tx.writes[string(key)]; !exists {
-			tx.writes[string(key)] = bufferedWrite{key: bytes.Clone(key), value: bytes.Clone(val), op: IntentPut}
+			if trackedKey == nil {
+				trackedKey = bytes.Clone(key)
+			}
+			tx.writes[string(trackedKey)] = bufferedWrite{key: trackedKey, value: bytes.Clone(val), op: IntentPut}
 		}
 	}
 	return val, found, nil
@@ -921,6 +959,19 @@ func (tx *CoordinatorTx) handleUncertaintyBump(ctx context.Context, observedTS h
 		tx.origReadTS = newTS
 	}
 	return nil
+}
+
+func (tx *CoordinatorTx) populateReadRecord() *TxnRecord {
+	tx.readRec = TxnRecord{
+		ID:            tx.id,
+		Isolation:     tx.isolation,
+		Priority:      tx.priority,
+		Epoch:         tx.epoch,
+		ReadTS:        tx.readTS,
+		CommitTS:      tx.commitTS,
+		LastHeartbeat: tx.maxUncTS, // passes HLC uncertainty ceiling to ReadKey/ScanSpan
+	}
+	return &tx.readRec
 }
 
 func (tx *CoordinatorTx) readRecord() TxnRecord {
