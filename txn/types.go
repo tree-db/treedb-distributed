@@ -258,11 +258,13 @@ func DecodeWriteIntent(raw []byte) (WriteIntent, error) {
 	return w, nil
 }
 
+func appendIntentKey(dst, userKey []byte) []byte {
+	dst = append(dst, IntentKeyPrefix...)
+	return append(dst, userKey...)
+}
+
 func EncodeIntentKey(userKey []byte) []byte {
-	out := make([]byte, len(IntentKeyPrefix)+len(userKey))
-	copy(out, IntentKeyPrefix)
-	copy(out[len(IntentKeyPrefix):], userKey)
-	return out
+	return appendIntentKey(make([]byte, 0, len(IntentKeyPrefix)+len(userKey)), userKey)
 }
 
 func DecodeIntentKey(raw []byte) ([]byte, bool) {

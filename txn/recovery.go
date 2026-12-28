@@ -1130,7 +1130,7 @@ func (s *IntentStore) readKeyWithRecoveryAndCache(ctx context.Context, rpc Shard
 		maxUncMVCC, _ = maxUncTS.ToMVCCUint64()
 	}
 
-	latchKey := EncodeIntentKey(key)
+	intentKey := EncodeIntentKey(key)
 	for {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, false, hlc.Timestamp{}, ctx.Err()
@@ -1138,23 +1138,21 @@ func (s *IntentStore) readKeyWithRecoveryAndCache(ctx context.Context, rpc Shard
 		if err := gate.enterOp(); err != nil {
 			return nil, false, hlc.Timestamp{}, err
 		}
-		guard, err := s.latches.AcquirePoint(ctx, latchKey, false)
+		guard, err := s.latches.AcquirePoint(ctx, intentKey, false)
 		if err != nil {
 			gate.leaveOp()
 			return nil, false, hlc.Timestamp{}, err
 		}
-		release := func() {
+		intent, found, rerr := s.getIntentRawEncoded(intentKey)
+		if rerr != nil {
 			guard.Release()
 			gate.leaveOp()
-		}
-		intent, found, rerr := s.getIntentRaw(key)
-		if rerr != nil {
-			release()
 			return nil, false, hlc.Timestamp{}, rerr
 		}
 		if found {
 			if !eff.ID.IsZero() && intent.TxnID == eff.ID {
-				release()
+				guard.Release()
+				gate.leaveOp()
 				return bytes.Clone(intent.Value), intent.Op != IntentDelete, intent.ProvisionalTS, nil
 			}
 			skipIntent := false
@@ -1173,8 +1171,10 @@ func (s *IntentStore) readKeyWithRecoveryAndCache(ctx context.Context, rpc Shard
 				if !wound {
 					wh = s.waitQueue.RegisterWait(intent.TxnID)
 				}
-				release()
-				holderRec, herr := s.resolveConflictWithRecoveryUnlocked(ctx, rpc, &eff, intent, wound, wh)
+				guard.Release()
+				gate.leaveOp()
+				effCopy := eff
+				holderRec, herr := s.resolveConflictWithRecoveryUnlocked(ctx, rpc, &effCopy, intent, wound, wh)
 				if herr != nil {
 					return nil, false, hlc.Timestamp{}, herr
 				}
@@ -1188,23 +1188,40 @@ func (s *IntentStore) readKeyWithRecoveryAndCache(ctx context.Context, rpc Shard
 		}
 
 		// Check HLC uncertainty window (ReadTS, MaxTS] under SSI.
+		// When maxUncMVCC > readMVCC and no version exists in (readMVCC, maxUncMVCC],
+		// uncRes is already the exact MVCC version at readMVCC — reuse it directly
+		// unless readMVCC falls at or beneath the MVCC discard floor (in which case
+		// fall through to GetAt(key, readMVCC) so ErrReadBeforeDiscardFloor is never bypassed).
+		var (
+			res  mvcc.Result
+			gerr error
+		)
+		reuseUnc := false
 		if maxUncMVCC > readMVCC {
 			uncRes, uerr := s.mvcc.GetAt(key, maxUncMVCC)
 			if uerr != nil {
-				release()
+				guard.Release()
+				gate.leaveOp()
 				return nil, false, hlc.Timestamp{}, uerr
 			}
 			if uncRes.State != mvcc.Absent && uncRes.Timestamp > readMVCC {
-				release()
+				guard.Release()
+				gate.leaveOp()
 				return nil, false, hlc.Timestamp{}, &UncertaintyBumpError{ObservedTS: mvccUint64ToHLC(uncRes.Timestamp)}
 			}
+			if floor, ferr := s.mvcc.DiscardFloor(); ferr == nil && readMVCC > 0 && (floor == 0 || readMVCC > floor) {
+				res = uncRes
+				reuseUnc = true
+			}
 		}
-
-		res, gerr := s.mvcc.GetAt(key, readMVCC)
+		if !reuseUnc {
+			res, gerr = s.mvcc.GetAt(key, readMVCC)
+		}
 		if gerr == nil {
 			cache.RecordPoint(key, eff.ReadTS, eff.ID)
 		}
-		release()
+		guard.Release()
+		gate.leaveOp()
 		if gerr != nil {
 			return nil, false, hlc.Timestamp{}, gerr
 		}
