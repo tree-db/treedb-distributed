@@ -227,9 +227,10 @@ func TestW8StagePrevent_HasPreventIntentGuard(t *testing.T) {
 			if got, err := h.store.HasPreventIntentGuard(otherID, tc.key); err != nil || got {
 				t.Fatalf("other txn: got=%v err=%v, want false/nil", got, err)
 			}
-			wantEnc := appendPreventIntentKey(nil, txnID, tc.key)
-			if !bytes.Equal(wantEnc, EncodePreventIntentKey(txnID, tc.key)) {
-				t.Fatalf("appendPreventIntentKey mismatch with EncodePreventIntentKey")
+			wantEnc := append([]byte("\x00sys/prevent/"), txnID[:]...)
+			wantEnc = append(wantEnc, tc.key...)
+			if gotEnc := EncodePreventIntentKey(txnID, tc.key); !bytes.Equal(wantEnc, gotEnc) {
+				t.Fatalf("PreventIntentKey bytes changed: got=%q want=%q", gotEnc, wantEnc)
 			}
 		})
 	}
