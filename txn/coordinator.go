@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -403,6 +404,12 @@ type bufferedWrite struct {
 	key   []byte
 	value []byte
 	op    IntentOp
+}
+
+type shardWriteGroup struct {
+	shardID string
+	count   int
+	intents []WriteIntent
 }
 
 // CoordinatorTx buffers writes locally for 1-RTT Parallel Commit (or 1-Phase
@@ -998,28 +1005,88 @@ func (tx *CoordinatorTx) Commit(ctx context.Context) error {
 		return nil
 	}
 
-	// Sort all write keys canonically for deterministic AnchorKey and routing.
-	allKeys := make([][]byte, 0, len(tx.writes))
-	for _, bw := range tx.writes {
-		allKeys = append(allKeys, bw.key)
+	// Collect and sort all buffered writes canonically for deterministic AnchorKey and routing.
+	n := len(tx.writes)
+	var bwsStack [8]bufferedWrite
+	var bws []bufferedWrite
+	if n <= len(bwsStack) {
+		bws = bwsStack[:0]
+	} else {
+		bws = make([]bufferedWrite, 0, n)
 	}
-	sort.Slice(allKeys, func(i, j int) bool { return bytes.Compare(allKeys[i], allKeys[j]) < 0 })
+	for _, bw := range tx.writes {
+		bws = append(bws, bw)
+	}
+	slices.SortFunc(bws, func(a, b bufferedWrite) int {
+		return bytes.Compare(a.key, b.key)
+	})
 
+	var allKeys [][]byte
 	for attempt := 0; attempt < tx.coord.maxCommitBumps; attempt++ {
-		// Route writes to current participating shards (re-routing on mid-flight range split).
-		shardWrites := make(map[string][]WriteIntent, 4)
-		shardOrder := make([]string, 0, 4)
-		anchorKey := allKeys[0]
-		for _, k := range allKeys {
-			bw := tx.writes[string(k)]
-			sid, err := tx.coord.rpc.RouteKey(k)
+		// Pass 1: route each sorted write via RouteKey, build unique shardGroups
+		// in first-seen shard order, and count writes per shard.
+		var groupIdxStack [8]int
+		var groupIdx []int
+		if n <= len(groupIdxStack) {
+			groupIdx = groupIdxStack[:n]
+		} else {
+			groupIdx = make([]int, n)
+		}
+		var shardGroupsStack [4]shardWriteGroup
+		shardGroups := shardGroupsStack[:0]
+
+		const shardGroupLinearScanLimit = 8
+		var shardIdx map[string]int
+
+		anchorKey := bws[0].key
+		for i := range bws {
+			sid, err := tx.coord.rpc.RouteKey(bws[i].key)
 			if err != nil {
 				return err
 			}
-			if _, exists := shardWrites[sid]; !exists {
-				shardOrder = append(shardOrder, sid)
+			idx := -1
+			if shardIdx != nil {
+				if existing, ok := shardIdx[sid]; ok {
+					idx = existing
+				}
+			} else {
+				for j := range shardGroups {
+					if shardGroups[j].shardID == sid {
+						idx = j
+						break
+					}
+				}
 			}
-			shardWrites[sid] = append(shardWrites[sid], WriteIntent{
+			if idx < 0 {
+				idx = len(shardGroups)
+				shardGroups = append(shardGroups, shardWriteGroup{shardID: sid})
+				if shardIdx != nil {
+					shardIdx[sid] = idx
+				} else if len(shardGroups) > shardGroupLinearScanLimit {
+					shardIdx = make(map[string]int, len(shardGroups)*2)
+					for j := range shardGroups {
+						shardIdx[shardGroups[j].shardID] = j
+					}
+				}
+			}
+			shardGroups[idx].count++
+			groupIdx[i] = idx
+		}
+
+		// Pass 2: allocate one flat WriteIntent slab and slice disjoint per-shard
+		// groups, filling each group in sorted key order (safe for non-monotonic
+		// / hash-sharded RouteKey implementations).
+		intents := make([]WriteIntent, n)
+		off := 0
+		for i := range shardGroups {
+			cnt := shardGroups[i].count
+			shardGroups[i].intents = intents[off : off : off+cnt]
+			off += cnt
+		}
+		for i := range bws {
+			bw := bws[i]
+			g := &shardGroups[groupIdx[i]]
+			g.intents = append(g.intents, WriteIntent{
 				TxnID:     tx.id,
 				AnchorKey: anchorKey,
 				Epoch:     tx.epoch,
@@ -1032,11 +1099,17 @@ func (tx *CoordinatorTx) Commit(ctx context.Context) error {
 
 		// Fast Path 1: Single-Range 1-Phase Commit (0 TxnRecord, 0 intents, 0 cleanup!).
 		var err error
-		if len(shardOrder) == 1 && len(tx.stagedKeys) == 0 {
-			err = tx.commitSingleRange(ctx, shardOrder[0], shardWrites[shardOrder[0]])
+		if len(shardGroups) == 1 && len(tx.stagedKeys) == 0 {
+			err = tx.commitSingleRange(ctx, shardGroups[0].shardID, shardGroups[0].intents)
 		} else {
+			if allKeys == nil {
+				allKeys = make([][]byte, n)
+				for i := range bws {
+					allKeys[i] = bws[i].key
+				}
+			}
 			// Primary Path: Multi-Range 1-RTT Parallel Commit (STAGING + participant intents in 1 RTT).
-			err = tx.commitMultiRangeParallel(ctx, anchorKey, allKeys, shardOrder, shardWrites)
+			err = tx.commitMultiRangeParallel(ctx, anchorKey, allKeys, shardGroups)
 		}
 		if errors.Is(err, ErrRangeSplit) {
 			tx.epoch++
@@ -1132,14 +1205,12 @@ func (tx *CoordinatorTx) commitMultiRangeParallel(
 	ctx context.Context,
 	anchorKey []byte,
 	allKeys [][]byte,
-	shardOrder []string,
-	shardWrites map[string][]WriteIntent,
+	shardGroups []shardWriteGroup,
 ) error {
-	anchorShard, err := tx.coord.rpc.RouteKey(anchorKey)
-	if err != nil {
-		return err
-	}
-	tx.stagedAnchor = bytes.Clone(anchorKey)
+	// anchorKey == bws[0].key was routed first in Commit's Pass 1, so shardGroups[0]
+	// is guaranteed to be the anchor shard.
+	anchorShard := shardGroups[0].shardID
+	tx.stagedAnchor = anchorKey
 	tx.stagedKeys = allKeys
 
 	for bump := 0; bump < tx.coord.maxCommitBumps; bump++ {
@@ -1168,50 +1239,80 @@ func (tx *CoordinatorTx) commitMultiRangeParallel(
 		}
 
 		// Pipeline ALL participant intents + anchor STAGING TxnRecord in parallel (1 RTT!).
-		n := len(shardOrder)
-		errs := make([]error, n)
-		ackTS := make([]hlc.Timestamp, n)
-		var wg dst.WaitGroup
-		for i, sid := range shardOrder {
-			i, sid := i, sid
-			intents := shardWrites[sid]
-			isAnchor := sid == anchorShard
-			recCopy := stageRec
-			wg.Add(1)
-			tx.coord.world.Go(func() {
-				defer wg.Done()
-				ts, serr := tx.coord.rpc.StageIntentBatch(ctx, sid, &recCopy, intents, isAnchor)
-				ackTS[i] = ts
-				errs[i] = serr
-			})
-		}
-		wg.Wait()
-
+		n := len(shardGroups)
 		var (
 			maxBumpTS    hlc.Timestamp
 			firstFatal   error
 			anchorStaged bool
 			anchorErr    error
 		)
-		for i, sid := range shardOrder {
-			if errs[i] == nil {
+		recordStageErr := func(sid string, serr error) {
+			if serr == nil {
 				if sid == anchorShard {
 					anchorStaged = true
 				}
-				continue
+				return
 			}
 			if sid == anchorShard {
-				anchorErr = errs[i]
+				anchorErr = serr
 			}
 			var bumpErr *CommitTSBumpedError
-			if errors.As(errs[i], &bumpErr) {
+			if errors.As(serr, &bumpErr) {
 				if maxBumpTS.Less(bumpErr.MinCommitTS) {
 					maxBumpTS = bumpErr.MinCommitTS
 				}
-				continue
+				return
 			}
 			if firstFatal == nil {
-				firstFatal = errs[i]
+				firstFatal = serr
+			}
+		}
+
+		if dst.Simulated(tx.coord.world) {
+			errs := make([]error, n)
+			var wg dst.WaitGroup
+			for i := range shardGroups {
+				i := i
+				grp := shardGroups[i]
+				isAnchor := grp.shardID == anchorShard
+				recCopy := stageRec
+				wg.Add(1)
+				tx.coord.world.Go(func() {
+					defer wg.Done()
+					_, errs[i] = tx.coord.rpc.StageIntentBatch(ctx, grp.shardID, &recCopy, grp.intents, isAnchor)
+				})
+			}
+			wg.Wait()
+			for i := range shardGroups {
+				recordStageErr(shardGroups[i].shardID, errs[i])
+			}
+		} else if n == 1 {
+			grp0 := shardGroups[0]
+			rec0 := stageRec
+			_, err0 := tx.coord.rpc.StageIntentBatch(ctx, grp0.shardID, &rec0, grp0.intents, grp0.shardID == anchorShard)
+			recordStageErr(grp0.shardID, err0)
+		} else {
+			errs := make([]error, n-1)
+			var wg dst.WaitGroup
+			for i := 1; i < n; i++ {
+				idx := i - 1
+				grp := shardGroups[i]
+				isAnchor := grp.shardID == anchorShard
+				recCopy := stageRec
+				wg.Add(1)
+				tx.coord.world.Go(func() {
+					defer wg.Done()
+					_, errs[idx] = tx.coord.rpc.StageIntentBatch(ctx, grp.shardID, &recCopy, grp.intents, isAnchor)
+				})
+			}
+			// Execute shardGroups[0] inline on the caller goroutine BEFORE wg.Wait().
+			grp0 := shardGroups[0]
+			rec0 := stageRec
+			_, err0 := tx.coord.rpc.StageIntentBatch(ctx, grp0.shardID, &rec0, grp0.intents, grp0.shardID == anchorShard)
+			wg.Wait()
+			recordStageErr(grp0.shardID, err0)
+			for i := 1; i < n; i++ {
+				recordStageErr(shardGroups[i].shardID, errs[i-1])
 			}
 		}
 
@@ -1223,11 +1324,11 @@ func (tx *CoordinatorTx) commitMultiRangeParallel(
 			// and return COMMIT OK immediately!
 			tx.coord.enqueueAsyncResolve(asyncResolveTask{
 				txnID:         tx.id,
-				anchorKey:     bytes.Clone(anchorKey),
+				anchorKey:     anchorKey,
 				commitTS:      tx.commitTS,
 				state:         TxnCommitted,
 				expectedEpoch: tx.epoch,
-				keys:          cloneKeys(allKeys),
+				keys:          allKeys,
 			})
 			return nil
 		}
@@ -1372,10 +1473,10 @@ func isDefinitiveAnchorReject(err error) bool {
 func (tx *CoordinatorTx) cleanupAbortedStaging(ctx context.Context, anchorKey []byte, keys [][]byte) {
 	tx.coord.enqueueAsyncResolve(asyncResolveTask{
 		txnID:         tx.id,
-		anchorKey:     bytes.Clone(anchorKey),
+		anchorKey:     anchorKey,
 		state:         TxnAborted,
 		expectedEpoch: tx.epoch,
-		keys:          cloneKeys(keys),
+		keys:          keys,
 	})
 }
 
