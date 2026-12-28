@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -172,6 +173,52 @@ type proposeApplyReq struct {
 	done    dst.Chan[readyApplyOutcome]
 	poke    dst.Chan[struct{}]
 	claimed bool
+}
+
+var proposeApplyReqPool = sync.Pool{
+	New: func() any {
+		realWorld := dst.Or(nil)
+		return &proposeApplyReq{
+			done: dst.MakeChan[readyApplyOutcome](realWorld, 1),
+			poke: dst.MakeChan[struct{}](realWorld, 1),
+		}
+	},
+}
+
+func getProposeApplyReq(
+	w *dst.World,
+	ctx context.Context,
+	env replication.CommandEnvelope,
+	fn replication.ApplyFunc,
+) *proposeApplyReq {
+	if dst.Simulated(w) {
+		return &proposeApplyReq{
+			ctx:  ctx,
+			env:  env,
+			fn:   fn,
+			done: dst.MakeChan[readyApplyOutcome](w, 1),
+			poke: dst.MakeChan[struct{}](w, 1),
+		}
+	}
+	req := proposeApplyReqPool.Get().(*proposeApplyReq)
+	req.ctx = ctx
+	req.env = env
+	req.fn = fn
+	req.claimed = false
+	return req
+}
+
+func putProposeApplyReq(w *dst.World, req *proposeApplyReq) {
+	if req == nil || dst.Simulated(w) {
+		return
+	}
+	_, _, _ = req.poke.TryRecv()
+	_, _, _ = req.done.TryRecv()
+	req.ctx = nil
+	req.env = replication.CommandEnvelope{}
+	req.fn = nil
+	req.claimed = false
+	proposeApplyReqPool.Put(req)
 }
 
 // PartitionHost mounts a single partition onto a local *treedb.DB, replays any
@@ -1142,13 +1189,13 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 		}, nil
 	}
 
-	req := &proposeApplyReq{
-		ctx:  ctx,
-		env:  env,
-		fn:   fn,
-		done: dst.MakeChan[readyApplyOutcome](h.world, 1),
-		poke: dst.MakeChan[struct{}](h.world, 1),
-	}
+	req := getProposeApplyReq(h.world, ctx, env, fn)
+	canRecycle := false
+	defer func() {
+		if canRecycle {
+			putProposeApplyReq(h.world, req)
+		}
+	}()
 	h.readyApplies[idx] = req
 
 	expectedNext := uint64(1)
@@ -1178,6 +1225,7 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 		h.opMu.Unlock()
 		h.drainReadyAppliesUnderApplyMu(req, activeLoglet, false)
 		if out, _, got := req.done.TryRecv(); got {
+			canRecycle = true
 			return out.res, out.err
 		}
 		h.opMu.Lock()
@@ -1253,12 +1301,14 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 			)
 		}
 		if gotDone {
+			canRecycle = true
 			return doneOut.res, doneOut.err
 		}
 		if canceled {
 			h.opMu.Lock()
 			if out, _, got := req.done.TryRecv(); got {
 				h.opMu.Unlock()
+				canRecycle = true
 				return out.res, out.err
 			}
 			if cur, ok := h.readyApplies[idx]; ok && cur == req {
@@ -1276,9 +1326,11 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 				// selecting on req.poke) so we avoid stale-poke spin and return
 				// the exact batch result or cancellation error.
 				out, _ := req.done.Recv()
+				canRecycle = true
 				return out.res, out.err
 			}
 			if out, _, got := req.done.TryRecv(); got {
+				canRecycle = true
 				return out.res, out.err
 			}
 			return AppendResult{}, ctx.Err()
@@ -1287,6 +1339,7 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 		h.opMu.Lock()
 		if out, _, got := req.done.TryRecv(); got {
 			h.opMu.Unlock()
+			canRecycle = true
 			return out.res, out.err
 		}
 		if req.claimed {
@@ -1378,6 +1431,7 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 				h.pokeLowestReadyApplyLocked()
 			}
 			h.opMu.Unlock()
+			canRecycle = true
 			return out.res, out.err
 		}
 
@@ -1391,6 +1445,7 @@ func (h *PartitionHost) applyCommittedProposeLocked(
 			h.opMu.Unlock()
 			h.drainReadyAppliesUnderApplyMu(req, activeLoglet, timedOut)
 			if out, _, got := req.done.TryRecv(); got {
+				canRecycle = true
 				return out.res, out.err
 			}
 			h.opMu.Lock()
