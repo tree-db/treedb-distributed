@@ -174,8 +174,8 @@ func TestW6CoordRead_ReadKeySliceDedupAndMapPromotion(t *testing.T) {
 		if tx.readKeys != nil {
 			t.Fatalf("SI readKeys = %v, want nil", tx.readKeys)
 		}
-		if tx.readKeySet != nil {
-			t.Fatalf("SI readKeySet = %v, want nil", tx.readKeySet)
+		if tx.readKeyIndex != nil {
+			t.Fatalf("SI readKeyIndex = %v, want nil", tx.readKeyIndex)
 		}
 		if tx.hasTrackedReads() {
 			t.Fatalf("SI hasTrackedReads() = true, want false")
@@ -222,11 +222,11 @@ func TestW6CoordRead_ReadKeySliceDedupAndMapPromotion(t *testing.T) {
 		if len(tx.readKeys) != 8 {
 			t.Fatalf("len(tx.readKeys) = %d, want 8", len(tx.readKeys))
 		}
-		if tx.readKeySet != nil {
-			t.Fatalf("tx.readKeySet promoted early at len=%d", len(tx.readKeys))
+		if tx.readKeyIndex != nil {
+			t.Fatalf("tx.readKeyIndex promoted early at len=%d", len(tx.readKeys))
 		}
 
-		// 9th distinct key triggers lazy promotion to readKeySet.
+		// 9th distinct key triggers lazy promotion to readKeyIndex.
 		wantAll := append([][]byte(nil), wantFirst8...)
 		for i := 8; i < 12; i++ {
 			k := []byte(fmt.Sprintf("k/%02d", i))
@@ -234,26 +234,44 @@ func TestW6CoordRead_ReadKeySliceDedupAndMapPromotion(t *testing.T) {
 			if _, found, err := tx.Get(ctx, k); err != nil || !found {
 				t.Fatalf("Get(%d): found=%v err=%v", i, found, err)
 			}
-			if i == 8 && tx.readKeySet == nil {
-				t.Fatalf("expected tx.readKeySet to be promoted at 9th distinct key")
+			if i == 8 && tx.readKeyIndex == nil {
+				t.Fatalf("expected tx.readKeyIndex to be promoted at 9th distinct key")
 			}
 		}
-		// Duplicate reads after promotion must not duplicate entries in tx.readKeys.
+		// Duplicate reads after promotion must resolve in O(1) via readKeyIndex,
+		// return the exact stored key slice, and never duplicate entries in tx.readKeys.
 		for i := 0; i < 12; i++ {
-			if _, found, err := tx.Get(ctx, wantAll[i]); err != nil || !found {
+			freshKey := bytes.Clone(wantAll[i])
+			gotTracked := tx.recordFencedPointRead(freshKey)
+			if &gotTracked[0] != &tx.readKeys[i][0] {
+				t.Fatalf("post-promote recordFencedPointRead(%d) did not reuse stored slice", i)
+			}
+			if _, found, err := tx.Get(ctx, freshKey); err != nil || !found {
 				t.Fatalf("post-promote dup Get(%d): found=%v err=%v", i, found, err)
 			}
+		}
+		// Also verify SSI GetForUpdate on an already-tracked key >8 reuses the
+		// exact stored slice from tx.readKeys[idx] via readKeyIndex.
+		if _, found, err := tx.GetForUpdate(ctx, bytes.Clone(wantAll[10])); err != nil || !found {
+			t.Fatalf("post-promote GetForUpdate(10): found=%v err=%v", found, err)
+		}
+		bw10, ok := tx.writes[string(wantAll[10])]
+		if !ok || &bw10.key[0] != &tx.readKeys[10][0] {
+			t.Fatalf("post-promote GetForUpdate(10) did not reuse tx.readKeys[10] slice")
 		}
 
 		if len(tx.readKeys) != 12 {
 			t.Fatalf("len(tx.readKeys) = %d, want 12", len(tx.readKeys))
 		}
-		if len(tx.readKeySet) != 12 {
-			t.Fatalf("len(tx.readKeySet) = %d, want 12", len(tx.readKeySet))
+		if len(tx.readKeyIndex) != 12 {
+			t.Fatalf("len(tx.readKeyIndex) = %d, want 12", len(tx.readKeyIndex))
 		}
 		for i, want := range wantAll {
 			if !bytes.Equal(tx.readKeys[i], want) {
 				t.Fatalf("tx.readKeys[%d] = %q, want %q", i, tx.readKeys[i], want)
+			}
+			if idx, ok := tx.readKeyIndex[string(want)]; !ok || idx != i {
+				t.Fatalf("tx.readKeyIndex[%q] = (%d, %v), want (%d, true)", want, idx, ok, i)
 			}
 		}
 

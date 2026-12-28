@@ -435,7 +435,7 @@ type CoordinatorTx struct {
 	// ReadSet tracking — strictly nil/empty under IsolationSnapshot (SI)!
 	readKeysBuf  [4][]byte
 	readKeys     [][]byte
-	readKeySet   map[string]struct{}
+	readKeyIndex map[string]int
 	readSpans    []KeySpan
 	hasReadValue bool
 
@@ -465,17 +465,14 @@ func (tx *CoordinatorTx) recordFencedPointRead(key []byte) []byte {
 	if tx.readKeys == nil {
 		tx.readKeys = tx.readKeysBuf[:0]
 	}
-	if tx.readKeySet != nil {
-		if _, exists := tx.readKeySet[string(key)]; exists {
-			for _, existing := range tx.readKeys {
-				if bytes.Equal(existing, key) {
-					return existing
-				}
-			}
+	if tx.readKeyIndex != nil {
+		if idx, exists := tx.readKeyIndex[string(key)]; exists {
+			return tx.readKeys[idx]
 		}
 		cloned := bytes.Clone(key)
+		idx := len(tx.readKeys)
 		tx.readKeys = append(tx.readKeys, cloned)
-		tx.readKeySet[string(cloned)] = struct{}{}
+		tx.readKeyIndex[string(cloned)] = idx
 		return cloned
 	}
 	for _, existing := range tx.readKeys {
@@ -486,9 +483,9 @@ func (tx *CoordinatorTx) recordFencedPointRead(key []byte) []byte {
 	cloned := bytes.Clone(key)
 	tx.readKeys = append(tx.readKeys, cloned)
 	if len(tx.readKeys) > readKeyLinearScanLimit {
-		tx.readKeySet = make(map[string]struct{}, len(tx.readKeys)*2)
-		for _, rk := range tx.readKeys {
-			tx.readKeySet[string(rk)] = struct{}{}
+		tx.readKeyIndex = make(map[string]int, len(tx.readKeys)*2)
+		for i, rk := range tx.readKeys {
+			tx.readKeyIndex[string(rk)] = i
 		}
 	}
 	return cloned
