@@ -170,12 +170,15 @@ func DecodePreventIntentGuard(raw []byte) (PreventIntentGuard, error) {
 	return g, nil
 }
 
+func appendPreventIntentKey(dst []byte, txnID TxnID, userKey []byte) []byte {
+	dst = append(dst, PreventIntentKeyPrefix...)
+	dst = append(dst, txnID[:]...)
+	return append(dst, userKey...)
+}
+
 func EncodePreventIntentKey(txnID TxnID, userKey []byte) []byte {
-	out := make([]byte, len(PreventIntentKeyPrefix)+len(txnID)+len(userKey))
-	off := copy(out, PreventIntentKeyPrefix)
-	off += copy(out[off:], txnID[:])
-	copy(out[off:], userKey)
-	return out
+	out := make([]byte, 0, len(PreventIntentKeyPrefix)+len(txnID)+len(userKey))
+	return appendPreventIntentKey(out, txnID, userKey)
 }
 
 func DecodePreventIntentKey(raw []byte) (TxnID, []byte, bool) {
@@ -418,6 +421,8 @@ func (c *ReadTSCache) evictPointsLocked() {
 // --- IntentStore Extensions for 1-RTT Parallel Commits, Recovery & SSI/SI ---
 
 // HasPreventIntentGuard reports whether a PreventIntentGuard exists for (txnID, key).
+// Uses exact-size EncodePreventIntentKey because (*kv.DB).Get escapes its key
+// slice parameter, so a fixed stack buffer moves to the heap even for short keys.
 func (s *IntentStore) HasPreventIntentGuard(txnID TxnID, key []byte) (bool, error) {
 	raw, err := s.db.Get(EncodePreventIntentKey(txnID, key))
 	return raw != nil, err
@@ -769,7 +774,7 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 		// 2. Check existing anchor TxnRecord if this shard owns the anchor.
 		var existingOwn *TxnRecord
 		if stageAnchor {
-			rec, found, rerr := s.getTxnRecordRaw(txn.AnchorKey, txn.ID)
+			rec, found, rerr := s.getTxnRecordRawEncoded(latchKeys[0])
 			if rerr != nil {
 				release()
 				return hlc.Timestamp{}, rerr
@@ -864,12 +869,11 @@ func (s *IntentStore) stageIntentBatchWithCache(ctx context.Context, rpc ShardRP
 			if cur := s.clock.Now(); rec.LastHeartbeat.Less(cur) {
 				rec.LastHeartbeat = cur
 			}
+			var existingParticipants [][]byte
 			if existingOwn != nil {
-				rec.Participants = mergeParticipants(existingOwn.Participants, rec.Participants)
+				existingParticipants = existingOwn.Participants
 			}
-			for i := range norm {
-				rec.Participants = mergeParticipants(rec.Participants, [][]byte{norm[i].Key})
-			}
+			rec.Participants = mergeParticipantsWithIntents(existingParticipants, rec.Participants, norm)
 			raw, merr := rec.MarshalBinary()
 			if merr != nil {
 				release()
