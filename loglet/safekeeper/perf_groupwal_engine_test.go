@@ -959,7 +959,7 @@ func TestSafekeeper_MaxRetainedEntries_BoundsMemoryStorageAndSurvivesReopen(t *t
 	}
 
 	payload := bytes.Repeat([]byte("b"), 4096)
-	var firstWM, lastWM replication.Watermark
+	var firstWM, tailStartWM, lastWM replication.Watermark
 	for i := 0; i < 250; i++ {
 		wm, err := sk.Append(ctx, replication.CommandEnvelope{
 			Watermark:      replication.Watermark{PartitionID: "bounded-rss", Epoch: 1},
@@ -972,6 +972,9 @@ func TestSafekeeper_MaxRetainedEntries_BoundsMemoryStorageAndSurvivesReopen(t *t
 		if i == 0 {
 			firstWM = wm
 		}
+		if i == 240 {
+			tailStartWM = wm
+		}
 		lastWM = wm
 	}
 
@@ -980,13 +983,15 @@ func TestSafekeeper_MaxRetainedEntries_BoundsMemoryStorageAndSurvivesReopen(t *t
 		t.Fatalf("expected ErrCompacted for firstWM index %d with MaxRetainedEntries=64, got %v", firstWM.Index, err)
 	}
 
-	// Tail entries must still be readable.
-	tailRecs, err := sk.ReadRange(ctx, lastWM.Index-9, 10)
+	// Tail entries must still be readable. Start from tailStartWM.Index rather
+	// than lastWM.Index-9 because ReadRange skips empty leader-election no-op,
+	// non-normal, and duplicate-proposal Raft entries while preserving indices.
+	tailRecs, err := sk.ReadRange(ctx, tailStartWM.Index, 10)
 	if err != nil || len(tailRecs) != 10 {
 		t.Fatalf("tail ReadRange: len=%d err=%v", len(tailRecs), err)
 	}
-	if tailRecs[9].IdempotencyKey != "b-249" {
-		t.Fatalf("unexpected last tail key %q, want b-249", tailRecs[9].IdempotencyKey)
+	if tailRecs[0].IdempotencyKey != "b-240" || tailRecs[9].IdempotencyKey != "b-249" {
+		t.Fatalf("unexpected tail keys [%q..%q], want [b-240..b-249]", tailRecs[0].IdempotencyKey, tailRecs[9].IdempotencyKey)
 	}
 
 	if err := sk.Close(); err != nil {
@@ -1017,9 +1022,12 @@ func TestSafekeeper_MaxRetainedEntries_BoundsMemoryStorageAndSurvivesReopen(t *t
 	if err != nil || wm2.Index != lastWM.Index {
 		t.Fatalf("reopen Watermark = %+v (err=%v), want index %d", wm2, err, lastWM.Index)
 	}
-	tailRecs2, err := sk2.ReadRange(ctx, lastWM.Index-9, 10)
-	if err != nil || len(tailRecs2) != 10 || tailRecs2[9].IdempotencyKey != "b-249" {
+	tailRecs2, err := sk2.ReadRange(ctx, tailStartWM.Index, 10)
+	if err != nil || len(tailRecs2) != 10 {
 		t.Fatalf("reopen tail ReadRange: len=%d err=%v", len(tailRecs2), err)
+	}
+	if tailRecs2[0].IdempotencyKey != "b-240" || tailRecs2[9].IdempotencyKey != "b-249" {
+		t.Fatalf("reopen unexpected tail keys [%q..%q], want [b-240..b-249]", tailRecs2[0].IdempotencyKey, tailRecs2[9].IdempotencyKey)
 	}
 }
 
