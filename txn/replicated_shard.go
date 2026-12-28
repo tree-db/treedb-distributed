@@ -2483,7 +2483,7 @@ func (rs *ReplicatedTxnStore) ExecuteReadKey(
 				boundsErr = ErrOutOfRangeBounds
 				return nil
 			}
-			intent, hasIntent, ierr := rs.store.getIntentRaw(key)
+			intent, hasIntent, ierr := rs.store.getIntentRawEncoded(latchKey)
 			if ierr != nil {
 				return ierr
 			}
@@ -2515,6 +2515,16 @@ func (rs *ReplicatedTxnStore) ExecuteReadKey(
 				}
 			}
 
+			// Check HLC uncertainty window (ReadTS, MaxTS] under SSI.
+			// When maxUncMVCC > readMVCC and no version exists in (readMVCC, maxUncMVCC],
+			// uncRes is already the exact MVCC version at readMVCC — reuse it directly
+			// unless readMVCC falls at or beneath the MVCC discard floor (in which case
+			// fall through to GetAt(key, readMVCC) so ErrReadBeforeDiscardFloor is never bypassed).
+			var (
+				res  mvcc.Result
+				gerr error
+			)
+			reuseUnc := false
 			if maxUncMVCC > readMVCC {
 				uncRes, uerr := rs.store.mvcc.GetAt(key, maxUncMVCC)
 				if uerr != nil {
@@ -2524,11 +2534,16 @@ func (rs *ReplicatedTxnStore) ExecuteReadKey(
 					uncErr = &UncertaintyBumpError{ObservedTS: mvccUint64ToHLC(uncRes.Timestamp)}
 					return nil
 				}
+				if floor, ferr := rs.store.mvcc.DiscardFloor(); ferr == nil && readMVCC > 0 && (floor == 0 || readMVCC > floor) {
+					res = uncRes
+					reuseUnc = true
+				}
 			}
-
-			res, gerr := rs.store.mvcc.GetAt(key, readMVCC)
-			if gerr != nil {
-				return gerr
+			if !reuseUnc {
+				res, gerr = rs.store.mvcc.GetAt(key, readMVCC)
+				if gerr != nil {
+					return gerr
+				}
 			}
 			cache.RecordPoint(key, eff.ReadTS, eff.ID)
 			if res.State == mvcc.Present {
@@ -2553,7 +2568,8 @@ func (rs *ReplicatedTxnStore) ExecuteReadKey(
 			return nil, false, hlc.Timestamp{}, uncErr
 		}
 		if conflict != nil {
-			holderRec, herr := rs.resolveConflictReplicated(ctx, rpc, &eff, *conflict, wound, wh)
+			effCopy := eff
+			holderRec, herr := rs.resolveConflictReplicated(ctx, rpc, &effCopy, *conflict, wound, wh)
 			if herr != nil {
 				return nil, false, hlc.Timestamp{}, herr
 			}
