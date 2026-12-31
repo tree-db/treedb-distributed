@@ -234,11 +234,20 @@ func TestPartitionHost_ApplyCommittedPropose_CancellationNonRecycleSafety(t *tes
 	}
 	defer func() { _ = host.Close() }()
 
-	// Simulate an in-flight append for index 1 so index 2 parks in readyApplies
-	// without triggering gap replay.
+	// Simulate an active drainer and in-flight append for index 1 so index 2
+	// parks in readyApplies deterministically without arming the 2ms fallback
+	// timer (which can otherwise fire and drain readyApplies[2] under -race
+	// before the test observes it).
 	host.opMu.Lock()
 	host.inFlightAppends = 1
+	host.applyDrainerActive = true
 	host.opMu.Unlock()
+	defer func() {
+		host.opMu.Lock()
+		host.inFlightAppends = 0
+		host.applyDrainerActive = false
+		host.opMu.Unlock()
+	}()
 
 	cancelCtx, cancel := context.WithCancel(ctx)
 	env2 := replication.CommandEnvelope{
@@ -272,6 +281,10 @@ func TestPartitionHost_ApplyCommittedPropose_CancellationNonRecycleSafety(t *tes
 	}
 	if parkedReq == nil {
 		cancel()
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+		}
 		t.Fatalf("index 2 never parked in readyApplies")
 	}
 
@@ -296,10 +309,11 @@ func TestPartitionHost_ApplyCommittedPropose_CancellationNonRecycleSafety(t *tes
 		t.Fatalf("expected non-recycled parkedReq.fn to remain intact")
 	}
 
-	// Clear simulated inFlightAppends and verify normal applies at index 1 and 2
-	// still succeed cleanly.
+	// Clear simulated drainer/inFlightAppends state and verify normal applies
+	// at index 1 and 2 still succeed cleanly.
 	host.opMu.Lock()
 	host.inFlightAppends = 0
+	host.applyDrainerActive = false
 	host.opMu.Unlock()
 
 	for _, idx := range []uint64{1, 2} {
