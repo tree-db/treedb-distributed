@@ -200,6 +200,10 @@ func (c *countingBackend) Get(ctx context.Context, key string) ([]byte, error) {
 	return c.MemoryBackend.Get(ctx, key)
 }
 
+func (c *countingBackend) UnwrapTransparentBackend() objstore.Backend {
+	return c.MemoryBackend
+}
+
 func (c *countingBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	c.countRead(key)
 	return c.MemoryBackend.GetWithETag(ctx, key)

@@ -783,6 +783,10 @@ type statCountingBackend struct {
 	walStats atomic.Int64
 }
 
+func (b *statCountingBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
+}
+
 func (b *statCountingBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
 	if strings.HasSuffix(key, ".wal") {
 		b.walStats.Add(1)

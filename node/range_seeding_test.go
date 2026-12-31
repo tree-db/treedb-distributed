@@ -203,6 +203,10 @@ func (b *failing503Backend) Get(ctx context.Context, key string) ([]byte, error)
 	return b.MemoryBackend.Get(ctx, key)
 }
 
+func (b *failing503Backend) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
+}
+
 func (b *failing503Backend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	if b.fail503.Load() {
 		return nil, "", errors.New("s3: 503 Service Unavailable")

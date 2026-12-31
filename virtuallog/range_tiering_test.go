@@ -178,6 +178,10 @@ func (b *tieringCountingBackend) Get(ctx context.Context, key string) ([]byte, e
 	return b.MemoryBackend.Get(ctx, key)
 }
 
+func (b *tieringCountingBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
+}
+
 func (b *tieringCountingBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	b.mu.Lock()
 	b.getKeys = append(b.getKeys, key)

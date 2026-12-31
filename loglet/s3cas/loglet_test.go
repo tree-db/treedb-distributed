@@ -124,6 +124,10 @@ type hookBackend struct {
 	onPutIfMatch  func(ctx context.Context, key string, data []byte, contentType, expectedETag string) (string, error, bool)
 }
 
+func (b *hookBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
+}
+
 func (b *hookBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {
 	if b.onPutIfAbsent != nil {
 		if etag, err, handled := b.onPutIfAbsent(ctx, key, data, contentType); handled {

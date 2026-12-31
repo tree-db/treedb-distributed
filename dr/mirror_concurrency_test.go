@@ -28,6 +28,10 @@ type barrierMirrorBackend struct {
 	putDelay    time.Duration
 }
 
+func (b *barrierMirrorBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
+}
+
 func (b *barrierMirrorBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
 	if strings.Contains(key, "/objects/") {
 		cur := b.inFlight.Add(1)
@@ -136,6 +140,10 @@ type pauseOnceMirrorBackend struct {
 	entered     chan struct{}
 	release     chan struct{}
 	once        sync.Once
+}
+
+func (b *pauseOnceMirrorBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
 }
 
 func (b *pauseOnceMirrorBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
