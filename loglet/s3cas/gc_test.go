@@ -169,6 +169,10 @@ type pagedListBackend struct {
 	listCall int
 }
 
+func (b *pagedListBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
+}
+
 func (b *pagedListBackend) List(ctx context.Context, prefix, cursor string, _ int) (objstore.ListPage, error) {
 	b.listCall++
 	return b.MemoryBackend.List(ctx, prefix, cursor, b.pageSize)
@@ -227,6 +231,10 @@ type brokenCursorBackend struct {
 	*objstore.MemoryBackend
 	mode  string
 	calls int
+}
+
+func (b *brokenCursorBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
 }
 
 func (b *brokenCursorBackend) List(_ context.Context, prefix, cursor string, _ int) (objstore.ListPage, error) {

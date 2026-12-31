@@ -63,6 +63,10 @@ func (b *faultInjectingObjStore) Get(ctx context.Context, key string) ([]byte, e
 	return b.MemoryBackend.Get(ctx, key)
 }
 
+func (b *faultInjectingObjStore) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
+}
+
 func (b *faultInjectingObjStore) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	if b.shouldFail503() {
 		return nil, "", errS3HTTP503

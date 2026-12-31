@@ -87,6 +87,10 @@ func newDSTTrackDeleteBackend(w *dst.World) *dstTrackDeleteBackend {
 	return &dstTrackDeleteBackend{MemoryBackend: mem}
 }
 
+func (b *dstTrackDeleteBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
+}
+
 func (b *dstTrackDeleteBackend) Delete(ctx context.Context, key string) error {
 	if err := b.MemoryBackend.Delete(ctx, key); err != nil {
 		return err

@@ -263,6 +263,11 @@ func (b *FaultyBackend) GetWithETag(ctx context.Context, key string) ([]byte, st
 	return b.inner.GetWithETag(ctx, key)
 }
 
+var (
+	_ objstore.ConditionalBackend = (*FaultyBackend)(nil)
+	_ objstore.GetWithETagBackend = (*FaultyBackend)(nil)
+)
+
 func (b *FaultyBackend) Delete(ctx context.Context, key string) error {
 	return b.inner.Delete(ctx, key)
 }

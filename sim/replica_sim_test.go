@@ -42,6 +42,10 @@ func (b *readCountingBackend) Get(ctx context.Context, key string) ([]byte, erro
 	return b.FaultyBackend.Get(ctx, key)
 }
 
+func (b *readCountingBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.FaultyBackend
+}
+
 func (b *readCountingBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	b.countRead(key)
 	return b.FaultyBackend.GetWithETag(ctx, key)

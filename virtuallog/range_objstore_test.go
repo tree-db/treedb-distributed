@@ -88,6 +88,10 @@ func (b *countingObjStoreBackend) Get(ctx context.Context, key string) ([]byte, 
 	return data, err
 }
 
+func (b *countingObjStoreBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
+}
+
 func (b *countingObjStoreBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	b.getCalls.Add(1)
 	data, etag, err := b.MemoryBackend.GetWithETag(ctx, key)
@@ -742,6 +746,10 @@ type cancelOnChunkGetBackend struct {
 	*objstore.MemoryBackend
 	cancel     context.CancelFunc
 	chunkCalls atomic.Int64
+}
+
+func (b *cancelOnChunkGetBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
 }
 
 func (b *cancelOnChunkGetBackend) Get(ctx context.Context, key string) ([]byte, error) {

@@ -53,6 +53,10 @@ func (c *countingObjStore) trackPut(key string, data []byte) {
 	}
 }
 
+func (c *countingObjStore) UnwrapTransparentBackend() objstore.Backend {
+	return c.MemoryBackend
+}
+
 func (c *countingObjStore) Put(ctx context.Context, key string, data []byte, contentType string) error {
 	err := c.MemoryBackend.Put(ctx, key, data, contentType)
 	if err == nil {
@@ -702,6 +706,10 @@ type failOncePutBackend struct {
 	*objstore.MemoryBackend
 	failSubstr string
 	failed     atomic.Bool
+}
+
+func (b *failOncePutBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
 }
 
 func (b *failOncePutBackend) PutIfAbsent(ctx context.Context, key string, data []byte, contentType string) (string, error) {

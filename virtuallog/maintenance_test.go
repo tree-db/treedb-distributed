@@ -53,6 +53,10 @@ func (b *hybridCountingBackend) Get(ctx context.Context, key string) ([]byte, er
 	return b.MemoryBackend.Get(ctx, key)
 }
 
+func (b *hybridCountingBackend) UnwrapTransparentBackend() objstore.Backend {
+	return b.MemoryBackend
+}
+
 func (b *hybridCountingBackend) GetWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	b.mu.Lock()
 	hook := b.onGetWithETag
