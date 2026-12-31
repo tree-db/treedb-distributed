@@ -404,7 +404,8 @@ func TestParallelCommit_1RTTLatencyWriteSkewSSIvsSIAndPreventIntentRace(t *testi
 		}
 		db, _, router := buildMultiRangeTestCluster(t, nil, [][]byte{[]byte("m/"), []byte("z/")}, clk)
 		netRPC := newSimNetworkRPC(router, nil)
-		netRPC.wanLatency = 40 * time.Millisecond
+		const wanRTT = 150 * time.Millisecond
+		netRPC.wanLatency = wanRTT
 		netRPC.useRealSleep = true
 
 		coord, err := NewTxnCoordinator(CoordinatorConfig{RPC: netRPC, Clock: clk})
@@ -414,7 +415,7 @@ func TestParallelCommit_1RTTLatencyWriteSkewSSIvsSIAndPreventIntentRace(t *testi
 		defer coord.Close()
 		ctx := context.Background()
 
-		// 1. Single-range 1-phase fast path: 0 TxnRecord, 0 intents, ~1 RTT (~40ms).
+		// 1. Single-range 1-phase fast path: 0 TxnRecord, 0 intents, ~1 RTT (~150ms, strictly < 2 RTTs 300ms).
 		tx1 := coord.Begin(IsolationSerializable)
 		_ = tx1.Put([]byte("a/k1"), []byte("v1"))
 		_ = tx1.Put([]byte("a/k2"), []byte("v2"))
@@ -423,8 +424,8 @@ func TestParallelCommit_1RTTLatencyWriteSkewSSIvsSIAndPreventIntentRace(t *testi
 			t.Fatalf("single-range commit: %v", err)
 		}
 		singleElapsed := time.Since(t0)
-		if singleElapsed < 35*time.Millisecond || singleElapsed > 75*time.Millisecond {
-			t.Fatalf("single-range 1-phase commit elapsed %v, expected ~1 RTT (40ms)", singleElapsed)
+		if singleElapsed < 130*time.Millisecond || singleElapsed > 270*time.Millisecond {
+			t.Fatalf("single-range 1-phase commit elapsed %v, expected ~1 RTT (%v, strictly < 2 RTTs %v)", singleElapsed, wanRTT, 2*wanRTT)
 		}
 		stats := coord.Stats()
 		if stats.SingleRangeFastPath != 1 || stats.ParallelCommits != 0 {
@@ -441,7 +442,7 @@ func TestParallelCommit_1RTTLatencyWriteSkewSSIvsSIAndPreventIntentRace(t *testi
 			t.Fatalf("single-range 1-phase fast path must persist 0 TxnRecords")
 		}
 
-		// 2. Multi-range 1-RTT Parallel Commit across 3 shards: ~1 RTT (~40ms), NOT ~2 RTTs (~80ms)!
+		// 2. Multi-range 1-RTT Parallel Commit across 3 shards: ~1 RTT (~150ms), NOT ~2 RTTs (~300ms)!
 		tx2 := coord.Begin(IsolationSerializable)
 		_ = tx2.Put([]byte("a/x"), []byte("1"))
 		_ = tx2.Put([]byte("m/y"), []byte("2"))
@@ -451,8 +452,8 @@ func TestParallelCommit_1RTTLatencyWriteSkewSSIvsSIAndPreventIntentRace(t *testi
 			t.Fatalf("multi-range parallel commit: %v", err)
 		}
 		parElapsed := time.Since(t1)
-		if parElapsed < 35*time.Millisecond || parElapsed > 75*time.Millisecond {
-			t.Fatalf("multi-range 1-RTT parallel commit elapsed %v, expected ~1 RTT (~40ms, strictly < 2 RTTs 80ms)", parElapsed)
+		if parElapsed < 130*time.Millisecond || parElapsed > 270*time.Millisecond {
+			t.Fatalf("multi-range 1-RTT parallel commit elapsed %v, expected ~1 RTT (~%v, strictly < 2 RTTs %v)", parElapsed, wanRTT, 2*wanRTT)
 		}
 		stats = coord.Stats()
 		if stats.ParallelCommits != 1 {
