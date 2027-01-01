@@ -8,7 +8,7 @@ require (
 	go.mongodb.org/mongo-driver/v2 v2.6.0
 	golang.org/x/sys v0.48.0
 	google.golang.org/protobuf v1.36.12
-	treedb.dev v0.1.25
+	treedb.dev v0.1.26
 )
 
 require (
@@ -17,6 +17,7 @@ require (
 	github.com/buger/jsonparser v1.1.2 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/jpg/goaring v1.0.0 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/parquet-go/bitpack v1.1.1 // indirect
